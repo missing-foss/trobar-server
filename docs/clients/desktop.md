@@ -55,8 +55,8 @@ read off the card and sent to Trobar:
 ## Transcoding
 
 If the device's format (web UI → device → Modify) is MP3 320/256/192/128 kbit/s,
-the **server** transcodes lossless sources (FLAC, WAV, AIFF, or ALAC in an
-`.m4a`; see [Supported formats](../using/library-selections.md#supported-formats))
+the **server** transcodes lossless sources (FLAC, WAV, AIFF, WavPack, Monkey's
+Audio, or ALAC in an `.m4a`; see [Supported formats](../using/library-selections.md#supported-formats))
 to MP3, to a temporary file server-side, then streams it and deletes it — the desktop app
 just downloads whatever it's served, exactly as it does an original file. It
 does **no** transcoding of its own; the release build ships no ffmpeg. Tags

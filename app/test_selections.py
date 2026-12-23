@@ -27,6 +27,7 @@ def _make_conn() -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(db.SCHEMA)
     db._run_migrations(conn)  # devices.transcode_format/artist_images are migration-added
+    db._migrate_device_own_files(conn)
     return conn
 
 

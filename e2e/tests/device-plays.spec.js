@@ -4,7 +4,8 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
+const { openProfileSections } = require("../support/profile");
+const AxeBuilder = require("../support/axe");
 const { trackFetches, settled } = require("../support/settle");
 
 // The Profile's Plays from my devices card: the switch goes to the real
@@ -19,6 +20,7 @@ async function openProfile(page) {
   await settled(page);
   await page.evaluate(() => window.Alpine.$data(document.body).goToTab("profile"));
   await page.getByRole("button", { name: "Accounts", exact: true }).click();
+  await openProfileSections(page);
   await expect(card(page)).toBeVisible();
 }
 
@@ -139,11 +141,15 @@ test("a failed Last.fm link says so", async ({ page }) => {
   await settled(page);
   await page.evaluate(() => window.Alpine.$data(document.body).goToTab("profile"));
   await page.getByRole("button", { name: "Accounts", exact: true }).click();
+  await openProfileSections(page);
   await expect(page.getByText("Last.fm wasn't connected. Try again.")).toBeVisible();
 });
 
 test("a send credential saves, is never shown, and can be removed", async ({ page, request }) => {
   await openProfile(page);
+  // Maloja isn't set up for the e2e user: add its card first.
+  await page.locator("[data-scrobbler-add]").click();
+  await page.locator("[data-scrobbler-add-dialog]").getByRole("button", { name: /^Maloja/ }).click();
   const token = page.locator("#profile-maloja-key");
   await token.fill("e2e-secret");
   await page.getByRole("button", { name: "Save", exact: true }).first().click();
@@ -152,7 +158,8 @@ test("a send credential saves, is never shown, and can be removed", async ({ pag
   const profile = await (await request.get("/api/profile")).text();
   expect(profile).not.toContain("e2e-secret");
   expect(JSON.parse(profile).maloja_api_key_state).toBe("set");
-  await page.locator("[data-scrobbler-accounts]").getByRole("button", { name: "Remove" }).click();
+  // The key's own Remove, beside it; not the card's, which removes the account.
+  await token.locator("xpath=..").getByRole("button", { name: "Remove" }).click();
   await expect(token).toHaveAttribute("placeholder", "");
   expect((await (await request.get("/api/profile")).json()).maloja_api_key_state).toBe("none");
 });

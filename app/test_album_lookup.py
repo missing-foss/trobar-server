@@ -22,6 +22,7 @@ from pathlib import Path
 import album_lookup
 import db
 import lidarr_requests
+import matching
 
 
 def _release(title, date, status="Official", primary="Album", secondary=None):
@@ -117,6 +118,19 @@ class FindAlbumTests(unittest.TestCase):
         self.assertEqual(album_lookup.find_album("Guest", "Duet", None), (True, "Their Album"))
         self.assertEqual(album_lookup.find_album("Singer feat. Guest", "Duet", None), (True, "Their Album"))
 
+    def test_a_featuring_credit_matches_when_musicbrainz_credits_more_guests(self):
+        recording = {"title": "Duet", "artist-credit": [
+            {"name": "Singer", "joinphrase": " feat. "}, {"name": "Guest", "joinphrase": " & "},
+            {"name": "Other Guest", "joinphrase": ""}],
+            "releases": [_release("Their Album", "2010")]}
+        self.search.return_value = [recording]
+        self.assertEqual(album_lookup.find_album("Singer feat. Guest", "Duet", None), (True, "Their Album"))
+        self.assertIn('artist:"Singer" AND', self.search.call_args.args[0])
+
+    def test_the_lead_still_needs_the_exact_title(self):
+        self.search.return_value = [_recording("Duets", "Singer", [_release("Their Album", "2010")])]
+        self.assertEqual(album_lookup.find_album("Singer feat. Guest", "Duet", None), (True, None))
+
     def test_a_credits_list_artist_matches_on_its_performer(self):
         self.search.return_value = [_recording("Cover", "Performer", [_release("Covers", "2002")])]
         self.assertEqual(album_lookup.find_album("Songwriter, Performer", "Cover", None), (True, "Covers"))
@@ -137,6 +151,33 @@ class FindAlbumTests(unittest.TestCase):
         self.search.return_value = None
         self.assertEqual(album_lookup.find_album("Band", "Song", None), (False, None))
         self.assertEqual(album_lookup.find_album("Band", "Song", "X1"), (False, None))
+
+
+class LookupArtistsTests(unittest.TestCase):
+    def test_a_featuring_credit_adds_its_lead_last(self):
+        for artist in ("Singer feat. Guest", "Singer ft. Guest", "Singer featuring Guest",
+                       "Singer FEAT Guest", "Singer (feat. Guest)", "Singer [ft. Guest & Other]"):
+            with self.subTest(artist=artist):
+                self.assertEqual(album_lookup._lookup_artists(artist), [artist, "Singer"])
+
+    def test_a_credits_list_takes_the_lead_of_its_performer(self):
+        self.assertEqual(album_lookup._lookup_artists("Writer, Singer feat. Guest"),
+                         ["Writer, Singer feat. Guest", "Singer feat. Guest", "Singer"])
+
+    def test_names_that_only_contain_the_letters_are_left_whole(self):
+        for artist in ("Craft Hollow", "Featurette", "Swift Ft", "Leftfield"):
+            with self.subTest(artist=artist):
+                self.assertEqual(album_lookup._lookup_artists(artist), [artist])
+
+    def test_the_library_matcher_does_not_take_the_lead(self):
+        self.assertEqual(matching._artist_candidates("Singer feat. Guest"), ["Singer feat. Guest"])
+
+    def test_only_a_featuring_gap_gets_the_marked_key(self):
+        self.assertEqual(album_lookup.lookup_key("Band", "Song", None), "at:band\x1fsong")
+        self.assertEqual(album_lookup.lookup_key("Band", "Song", "us-abc-01-00001"), "isrc:US-ABC-01-00001")
+        self.assertTrue((album_lookup.lookup_key("Singer feat. Guest", "Duet", None) or "").endswith("\x1flead"))
+        self.assertTrue((album_lookup.lookup_key("Singer feat. Guest", "Duet", "XX0000000001") or "")
+                        .endswith("\x1flead"))
 
 
 class RunJobTests(unittest.TestCase):
@@ -194,6 +235,18 @@ class RunJobTests(unittest.TestCase):
         with mock.patch.object(db, "get_conn", impatient):
             result = album_lookup.run_job()  # raises if it asks for the lock
         self.assertEqual(result["asked"], 0)
+
+    def test_a_featuring_gap_missed_before_the_lead_was_tried_is_asked_again(self):
+        gap = self._gap(self._playlist(), artist="Singer feat. Guest", title="Duet")
+        # The key such a gap had before: its full credit, no mark.
+        old_key = "at:" + matching.normalize("Singer feat. Guest") + "\x1f" + matching.normalize("Duet")
+        self.conn.execute("INSERT INTO musicbrainz_album_lookups (lookup_key, album) VALUES (?, NULL)",
+                          (old_key,))
+        self.conn.commit()
+        result = album_lookup.run_job()
+        self.assertEqual(result["asked"], 1)
+        self.assertEqual(self._inferred(gap), "Found Album")
+        self.assertEqual(album_lookup.run_job()["asked"], 0)
 
     def _inferred(self, gap_id):
         return self.conn.execute("SELECT inferred_album FROM unresolved_playlist_tracks WHERE id = ?",
@@ -302,8 +355,8 @@ class SearchTests(unittest.TestCase):
     failure reported as None rather than raised."""
 
     def setUp(self):
-        patcher = mock.patch.object(album_lookup.time, "sleep")
-        self.sleep = patcher.start()
+        patcher = mock.patch.object(album_lookup.musicbrainz_pace, "wait")
+        self.wait = patcher.start()
         self.addCleanup(patcher.stop)
 
     def test_sends_the_query_with_an_identifying_user_agent_after_waiting(self):
@@ -311,7 +364,7 @@ class SearchTests(unittest.TestCase):
         response.json.return_value = {"recordings": [{"title": "Song"}]}
         with mock.patch.object(album_lookup.requests, "get", return_value=response) as get:
             self.assertEqual(album_lookup._search('isrc:"X1"'), [{"title": "Song"}])
-        self.sleep.assert_called_once_with(1.0)
+        self.wait.assert_called_once_with()  # the shared MusicBrainz pace
         self.assertEqual(get.call_args.kwargs["params"]["query"], 'isrc:"X1"')
         self.assertIn("Trobar-Server", get.call_args.kwargs["headers"]["User-Agent"])
 

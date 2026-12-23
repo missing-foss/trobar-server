@@ -44,24 +44,30 @@ jobs:
         # committed. pip-tools itself is version-pinned too — a
         # tool that verifies nothing enters the build unverified shouldn't
         # itself be installed unverified.
+        #
+        # Both lockfiles: the runtime one, and the dev tools' (compiled from
+        # app/requirements-dev.in, which is constrained by requirements.txt).
         run: |
           image=$(grep -m1 '^FROM ' Dockerfile | awk '{print $2}')
-          cp app/requirements.txt app/fresh.txt
-          # Output goes to the mounted /work (== app/ on the runner), not the
-          # container's own /tmp — that filesystem is gone the moment this
-          # `docker run` exits, so the host-side diff below would silently
-          # compare against nothing (caught locally before this shipped).
-          docker run --rm -v "$PWD/app:/work" -w /work "$image" \
-            bash -c "pip install --quiet pip-tools==7.6.2 && pip-compile --generate-hashes --no-header --output-file=fresh.txt requirements.in"
-          # Blank and comment lines dropped, package names compared as pip
-          # reads them; see dev/lockfile_body.py for why.
-          python3 dev/lockfile_body.py app/fresh.txt > /tmp/fresh.body
-          python3 dev/lockfile_body.py app/requirements.txt > /tmp/committed.body
-          rm -f app/fresh.txt
-          if ! diff -u /tmp/committed.body /tmp/fresh.body; then
-            echo "::error::app/requirements.txt is out of date — regenerate it from requirements.in (see the header comment in requirements.txt for the exact command)"
-            exit 1
-          fi
+          for pair in requirements.in:requirements.txt requirements-dev.in:requirements-dev.txt; do
+            src=${pair%%:*}; lock=${pair#*:}
+            cp "app/$lock" app/fresh.txt
+            # Output goes to the mounted /work (== app/ on the runner), not the
+            # container's own /tmp — that filesystem is gone the moment this
+            # `docker run` exits, so the host-side diff below would silently
+            # compare against nothing.
+            docker run --rm -v "$PWD/app:/work" -w /work "$image" \
+              bash -c "pip install --quiet pip-tools==7.6.2 && pip-compile --generate-hashes --no-header --output-file=fresh.txt $src"
+            # Blank and comment lines dropped, package names compared as pip
+            # reads them; see dev/lockfile_body.py for why.
+            python3 dev/lockfile_body.py app/fresh.txt > /tmp/fresh.body
+            python3 dev/lockfile_body.py "app/$lock" > /tmp/committed.body
+            rm -f app/fresh.txt
+            if ! diff -u /tmp/committed.body /tmp/fresh.body; then
+              echo "::error::app/$lock is out of date — regenerate it from $src (see the header comment in $lock for the exact command)"
+              exit 1
+            fi
+          done
       - name: Tailwind CSS drift guard (#306)
         # app/static/css/tailwind.css is a committed build artifact generated
         # from the templates, and a stale one ships an UNSTYLED UI. #285 added
@@ -128,9 +134,11 @@ jobs:
           # transitive dep that lacks a 3.14 wheel or changes behavior fails
           # here rather than shipping green.
           python-version: "3.14"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "20"
+      - name: No npm package declares an install script
+        run: python3 dev/check_install_scripts.py
       - name: Install node dev tooling
         # Needed before the inline-JS check below (its eslint pass shells out
         # to node_modules/.bin/eslint) — also covers the e2e job's Playwright
@@ -143,34 +151,13 @@ jobs:
         # but the unit tests below import real app modules (lastfm.py etc.
         # pull in requests), so they do.
         #
-        # Two separate installs, not one `-r a -r b` (#195 follow-up): pip
-        # auto-enables hash-checking mode for the WHOLE invocation the moment
-        # any requirement anywhere in it has a hash. requirements.txt is now
-        # fully hashed; requirements-dev.txt deliberately isn't (dev-only
-        # tooling, out of scope for the pin). Combined into one command, that
-        # made every fresh-runner CI run fail with "Hashes are required in
-        # --require-hashes mode, but they are missing from some requirements"
-        # the moment it hit mypy/coverage/reuse — caught only by reproducing
-        # in a genuinely fresh venv, since an already-populated dev venv
-        # short-circuits already-satisfied packages and never triggers it.
+        # Both files are hash-pinned and every hash is checked. The packages
+        # they share have one version, because requirements-dev.in is
+        # compiled under requirements.txt as a constraint, and the drift
+        # guard above keeps it so.
         run: |
-          pip install -r app/requirements.txt
-          # --constraint (review feedback): without it, an unconstrained dev
-          # tool (reuse pulls a reasonably wide tree) could silently pull a
-          # newer version of something requirements.txt just installed and
-          # hash-verified — confirmed a real, not just theoretical, risk:
-          # click/jinja2/markupsafe are in both trees. This makes a version
-          # conflict a resolution error instead of a quiet substitution.
-          #
-          # Can't pass app/requirements.txt directly as the constraint file:
-          # pip's hash-checking mode also activates when a *constraint* file
-          # carries hashes, and requirements-dev.txt itself isn't hashed —
-          # same class of failure the split above exists to avoid. Strip the
-          # hashes into a throwaway constraints file instead (constraint
-          # files don't support the trailing-backslash continuation syntax,
-          # so this also collapses each pinned entry to one line).
-          grep -E '^[A-Za-z0-9_.-]+==' app/requirements.txt | sed 's/ *\\$//' > /tmp/constraints-nohash.txt
-          pip install -r app/requirements-dev.txt --constraint /tmp/constraints-nohash.txt
+          pip install --require-hashes -r app/requirements.txt
+          pip install --require-hashes -r app/requirements-dev.txt
       - name: Unit tests (with coverage)
         # PYTHONPATH=app, not `cd app`: coverage.py only auto-discovers a
         # config file in the current directory, unlike mypy below which
@@ -259,6 +246,10 @@ jobs:
             sleep 1
           done
           echo "::error::lastfm mock never became ready"; exit 1
+      - name: Compile translations for e2e
+        # The .mo files are git-ignored and only the image compiles them;
+        # without this the server falls back to English for a French request.
+        run: cd app && pybabel compile -d translations
       - name: Start server for e2e
         env:
           AUTH_MODE: local

@@ -67,13 +67,22 @@ Tick the ones the music should go to, then:
 The dialog remembers the devices you last chose, separately for the Library,
 Playlists, Suggestions, Recently added and Recently released.
 
-The **Basket** button at the top of the page (shown once something is in it)
-opens the list of what is waiting, one section per device. **Send** sends that
-device's section and leaves the others; **×** takes an item off that device
-only; **Clear** empties the whole Basket. Nothing in the Basket reaches a
-device until it is sent. The Basket is kept on the server, so it is still
-there after a reload or in another browser. An item already in the Basket
-shows **In basket** where its Sync button was.
+The **Basket** button at the top of the page (shown while something waits in
+it or is on its way to a device) opens one section per device. Its number
+counts what waits to be sent.
+
+- **Waiting to send** lists what was added and not sent yet. **Send** sends
+  that device's part and leaves the others; **×** takes an item off that
+  device only; **Clear** empties everything waiting, on every device. Nothing
+  waiting reaches a device until it is sent.
+- **Sent** lists what you sent that isn't all on the device yet, with how
+  many tracks are still to go. Once the device has all of it, the item says
+  **on the device** and leaves the list. Something sent with **Add & send
+  now** shows here straight away.
+
+The Basket is kept on the server, so it is still there after a reload or in
+another browser. An item waiting in the Basket shows **In basket** where its
+Sync button was.
 
 Selections are **per user**: every household member has their own. Artist,
 album and track selections survive a provider switch, a rescan, and device
@@ -81,10 +90,35 @@ token regeneration. A selected playlist from the old provider stays selected
 if the switch carries it over to the new provider, and is removed with it
 otherwise.
 
-### The Selections tab
+### The Sync tab
 
-The **Selections** tab shows every album, artist and playlist selected for a
-device you can see, one row each, with a box per device:
+The **Sync** tab has two views. It opens on **By device**.
+
+**By device** has a section for each of your own devices and each device
+you pinned, admins included. A section opens and closes like the
+Administration page's, and **Open all** / **Close all** do it for every
+device. Which sections are open is remembered; on a first visit the device
+that synced last is open.
+
+- **The section's line** says when the device last synced and how many
+  tracks wait for its next sync.
+- **Its space:** Trobar's share against the device's storage limit, and what
+  the device last reported free.
+- **What it gets**, grouped as Albums, Artists, Playlists and Tracks, then
+  Auto-fill. Each item shows its tracks and their size on the device, and
+  either **on the device** or how many tracks are still to go. What is
+  still in your Basket for that device shows as **not sent yet: in the
+  basket**.
+- **Remove from this device** is on each item of yours. Trobar asks first,
+  saying how many tracks it deletes from the device at its next sync and
+  their size; a track another selection on that device still needs stays.
+  An item someone else selected shows their name instead.
+- **Auto-fill** is one line, what it put on the device and its share of
+  the limit; it is set on the device's card.
+
+**By item** shows every album, artist and playlist selected for a device
+you can see, one row each, with a box per device. An admin sees every
+device here:
 
 - **Tick** a box to send it to that device.
 - **Untick** one of yours and Trobar asks first, saying how many tracks are
@@ -102,11 +136,14 @@ device you can see, one row each, with a box per device:
 
 ## Scanning
 
-- **Rescan** (on the Library tab) picks up new albums and only re-reads tags
+- **Rescan** (on the Library tab, in the header line above the artists) picks up new albums and only re-reads tags
   for **changed** files — cheap, run it freely.
 - **Full rescan** (admins only, beside it) re-reads every file's tags, which
   is what picks up a changed tag on an unchanged file; over network storage
-  budget minutes per 10k tracks. It only happens when you ask for one.
+  budget minutes per 10k tracks. It only happens when you ask for one. It
+  also gives one more try to every file whose fingerprint failed because its
+  content looked damaged: a file that only looked so (a read cut short on a
+  network mount) gets fingerprinted, and a really damaged one is listed again.
 - Scans run in the **background** and the UI polls for progress, so a large scan
   doesn't block the request.
 - **A rescan reaches the devices.** A new album under a selected artist goes
@@ -137,8 +174,8 @@ history, and [Devices & Storage](devices.md) for per-device limits and auto-fit.
 ### Supported formats
 
 The scan reads these files into the library; anything else in the music
-folder is ignored. On a device set to an MP3 format, lossless files are
-transcoded and the rest are copied as they are.
+folder is ignored. On a device set to an MP3 format, lossless files, Opus
+and Musepack files are transcoded, and the rest are copied as they are.
 
 | Extension | Format | On a device set to MP3 |
 |---|---|---|
@@ -147,7 +184,31 @@ transcoded and the rest are copied as they are.
 | `.aiff`, `.aif` | AIFF | transcoded |
 | `.m4a` | ALAC | transcoded |
 | `.m4a` | AAC | copied as is |
-| `.mp3`, `.aac`, `.ogg`, `.opus` | lossy | copied as is |
+| `.wv` | WavPack | transcoded |
+| `.wv` | hybrid WavPack | copied as is |
+| `.ape` | Monkey's Audio | transcoded |
+| `.opus` | Opus | transcoded, at no more than its own bitrate |
+| `.mpc`, `.mp+` | Musepack | transcoded, at no more than its own bitrate |
+| `.mp3`, `.aac`, `.ogg` | lossy | copied as is |
 
 An `.m4a` file can hold either: the scan reads which, and only ALAC is
 transcoded. Re-encoding an already-lossy AAC file would only lose quality.
+
+A WavPack file is lossless unless it is *hybrid*: a hybrid `.wv` holds a lossy
+version of the audio, and the rest is kept in a `.wvc` correction file beside
+it. Trobar plays and sends the `.wv` alone, so a hybrid file counts as lossy,
+and the `.wvc` file is not a track. Monkey's Audio has no lossy mode, so an
+`.ape` file is always lossless.
+
+Tags in WavPack, Monkey's Audio and Musepack files are read with `ffprobe`,
+which comes with ffmpeg; without it, the file is listed under its folder and
+file names.
+
+Opus and Musepack are lossy too, but few music players read them, so a device
+set to MP3 gets them as an MP3 rather than a file it may not play. Such a file
+is encoded at the highest MP3 bitrate at or below its own, and never above the
+device's: a 130 kbit/s Opus file becomes a 128 kbit/s MP3 on a device set to
+MP3 320, so the MP3 is no bigger than the Opus file. (Below 32 kbit/s, the
+lowest an MP3 can be, it is encoded at 32.) A device set to *Originals* gets
+the `.opus` or `.mpc` file. An Opus track a device already had
+before this change keeps its `.opus` file; only new deliveries are MP3.

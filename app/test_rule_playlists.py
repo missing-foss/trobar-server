@@ -203,7 +203,7 @@ class RuleTests(unittest.TestCase):
     def test_refresh_writes_matched_tracks_in_order(self):
         pid = self._rule_playlist({"match": "all", "sort": "artist",
                                    "conditions": [{"field": "lossless", "op": "is", "value": True}]})
-        self.assertEqual(rp.refresh_all(self.conn), {"refreshed": 1, "failed": 0})
+        self.assertEqual(rp.refresh_all(self.conn), {"refreshed": 1, "failed": 0, "skipped": 0})
         self.assertEqual(self._tracks_of(pid), [self.ids["a"], self.ids["c"], self.ids["d"]])
         # The library changes; the next refresh follows it.
         self.conn.execute("UPDATE tracks SET lossless = 1 WHERE id = ?", (self.ids["b"],))
@@ -218,7 +218,7 @@ class RuleTests(unittest.TestCase):
         self.conn.execute("UPDATE playlists SET rule = '{\"match\": \"nope\"}' WHERE id = ?", (pid,))
         self.conn.commit()
         with self.assertLogs("rule_playlists", level="WARNING"):
-            self.assertEqual(rp.refresh_all(self.conn), {"refreshed": 0, "failed": 1})
+            self.assertEqual(rp.refresh_all(self.conn), {"refreshed": 0, "failed": 1, "skipped": 0})
         self.assertEqual(self._tracks_of(pid), before)
 
     def test_a_rule_that_cannot_be_read_stops_nothing_else(self):
@@ -231,7 +231,7 @@ class RuleTests(unittest.TestCase):
         good = self._rule_playlist({"match": "all", "conditions": [{"field": "lossless", "op": "is", "value": False}]})
         self.conn.commit()
         with self.assertLogs("rule_playlists", level="WARNING"):
-            self.assertEqual(rp.refresh_all(self.conn), {"refreshed": 1, "failed": 2})
+            self.assertEqual(rp.refresh_all(self.conn), {"refreshed": 1, "failed": 2, "skipped": 0})
         self.assertEqual(self._tracks_of(bad_json), before)
         self.assertEqual(sorted(self._tracks_of(no_rule)), sorted(before))
         self.assertEqual(sorted(self._tracks_of(good)), sorted([self.ids["b"], self.ids["e"]]))

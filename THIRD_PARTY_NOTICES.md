@@ -41,7 +41,7 @@ names have been used for any modified version (the fonts are shipped unmodified)
 
 Vendored under `app/static/` so the app loads nothing from a CDN:
 
-- **Tailwind CSS** 3.4.17 (`app/static/css/tailwind.css`, built with the
+- **Tailwind CSS** 3.4.19 (`app/static/css/tailwind.css`, built with the
   standalone CLI) — Copyright (c) Tailwind Labs, Inc.
 - **Alpine.js** 3.14.9 (`app/static/js/alpine-3.14.9.min.js`) —
   Copyright (c) 2019–2025 Caleb Porzio and contributors

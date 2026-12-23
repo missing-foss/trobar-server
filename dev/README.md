@@ -80,6 +80,9 @@ reads the same manifest, so Suggestions and similar artists stay consistent
 with it. Everything else in this file applies unchanged. Wipe it with
 `docker compose -p trobar-showcase down -v`.
 
+The README's demo loop is recorded from it: see
+[`dev/demo-loop/README.md`](demo-loop/README.md).
+
 ## Testing the Subsonic / Jellyfin providers (optional)
 
 These need a one-time account setup in each server, then wiring into Trobar's

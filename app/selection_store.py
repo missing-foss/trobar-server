@@ -34,7 +34,7 @@ _log = logging.getLogger(__name__)
 
 def create_selection(conn: sqlite3.Connection, sel_type: str, target: str,
                       created_by_user_id: int, device_ids: list[int], *,
-                      commit: bool = True) -> int:
+                      commit: bool = True, recompute: bool = True) -> int:
     """`target` convention: artist name for type='artist'; 'Artist||Album' for
     type='album'; playlists.id (as str) for type='playlist'; tracks.id
     (as str) for type='track'.
@@ -49,7 +49,11 @@ def create_selection(conn: sqlite3.Connection, sel_type: str, target: str,
     #351: `commit=False` lets a caller doing several of these as one
     all-or-nothing operation (the basket's fan-out) defer every commit to a
     single one of its own at the end — the default stays True so every other
-    existing call site is unaffected."""
+    existing call site is unaffected.
+
+    `recompute=False` leaves recomputing the devices to the caller, which
+    must then do it once per device after its last selection: the fan-out
+    does, since each recompute resolves every selection the device has."""
     existing = conn.execute(
         "SELECT id FROM selections WHERE type=? AND target=? AND created_by_user_id=?",
         (sel_type, target, created_by_user_id),
@@ -69,8 +73,9 @@ def create_selection(conn: sqlite3.Connection, sel_type: str, target: str,
         )
     if commit:
         conn.commit()
-    for device_id in device_ids:
-        recompute_device_state(conn, device_id, commit=commit)
+    if recompute:
+        for device_id in device_ids:
+            recompute_device_state(conn, device_id, commit=commit)
     return selection_id
 
 
@@ -80,21 +85,30 @@ def removal_count(conn: sqlite3.Connection, user_id: int, sel_type: str, target:
     device that nothing else selected for it still needs: what unticking it
     there deletes from the device at its next sync. 0 when the user has no
     such selection."""
+    return len(removal_track_ids(conn, user_id, sel_type, target, device_id))
+
+
+def removal_track_ids(conn: sqlite3.Connection, user_id: int, sel_type: str, target: str,
+                      device_id: int) -> set[int]:
+    """The tracks removal_count counts."""
     row = conn.execute(
         "SELECT id FROM selections WHERE type=? AND target=? AND created_by_user_id=?",
         (sel_type, target, user_id),
     ).fetchone()
     if row is None:
-        return 0
-    mine = _resolve_selection_track_ids(conn, sel_type, target, row["id"])
+        return set()
+    # With tracks whose files left: deselecting removes a 'gone' track too.
+    mine = _resolve_selection_track_ids(conn, sel_type, target, row["id"], include_deleted=True)
     others: set[int] = set()
     for other in conn.execute(
             "SELECT s.id, s.type, s.target FROM selections s JOIN selection_devices sd ON sd.selection_id = s.id "
             "WHERE sd.device_id = ? AND s.id != ?", (device_id, row["id"])):
-        others |= _resolve_selection_track_ids(conn, other["type"], other["target"], other["id"])
+        others |= _resolve_selection_track_ids(conn, other["type"], other["target"], other["id"],
+                                               include_deleted=True)
     on_device = {r["track_id"] for r in conn.execute(
-        "SELECT track_id FROM device_track_state WHERE device_id = ? AND status = 'downloaded'", (device_id,))}
-    return len((mine - others) & on_device)
+        "SELECT track_id FROM device_track_state WHERE device_id = ? AND status IN ('downloaded', 'gone')",
+        (device_id,))}
+    return (mine - others) & on_device
 
 
 def selected_by_others(conn: sqlite3.Connection, user_id: int, sel_type: str, target: str,
@@ -171,12 +185,18 @@ def parse_target_id(v: str | None) -> int | None:
 
 
 def _resolve_selection_track_ids(conn: sqlite3.Connection, sel_type: str, target: str,
-                                 selection_id: int | None = None) -> set[int]:
+                                 selection_id: int | None = None, include_deleted: bool = False) -> set[int]:
+    """The library tracks a selection names. A track whose file left the
+    library (deleted_at set) is left out, unless `include_deleted`: then it
+    counts as still selected, which is how recompute_device_state tells a
+    file that left from a selection that was dropped."""
+    live = "" if include_deleted else "deleted_at IS NULL AND "
     if sel_type == "autofit":
         # A materialized set frozen at refresh time — resolved by
         # selection id, not target, since the chosen tracks live in autofit_tracks.
         rows = conn.execute(
-            "SELECT track_id AS id FROM autofit_tracks WHERE selection_id = ?", (selection_id,)
+            "SELECT a.track_id AS id FROM autofit_tracks a JOIN tracks t ON t.id = a.track_id "
+            f"WHERE a.selection_id = ? AND {live.replace('deleted_at', 't.deleted_at')}1", (selection_id,)
         )
         return {row["id"] for row in rows}
     if sel_type == "artist":
@@ -184,7 +204,7 @@ def _resolve_selection_track_ids(conn: sqlite3.Connection, sel_type: str, target
         # album artist of: "Various Artists" is every compilation, as the
         # Library groups them.
         rows = conn.execute(
-            "SELECT id FROM tracks WHERE deleted_at IS NULL AND (artist = ? OR album_artist = ?)",
+            f"SELECT id FROM tracks WHERE {live}(artist = ? OR album_artist = ?)",
             (target, target),
         )
     elif sel_type == "album":
@@ -194,19 +214,19 @@ def _resolve_selection_track_ids(conn: sqlite3.Connection, sel_type: str, target
         # is, and what "Also appears on" makes). One key form for both.
         artist, _, album = target.partition("||")
         rows = conn.execute(
-            "SELECT id FROM tracks WHERE deleted_at IS NULL AND album = ? "
+            f"SELECT id FROM tracks WHERE {live}album = ? "
             "AND (album_artist = ? OR artist = ?)",
             (album, artist, artist),
         )
     elif sel_type == "playlist":
         rows = conn.execute(
-            "SELECT matched_track_id AS id FROM playlist_tracks "
-            "WHERE playlist_id = ? AND matched_track_id IS NOT NULL",
+            "SELECT pt.matched_track_id AS id FROM playlist_tracks pt JOIN tracks t ON t.id = pt.matched_track_id "
+            f"WHERE pt.playlist_id = ? AND {live.replace('deleted_at', 't.deleted_at')}1",
             (int(target),),
         )
     elif sel_type == "track":
         rows = conn.execute(
-            "SELECT id FROM tracks WHERE deleted_at IS NULL AND id = ?", (int(target),)
+            f"SELECT id FROM tracks WHERE {live}id = ?", (int(target),)
         )
     else:
         return set()
@@ -228,22 +248,38 @@ def recompute_playlist_devices(conn: sqlite3.Connection, playlist_id: int) -> in
 
 
 def required_track_ids_for_device(conn: sqlite3.Connection, device_id: int,
-                                  exclude_autofit: bool = False) -> set[int]:
+                                  exclude_autofit: bool = False, include_deleted: bool = False,
+                                  exclude_playlist_id: int | None = None) -> set[int]:
+    """The tracks the device's selections bring to it. `exclude_playlist_id`
+    leaves out the selections of that one playlist (a not_on_device history
+    rule asking what else brings a track there)."""
     required: set[int] = set()
     sql = (
         "SELECT s.id, s.type, s.target FROM selections s "
         "JOIN selection_devices sd ON sd.selection_id = s.id "
         "WHERE sd.device_id = ?"
     )
+    params: list = [device_id]
     if exclude_autofit:
         sql += " AND s.type != 'autofit'"
-    for row in conn.execute(sql, (device_id,)):
-        required |= _resolve_selection_track_ids(conn, row["type"], row["target"], row["id"])
+    if exclude_playlist_id is not None:
+        sql += " AND NOT (s.type = 'playlist' AND s.target = ?)"
+        params.append(str(exclude_playlist_id))
+    for row in conn.execute(sql, params):
+        required |= _resolve_selection_track_ids(conn, row["type"], row["target"], row["id"],
+                                                 include_deleted=include_deleted)
     return required
 
 
 def recompute_device_state(conn: sqlite3.Connection, device_id: int, *,
                             commit: bool = True) -> None:
+    """What the device should hold, from its selections. A track whose file
+    left the library while the device holds it becomes 'gone', never
+    'removed': a file leaving the server doesn't delete it from a device on
+    its own. The device then keeps or deletes it (POST /api/device/gone, or
+    an ack of "removed"). A selection that was dropped still removes its
+    tracks, gone ones included."""
+    selected = required_track_ids_for_device(conn, device_id, include_deleted=True)
     required = required_track_ids_for_device(conn, device_id)
 
     existing = {
@@ -266,8 +302,60 @@ def recompute_device_state(conn: sqlite3.Connection, device_id: int, *,
                 "WHERE device_id=? AND track_id=?",
                 (device_id, track_id),
             )
+        elif status == "gone":
+            # The file is back in the library (the scan found it again): the
+            # device's copy is an ordinary delivered track again.
+            conn.execute(
+                "UPDATE device_track_state SET status='downloaded', updated_at=datetime('now') "
+                "WHERE device_id=? AND track_id=?",
+                (device_id, track_id),
+            )
         # status already 'pending', 'downloaded', or 'excluded' and still
         # required: untouched, never re-queued.
+
+    # A track whose file on the device is the person's own (matched by its
+    # tags, own_file) is never one the device is told to delete, nor asked
+    # whether to: when Trobar would remove it, or call it gone, the server
+    # forgets it instead, and the file stays a device extra.
+    own = {r[0] for r in conn.execute(
+        "SELECT track_id FROM device_track_state WHERE device_id = ? AND own_file = 1", (device_id,))}
+
+    def forget(track_id: int) -> None:
+        conn.execute("DELETE FROM device_track_state WHERE device_id=? AND track_id=?", (device_id, track_id))
+        existing.pop(track_id, None)
+
+    # A delivered track whose file left the library while still selected:
+    # 'gone', on every device, whatever its source of truth; it tells, it
+    # deletes nothing.
+    for track_id, status in list(existing.items()):
+        if status == "downloaded" and track_id in selected and track_id not in required:
+            if track_id in own:
+                forget(track_id)
+                continue
+            conn.execute(
+                "UPDATE device_track_state SET status='gone', updated_at=datetime('now') "
+                "WHERE device_id=? AND track_id=?",
+                (device_id, track_id),
+            )
+            existing[track_id] = "gone"
+
+    # A gone track whose file is back, but which no selection holds any more
+    # (an auto-fill set rebuilt, or a selection dropped, while it was
+    # missing): « no longer on the server » is no longer true, so it is an
+    # ordinary delivered track again. What becomes of a delivered track no
+    # selection needs follows the device's source of truth, below: a device
+    # that keeps its own list keeps it, as it would any other.
+    unheld = [t for t, s in existing.items() if s == "gone" and t not in selected]
+    if unheld:
+        marks = ",".join("?" * len(unheld))
+        for (track_id,) in conn.execute(
+                f"SELECT id FROM tracks WHERE deleted_at IS NULL AND id IN ({marks})", unheld).fetchall():
+            conn.execute(
+                "UPDATE device_track_state SET status='downloaded', updated_at=datetime('now') "
+                "WHERE device_id=? AND track_id=?",
+                (device_id, track_id),
+            )
+            existing[track_id] = "downloaded"
 
     # #63: a 'device'-sourced device is never told to delete a track just
     # because no selection currently requires it — the server can still ADD
@@ -280,7 +368,12 @@ def recompute_device_state(conn: sqlite3.Connection, device_id: int, *,
         "SELECT source_of_truth FROM devices WHERE id = ?", (device_id,)
     ).fetchone()
     if row is None or row["source_of_truth"] != "device":
-        for track_id, status in existing.items():
+        for track_id, status in list(existing.items()):
+            if status == "gone" and track_id in selected:
+                continue  # still selected, its file left: the device decides
+            if track_id in own and track_id not in required:
+                forget(track_id)
+                continue
             if track_id not in required and status != "removed":
                 conn.execute(
                     "UPDATE device_track_state SET status='removed', updated_at=datetime('now') "
@@ -308,15 +401,19 @@ def prune_preview_count(conn: sqlite3.Connection, device_id: int) -> int:
     switching Keep device content off (source_of_truth back to 'server')
     removes from it at its next sync, since recompute_device_state then marks
     them 'removed'. Only 'downloaded' counts: a pending or excluded track
-    isn't on the device, so marking it removed deletes nothing there. Reads
+    isn't on the device, so marking it removed deletes nothing there. Nor
+    does a file that is the person's own (own_file): it is forgotten, not
+    removed. Reads
     the same required set recompute_device_state prunes against, and writes
     nothing."""
-    required = required_track_ids_for_device(conn, device_id)
+    selected = required_track_ids_for_device(conn, device_id, include_deleted=True)
     rows = conn.execute(
-        "SELECT track_id FROM device_track_state WHERE device_id = ? AND status = 'downloaded'",
+        "SELECT track_id FROM device_track_state WHERE device_id = ? AND status IN ('downloaded', 'gone') "
+        "AND own_file = 0",
         (device_id,),
     )
-    return sum(1 for row in rows if row["track_id"] not in required)
+    # A selected track whose file left becomes 'gone', not removed.
+    return sum(1 for row in rows if row["track_id"] not in selected)
 
 
 # The playlists selected for a device: the ids its Play choice may name.

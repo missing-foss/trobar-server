@@ -4,7 +4,7 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // The Gaps sub-tab of Playlists: every visible playlist's unresolved tracks,
 // grouped by album, with Exclude and "Request from Lidarr" for ticked

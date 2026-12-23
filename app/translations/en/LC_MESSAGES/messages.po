@@ -102,14 +102,6 @@ msgid "Share not found"
 msgstr ""
 
 #, python-brace-format
-msgid "Profile, {n} invitation"
-msgstr ""
-
-#, python-brace-format
-msgid "Profile, {n} invitations"
-msgstr ""
-
-#, python-brace-format
 msgid "{n} invitation waiting"
 msgstr ""
 
@@ -283,6 +275,326 @@ msgid ""
 msgstr ""
 
 msgid "Your original was kept: it's still shared with someone else."
+msgstr ""
+
+#: js_i18n.py:732
+#, python-brace-format
+msgid ""
+"Connected on {date}. Spotify ends every connection after 6 months, so "
+"Trobar asks you to reconnect before {expires}."
+msgstr ""
+
+#: js_i18n.py:735
+#, python-brace-format
+msgid ""
+"Spotify ends this connection on {date}, in {n} day: it lasts 6 months, "
+"and only connecting again starts a new 6 months. Reconnect now and "
+"nothing stops syncing."
+msgstr ""
+
+#: js_i18n.py:737
+#, python-brace-format
+msgid ""
+"Spotify ends this connection on {date}, in {n} days: it lasts 6 months, "
+"and only connecting again starts a new 6 months. Reconnect now and "
+"nothing stops syncing."
+msgstr ""
+
+#: js_i18n.py:740
+msgid ""
+"Spotify ends every connection 6 months after it was made, and this one "
+"was made before Trobar kept the date, so Trobar can't warn you in time. "
+"Reconnect once to start a new 6 months that Trobar can count."
+msgstr ""
+
+#: js_i18n.py:743
+#, python-brace-format
+msgid "Spotify ended the connection on {date}: connections last 6 months."
+msgstr ""
+
+#: js_i18n.py:744
+#, python-brace-format
+msgid ""
+"Trobar lost access to your Spotify account on {date}: the connection was "
+"removed from your Spotify account, Spotify ended it, or this server can "
+"no longer read it."
+msgstr ""
+
+#: js_i18n.py:746
+#, python-brace-format
+msgid ""
+"Spotify refused this server's Spotify app on {date}, so your Spotify "
+"connection can't be used until an admin checks the app's details."
+msgstr ""
+
+#: js_i18n.py:746
+msgid ""
+"This server no longer has a Spotify app set up, so your Spotify "
+"connection can't be used."
+msgstr ""
+
+#: js_i18n.py:749
+#, python-brace-format
+msgid ""
+"Your {n} Spotify playlist stopped syncing, and Trobar deletes it here on "
+"{date} unless you reconnect. Copies you keep stay."
+msgstr ""
+
+#: js_i18n.py:751
+#, python-brace-format
+msgid ""
+"Your {n} Spotify playlists stopped syncing, and Trobar deletes them here "
+"on {date} unless you reconnect. Copies you keep stay."
+msgstr ""
+
+#: js_i18n.py:755
+#, python-brace-format
+msgid ""
+"Trobar deletes your {n} Spotify playlist here on {date} unless an admin "
+"sets the app up again. Copies you keep stay."
+msgstr ""
+
+#: js_i18n.py:757
+#, python-brace-format
+msgid ""
+"Trobar deletes your {n} Spotify playlists here on {date} unless an admin "
+"sets the app up again. Copies you keep stay."
+msgstr ""
+
+#: js_i18n.py:760
+msgid "Connect again to sync your Spotify playlists."
+msgstr ""
+
+#: js_i18n.py:761
+msgid "Reconnect Spotify"
+msgstr ""
+
+#: js_i18n.py:762
+msgid "Spotify: connection ended"
+msgstr ""
+
+#: js_i18n.py:763 js_i18n.py:766
+msgid "Spotify connection ended"
+msgstr ""
+
+#: js_i18n.py:764
+#, python-brace-format
+msgid "Spotify: reconnect by {date}"
+msgstr ""
+
+#: js_i18n.py:765
+msgid "Spotify: reconnect once"
+msgstr ""
+
+#: js_i18n.py:767
+#, python-brace-format
+msgid ""
+"Trobar deletes your Spotify playlists here on {date} unless you "
+"reconnect. Keep a copy of your own first on your Profile."
+msgstr ""
+
+#: js_i18n.py:769
+#, python-brace-format
+msgid ""
+"This server no longer has a Spotify app set up. Trobar deletes your "
+"Spotify playlists here on {date} unless an admin sets it up again."
+msgstr ""
+
+#: js_i18n.py:773
+#, python-brace-format
+msgid ""
+"Spotify refused this server's Spotify app. Trobar deletes your Spotify "
+"playlists here on {date} unless an admin fixes the app's details."
+msgstr ""
+
+#: js_i18n.py:771
+#, python-brace-format
+msgid "Reconnect Spotify by {date}"
+msgstr ""
+
+#: js_i18n.py:772
+msgid ""
+"Spotify ends every connection after 6 months. Reconnecting starts a new 6"
+" months."
+msgstr ""
+
+#: js_i18n.py:774
+msgid "Reconnect Spotify once"
+msgstr ""
+
+#: js_i18n.py:775
+msgid ""
+"It was connected before Trobar kept the date, so Trobar can't warn you "
+"before Spotify ends it."
+msgstr ""
+
+#: js_i18n.py:731
+#, python-brace-format
+msgid "Keep a copy of “{title}”?"
+msgstr ""
+
+#: js_i18n.py:733
+#, python-brace-format
+msgid ""
+"Trobar makes a playlist of your own, “{title}”, from this Spotify "
+"playlist's {n} track. It keeps no Spotify ids, covers or links, and "
+"Spotify's changes no longer reach it. The Spotify playlist itself goes on"
+" syncing until you disconnect."
+msgstr ""
+
+#: js_i18n.py:736
+#, python-brace-format
+msgid ""
+"Trobar makes a playlist of your own, “{title}”, from this Spotify "
+"playlist's {n} tracks. It keeps no Spotify ids, covers or links, and "
+"Spotify's changes no longer reach it. The Spotify playlist itself goes on"
+" syncing until you disconnect."
+msgstr ""
+
+#: js_i18n.py:740
+msgid "Keep copies of my playlists?"
+msgstr ""
+
+#: js_i18n.py:742
+#, python-brace-format
+msgid ""
+"Trobar makes a playlist of your own from the {n} Spotify playlist you "
+"made, with no Spotify ids, covers or links. Spotify's changes no longer "
+"reach the copy, and the Spotify playlist goes on syncing until you "
+"disconnect."
+msgstr ""
+
+#: js_i18n.py:745
+#, python-brace-format
+msgid ""
+"Trobar makes a playlist of your own from each of the {n} Spotify "
+"playlists you made, with no Spotify ids, covers or links. Spotify's "
+"changes no longer reach the copies, and the Spotify playlists go on "
+"syncing until you disconnect."
+msgstr ""
+
+#: js_i18n.py:750
+#, python-brace-format
+msgid ""
+"The {n} playlist you follow but didn't make isn't copied: it isn't yours "
+"to keep."
+msgstr ""
+
+#: js_i18n.py:751
+#, python-brace-format
+msgid ""
+"The {n} playlists you follow but didn't make aren't copied: they aren't "
+"yours to keep."
+msgstr ""
+
+#: js_i18n.py:754
+#, python-brace-format
+msgid ""
+"Trobar hasn't yet read who made {n} of your Spotify playlists, so it "
+"can't be kept until the next playlist sync."
+msgstr ""
+
+#: js_i18n.py:756
+#, python-brace-format
+msgid ""
+"Trobar hasn't yet read who made {n} of your Spotify playlists, so they "
+"can't be kept until the next playlist sync."
+msgstr ""
+
+#: js_i18n.py:762
+#, python-brace-format
+msgid ""
+"You already kept a copy of {n} of your playlists: that copy stays, and "
+"the playlist isn't copied again."
+msgstr ""
+
+#: js_i18n.py:764
+#, python-brace-format
+msgid ""
+"You already kept copies of {n} of your playlists: those copies stay, and "
+"those playlists aren't copied again."
+msgstr ""
+
+#: js_i18n.py:760
+#, python-brace-format
+msgid "The {n} track not in your library"
+msgstr ""
+
+#: js_i18n.py:761
+#, python-brace-format
+msgid "The {n} tracks not in your library"
+msgstr ""
+
+#: js_i18n.py:764
+#, python-brace-format
+msgid "The copy holds the {n} track found in your library."
+msgstr ""
+
+#: js_i18n.py:765
+#, python-brace-format
+msgid "The copy holds the {n} tracks found in your library."
+msgstr ""
+
+#: js_i18n.py:767
+msgid "The copies hold only the tracks found in your library."
+msgstr ""
+
+#: js_i18n.py:768
+msgid "Keep a copy"
+msgstr ""
+
+#: js_i18n.py:769
+#, python-brace-format
+msgid "Keep {n} copy"
+msgstr ""
+
+#: js_i18n.py:769
+#, python-brace-format
+msgid "Keep {n} copies"
+msgstr ""
+
+#: js_i18n.py:770
+#, python-brace-format
+msgid "Kept {n} copy in your playlists."
+msgstr ""
+
+#: js_i18n.py:770
+#, python-brace-format
+msgid "Kept {n} copies in your playlists."
+msgstr ""
+
+#: js_i18n.py:772
+#, python-brace-format
+msgid "Keep a copy of my own playlist ({n})"
+msgstr ""
+
+#: js_i18n.py:773
+#, python-brace-format
+msgid "Keep copies of my own playlists ({n})"
+msgstr ""
+
+#: js_i18n.py:776
+#, python-brace-format
+msgid ""
+"The {n} playlist you follow but didn't make is deleted: it isn't yours to"
+" keep."
+msgstr ""
+
+#: js_i18n.py:777
+#, python-brace-format
+msgid ""
+"The {n} playlists you follow but didn't make are deleted: they aren't "
+"yours to keep."
+msgstr ""
+
+#: js_i18n.py:780
+#, python-brace-format
+msgid "Your {n} Spotify playlist goes, from here, your devices and your mirrors."
+msgstr ""
+
+#: js_i18n.py:781
+#, python-brace-format
+msgid "All {n} Spotify playlists go, from here, your devices and your mirrors."
 msgstr ""
 
 msgid "Share with…"
@@ -538,6 +850,695 @@ msgstr ""
 msgid "{gb} GB headroom"
 msgstr ""
 
+msgid ""
+"Last.fm refused your API key: since December 1st, 2026, keys need a "
+"Last.fm Pro account. Use ListenBrainz, Koito or Maloja instead, or clear "
+"the key to use this server's."
+msgstr ""
+
+msgid ""
+"Last.fm refused your API key: since December 1st, 2026, keys need a "
+"Last.fm Pro account. Use ListenBrainz, Koito or Maloja instead."
+msgstr ""
+
+msgid ""
+"Last.fm refused this server's API key: since December 1st, 2026, keys "
+"need a Last.fm Pro account. Ask your admin, or use ListenBrainz, Koito or"
+" Maloja instead."
+msgstr ""
+
+msgid "Your Last.fm key was refused, so this server's key is used."
+msgstr ""
+
+msgid ""
+"Since December 1st, 2026, Last.fm only answers a key whose owner has a "
+"Last.fm Pro account. That holds for both keys here, and for each person's"
+" own."
+msgstr ""
+
+msgid "No similar artists:"
+msgstr ""
+
+msgid "Last.fm refused the API key"
+msgstr ""
+
+msgid "This Koito asks for a sign-in: add your Koito API key to read it."
+msgstr ""
+
+msgid "Koito refused this API key. Check it in Koito, or create a new one."
+msgstr ""
+
+msgid "Koito API key"
+msgstr ""
+
+msgid "Add a playlist source"
+msgstr ""
+
+msgid "Add a playlist source…"
+msgstr ""
+
+msgid "an app registered at developer.spotify.com: its client ID and secret"
+msgstr ""
+
+msgid "an app registered at developer.tidal.com: its client ID and secret"
+msgstr ""
+
+msgid "Each member's own Spotify playlists, once they connect their account."
+msgstr ""
+
+msgid "Each member's own Tidal playlists, once they connect their account."
+msgstr ""
+
+msgid "its address and a long-lived token"
+msgstr ""
+
+msgid ""
+"Its playlists sync like your library source's, and can be mirrored and "
+"sent to devices."
+msgstr ""
+
+msgid "No playlist source besides the library source yet."
+msgstr ""
+
+msgid "Playlist files on disk"
+msgstr ""
+
+msgid ""
+"Playlists from an extra folder, or from an exported iTunes or Apple Music"
+" library. Playlist files under your music folder are always read."
+msgstr ""
+
+msgid "Spotify (experimental)"
+msgstr ""
+
+msgid "the folder's or the file's path"
+msgstr ""
+
+msgid "The playlists of a Music Assistant server."
+msgstr ""
+
+msgid ""
+"Where playlists come from besides your library source: playlist files on "
+"disk, Music Assistant, or a streaming service."
+msgstr ""
+
+msgid "A folder of .m3u files"
+msgstr ""
+
+msgid ""
+"Each mirrored playlist as a .m3u file Trobar keeps up to date, for any "
+"player that reads the folder."
+msgstr ""
+
+msgid "a folder Trobar can write to"
+msgstr ""
+
+msgid "Each mirrored playlist as a playlist on a Subsonic or Navidrome server."
+msgstr ""
+
+msgid "its address, a username and a password"
+msgstr ""
+
+msgid "Each mirrored playlist as a playlist on a Jellyfin server."
+msgstr ""
+
+msgid "its address, an API key and a username"
+msgstr ""
+
+msgid "Each mirrored playlist as a playlist on an Emby server."
+msgstr ""
+
+msgid ""
+"Each mirrored playlist as a playlist on a Plex server, owned by the "
+"token's account."
+msgstr ""
+
+msgid "its address and a Plex token"
+msgstr ""
+
+msgid ""
+"Where members can mirror a playlist to. Music Assistant mirrors use its "
+"playlist source's connection."
+msgstr ""
+
+msgid "Add a mirror target…"
+msgstr ""
+
+msgid ""
+"No mirror target yet. Add one to let members copy a playlist to a folder "
+"or to another music server."
+msgstr ""
+
+msgid "Add a mirror target"
+msgstr ""
+
+msgid ""
+"Once it's saved, members can mirror their playlists to it from the "
+"Playlists tab."
+msgstr ""
+
+msgid ""
+"Register an app at developer.tidal.com to get these. Unlike the library "
+"source, this doesn't connect a shared library — each household member "
+"links their own Tidal account individually, in their own Profile tab."
+msgstr ""
+
+msgid ""
+"Optional — lets any user mirror a playlist to a playlist on this "
+"Subsonic/Navidrome server instead of (or alongside) a .m3u file. Matches "
+"tracks on the target server by artist/album/title, so it works best when "
+"it indexes the same music library. Clear all three fields and save to "
+"stop mirroring to it entirely."
+msgstr ""
+
+msgid ""
+"Optional — lets any user mirror a playlist to a playlist on this Jellyfin"
+" server instead of (or alongside) the other mirror targets. Matches "
+"tracks on the target server by artist/album/title, so it works best when "
+"it indexes the same music library. Clear all three fields and save to "
+"stop mirroring to it entirely."
+msgstr ""
+
+msgid ""
+"Optional — lets any user mirror a playlist to a playlist on this Emby "
+"server instead of (or alongside) the other mirror targets. Matches tracks"
+" on the target server by artist/album/title, so it works best when it "
+"indexes the same music library. Clear all three fields and save to stop "
+"mirroring to it entirely."
+msgstr ""
+
+msgid "Status"
+msgstr ""
+
+msgid "Health"
+msgstr ""
+
+msgid "Background tasks"
+msgstr ""
+
+msgid "Last checked:"
+msgstr ""
+
+msgid "kept current while this page is open"
+msgstr ""
+
+msgid "Check now"
+msgstr ""
+
+msgid "Your syncs"
+msgstr ""
+
+msgid "Your devices, and how their last sync went."
+msgstr ""
+
+msgid "Your accounts"
+msgstr ""
+
+msgid "The services linked to your profile, and whether Trobar can read them."
+msgstr ""
+
+#, python-brace-format
+msgid "synced {time}"
+msgstr ""
+
+msgid "up to date"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} track waiting for the next sync"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} tracks waiting for the next sync"
+msgstr ""
+
+msgid "No device of yours yet."
+msgstr ""
+
+msgid "No service is linked to your profile."
+msgstr ""
+
+msgid "connected"
+msgstr ""
+
+msgid "connected, read only: reconnect to share playlists"
+msgstr ""
+
+msgid "doesn't answer"
+msgstr ""
+
+msgid "refused: this key needs Last.fm Pro"
+msgstr ""
+
+msgid "refused: this server's key needs Last.fm Pro"
+msgstr ""
+
+msgid "asks for a sign-in: add your API key"
+msgstr ""
+
+msgid "refused your API key"
+msgstr ""
+
+msgid "Open in Profile"
+msgstr ""
+
+msgid "Waiting to send"
+msgstr ""
+
+msgid "Sent"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} track to go"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} tracks to go"
+msgstr ""
+
+msgid "on the device"
+msgstr ""
+
+msgid "(no longer in the library)"
+msgstr ""
+
+msgid "Auto-fill"
+msgstr ""
+
+msgid "By device"
+msgstr ""
+
+msgid "By item"
+msgstr ""
+
+msgid "Nothing goes to this device yet."
+msgstr ""
+
+msgid "Remove from this device"
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"Remove {item} from {device}? Its {n} track ({size}) is deleted from "
+"{device} at its next sync."
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"Remove {item} from {device}? Its {n} tracks ({size}) are deleted from "
+"{device} at its next sync."
+msgstr ""
+
+msgid "Tracks"
+msgstr ""
+
+msgid "not sent yet: in the basket"
+msgstr ""
+
+#, python-brace-format
+msgid "selected by {name}"
+msgstr ""
+
+msgid "set on the device's card"
+msgstr ""
+
+#, python-brace-format
+msgid "{gb} GB free on the card"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} MB"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} track · up to {pct}%"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} track · {size}"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} tracks · up to {pct}%"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} tracks · {size}"
+msgstr ""
+
+msgid "Add to a device…"
+msgstr ""
+
+msgid "Back to playlists"
+msgstr ""
+
+msgid "Not on any device yet."
+msgstr ""
+
+#, python-brace-format
+msgid "Open {title}"
+msgstr ""
+
+msgid "Where it syncs"
+msgstr ""
+
+#, python-brace-format
+msgid "owned by {name}"
+msgstr ""
+
+#, python-brace-format
+msgid "read-only here: its content follows {source}"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} artist"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} artists"
+msgstr ""
+
+msgid ""
+"tagged must be a list of entries with a path, an artist, an album and a "
+"title as text, and a duration in seconds."
+msgstr ""
+
+msgid "from ListenBrainz"
+msgstr ""
+
+msgid "from Last.fm"
+msgstr ""
+
+msgid "No similar artists: this artist's tags have no MusicBrainz id."
+msgstr ""
+
+msgid ""
+"You can let Trobar look it up on MusicBrainz: Administration, Listening, "
+"Similar artists."
+msgstr ""
+
+msgid "No similar artists: MusicBrainz has no artist under this name."
+msgstr ""
+
+msgid "Look up artists' MusicBrainz ids on musicbrainz.org"
+msgstr ""
+
+msgid "Similar artists"
+msgstr ""
+
+msgid "Ask ListenBrainz for similar artists"
+msgstr ""
+
+msgid ""
+"When someone opens an artist's page, Trobar sends that artist's "
+"MusicBrainz id to ListenBrainz and shows the similar artists that are in "
+"the library. Off: similar artists come from Last.fm only, where a working"
+" key exists, and nothing is sent to ListenBrainz."
+msgstr ""
+
+msgid ""
+"ListenBrainz knows an artist by its MusicBrainz id. Most tagged music "
+"carries it; for an artist whose tags don't, Trobar can ask "
+"musicbrainz.org, once per artist, at most one request a second, and "
+"remember the answer. It sends the artist's name and the title of one of "
+"its tracks. Off: those artists show no similar artists from ListenBrainz,"
+" and nothing is sent."
+msgstr ""
+
+msgid ""
+"No similar artists: ListenBrainz isn't asked on this server, and Last.fm "
+"has none in the library."
+msgstr ""
+
+msgid "You can turn ListenBrainz on: Administration, Listening, Similar artists."
+msgstr ""
+
+#, python-brace-format
+msgid "Allowed at plex.tv as {account}: which server?"
+msgstr ""
+
+msgid "Allowed at plex.tv: which server?"
+msgstr ""
+
+msgid "Connect Plex…"
+msgstr ""
+
+msgid "Connect again…"
+msgstr ""
+
+#, python-brace-format
+msgid "Connected on {date} as {account}, to the Plex server “{server}”"
+msgstr ""
+
+#, python-brace-format
+msgid "Connected on {date}, to the Plex server “{server}”"
+msgstr ""
+
+msgid ""
+"Disconnect forgets the key here. To remove Trobar from your Plex account "
+"too, use Authorized Devices in your Plex account settings."
+msgstr ""
+
+msgid ""
+"For a Plex server that can't reach plex.tv. Saving one replaces a "
+"connected key."
+msgstr ""
+
+msgid "Open plex.tv again"
+msgstr ""
+
+msgid ""
+"Opens plex.tv in a new tab, where you sign in and allow Trobar. Trobar "
+"then asks plex.tv for a key to this one Plex server and keeps only that "
+"key, not your Plex account's."
+msgstr ""
+
+msgid "Paste a Plex token instead"
+msgstr ""
+
+msgid ""
+"Plex no longer accepts Trobar's key. It was removed under Authorized "
+"Devices, or you signed out everywhere. Playlists stay as they were until "
+"you connect again."
+msgstr ""
+
+msgid "Plex server"
+msgstr ""
+
+msgid ""
+"Sign in at plex.tv in the tab that opened and allow Trobar. This page "
+"updates by itself once you do."
+msgstr ""
+
+msgid "That choice has expired. Connect again."
+msgstr ""
+
+msgid "Trobar is no longer connected to that server. Connect again."
+msgstr ""
+
+msgid ""
+"The Plex account you allowed reaches no Plex server. Sign in at plex.tv "
+"with the account that owns the server, or one it is shared with, then "
+"connect again."
+msgstr ""
+
+#, python-brace-format
+msgid "The request expires at {time} (in {n} minute)."
+msgstr ""
+
+#, python-brace-format
+msgid "The request expires at {time} (in {n} minutes)."
+msgstr ""
+
+msgid "Type the Plex URL first."
+msgstr ""
+
+msgid "Use this server"
+msgstr ""
+
+msgid "Waiting for your approval at plex.tv"
+msgstr ""
+
+msgid ""
+"Your Plex account reaches more than one server, and none answers at the "
+"URL above. Pick the one with your music:"
+msgstr ""
+
+msgid ""
+"Your Plex account reaches more than one server, and none answers at the "
+"URL above. Pick the one the copies go to:"
+msgstr ""
+
+msgid ""
+"Plex no longer accepts Trobar's key for the mirror target. It was removed "
+"under Authorized Devices, or you signed out everywhere. Nothing is "
+"mirrored to Plex until you connect again."
+msgstr ""
+
+msgid "Disconnect Plex first, then clear the URL."
+msgstr ""
+
+msgid "plex.tv did not answer. Try again in a moment."
+msgstr ""
+
+msgid "shared with you"
+msgstr ""
+
+#, python-brace-format
+msgid "shared with you by {owner}"
+msgstr ""
+
+msgid "yours"
+msgstr ""
+
+msgid "Connect with Quick Connect…"
+msgstr ""
+
+msgid "Waiting for you to approve the code"
+msgstr ""
+
+#, python-brace-format
+msgid "Connected on {date} as {account}"
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"Trobar shows as a device of {account} under Dashboard › Devices. Removing"
+" it there also ends the connection."
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"The code expires at {time} (in {n} minute). This page updates by itself "
+"once you approve."
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"The code expires at {time} (in {n} minutes). This page updates by itself "
+"once you approve."
+msgstr ""
+
+msgid ""
+"Jellyfin no longer accepts Trobar's sign-in: the account's password "
+"changed, or Trobar was removed under Dashboard › Devices. Playlists stay "
+"as they were until you connect again."
+msgstr ""
+
+msgid ""
+"Quick Connect is turned off on this Jellyfin server. An administrator can"
+" turn it on under Dashboard › General › Enable Quick Connect, or paste an"
+" API key below."
+msgstr ""
+
+msgid ""
+"Trobar shows a code. You approve it in any Jellyfin app you're signed in "
+"to, and Trobar reads your playlists as you."
+msgstr ""
+
+msgid ""
+"In a Jellyfin app where you're signed in, open Settings › Quick Connect "
+"and enter:"
+msgstr ""
+
+msgid "Open Jellyfin's Quick Connect page"
+msgstr ""
+
+msgid ""
+"Members' own playlists: not read while connected this way. They need an "
+"API key (below) so Trobar can read every member's playlists; those "
+"already synced stay as they are."
+msgstr ""
+
+msgid "Paste an API key instead"
+msgstr ""
+
+msgid ""
+"An API key from Dashboard › API Keys. Members' own playlists need it: "
+"with Quick Connect, Trobar reads only your account's playlists. Saving "
+"one replaces a connection."
+msgstr ""
+
+msgid "Type the Jellyfin URL first."
+msgstr ""
+
+msgid "Jellyfin did not answer at this URL. Check it and try again."
+msgstr ""
+
+msgid ""
+"This server has a Spotify app, so Spotify's developer terms apply, and "
+"they don't allow reading playlists from their links. Connect your Spotify"
+" account on Profile instead."
+msgstr ""
+
+msgid ""
+"Public YouTube Music and Tidal playlists only — no account and no sign-"
+"in. Trobar reads the playlist and matches its tracks against your own "
+"library; nothing is sent to these services and nothing is downloaded from"
+" them."
+msgstr ""
+
+msgid ""
+"Spotify links aren't taken on this server: it has a Spotify app, and "
+"Spotify's developer terms don't allow reading playlists from their links."
+" Connect your Spotify account on Profile instead."
+msgstr ""
+
+#, python-brace-format
+msgid "{n} Spotify playlist link was removed"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} Spotify playlist links were removed"
+msgstr ""
+
+msgid ""
+"This server has a Spotify app, so Spotify's developer terms apply, and "
+"they don't allow reading playlists from their links. Their playlists went"
+" too, from your devices and mirrors as well. Connect your Spotify account"
+" on Profile instead."
+msgstr ""
+
+msgid ""
+"Saving both Spotify credentials removes every Spotify playlist link and "
+"the playlists made from them. Confirm it to go on."
+msgstr ""
+
+msgid "Remove every Spotify playlist link?"
+msgstr ""
+
+msgid "Remove them and save"
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"Saving both credentials removes {n} Spotify playlist link that members "
+"added."
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"Saving both credentials removes {n} Spotify playlist links that members "
+"added."
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"{n} playlist made from Spotify links goes too, with its copies on devices"
+" and its mirrors."
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"{n} playlists made from Spotify links go too, with their copies on "
+"devices and their mirrors."
+msgstr ""
+
+msgid ""
+"With a Spotify app, Spotify's developer terms apply, and they don't allow"
+" reading playlists from their links. This can't be undone."
+msgstr ""
+
 #: main.py:1351 main.py:1546 main.py:1731 main.py:5927
 msgid "Connected"
 msgstr ""
@@ -614,8 +1615,11 @@ msgstr ""
 msgid "server URL, API key and username"
 msgstr ""
 
+msgid "server URL, and your approval with Quick Connect (or an API key)"
+msgstr ""
+
 #: main.py:1384
-msgid "server URL and token"
+msgid "server URL, and your approval at plex.tv (or a token)"
 msgstr ""
 
 #: main.py:1385
@@ -682,6 +1686,10 @@ msgstr ""
 msgid "Enter {provider}'s connection details and test them."
 msgstr ""
 
+#, python-brace-format
+msgid "Type {provider}'s address, then connect."
+msgstr ""
+
 #: main.py:1402
 msgid ""
 "Nothing to connect: Filesystem reads playlists from the music folder "
@@ -703,6 +1711,9 @@ msgstr ""
 
 #: main.py:1406
 msgid "Test the connection to continue."
+msgstr ""
+
+msgid "Connect to continue."
 msgstr ""
 
 #: main.py:1407
@@ -889,6 +1900,16 @@ msgstr ""
 msgid "Nothing is saved until the last step."
 msgstr ""
 
+msgid ""
+"The library source changes only at the last step. Connecting replaces the "
+"token or API key saved before, and Cancel doesn't bring it back."
+msgstr ""
+
+msgid ""
+"The library source changes only at the last step. Cancel undoes a connection "
+"made here."
+msgstr ""
+
 #: main.py:1460
 #, python-brace-format
 msgid "Switch to {provider}"
@@ -937,6 +1958,10 @@ msgstr ""
 #, python-brace-format
 msgid "{provider} couldn't be synced for {user}: {reason}. Its playlists are unchanged."
 msgstr "{provider} couldn't be synced for {user}: {reason}. Its playlists are unchanged."
+
+#: main.py
+msgid "Spotify's quota for this app is used up"
+msgstr "Spotify's quota for this app is used up"
 
 #: main.py:1472
 #, python-brace-format
@@ -1374,6 +2399,14 @@ msgstr ""
 msgid "New playlist"
 msgstr ""
 
+#: main.py
+msgid "Ascending"
+msgstr "Ascending"
+
+#: main.py
+msgid "Descending"
+msgstr "Descending"
+
 #: main.py:1584
 msgid "New playlist…"
 msgstr ""
@@ -1637,6 +2670,37 @@ msgstr ""
 msgid "Couldn't load or save — try again."
 msgstr ""
 
+#: main.py:1292
+#, python-brace-format
+msgid "{count} no longer on the server"
+msgstr ""
+
+#: main.py:1293
+msgid "See which tracks"
+msgstr ""
+
+#: main.py:1294
+msgid "No longer on the server"
+msgstr ""
+
+#: main.py:1295
+msgid ""
+"Their files left your library. This device keeps its copies, and they "
+"still play, until someone decides on the device itself, in the Trobar "
+"app: keep them as the device's own, or delete them."
+msgstr ""
+
+#: main.py:1296
+msgid ""
+"Their files left your library. This watch keeps its copies: its app can't"
+" ask about them yet. They stay until they come back to the library, or "
+"until they are unselected for it."
+msgstr ""
+
+#: main.py:1297
+msgid "Couldn't load — try again."
+msgstr ""
+
 #: main.py:1656
 #, python-brace-format
 msgid "{count} not matched locally"
@@ -1706,6 +2770,12 @@ msgstr ""
 
 #: main.py:1683
 msgid "Mirror…"
+msgstr ""
+
+#: js_i18n.py:846
+msgid ""
+"Only playlists you made on Spotify can be mirrored: Spotify's terms don't"
+" allow copying someone else's playlist to another service."
 msgstr ""
 
 #: main.py:1684
@@ -2368,6 +3438,19 @@ msgstr ""
 
 #: main.py:1884
 msgid "Library scan progress"
+msgstr ""
+
+msgid "Scanning the library."
+msgstr ""
+
+#, python-brace-format
+msgid "Scanning the library since {when}."
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"Scan waiting since {when}: it starts once the background jobs ahead of it"
+" have finished."
 msgstr ""
 
 #: main.py:1888
@@ -3182,7 +4265,9 @@ msgid "{albums} albums · {gb} GB of most-played"
 msgstr ""
 
 #: main.py:2074
-msgid "Set up Last.fm on the owner's profile to rank most-played"
+msgid ""
+"Set up a listening history account on the owner's Profile to rank most "
+"played"
 msgstr ""
 
 #: main.py:2075
@@ -3215,8 +4300,72 @@ msgstr ""
 msgid "Possible duplicate tracks"
 msgstr ""
 
-#: main.py:2088
-msgid "Tracks the fingerprint pass gave up on"
+#: js_i18n.py:1433
+msgid "Files that couldn't be read or fingerprinted"
+msgstr ""
+
+#: js_i18n.py:1437
+msgid "A file leaves this list as soon as it reads again."
+msgstr ""
+
+#: js_i18n.py:1438
+msgid "Still fails"
+msgstr ""
+
+#: js_i18n.py:1439
+msgid "Failed once"
+msgstr ""
+
+#: js_i18n.py:1440
+msgid "Fingerprinted"
+msgstr ""
+
+#: js_i18n.py:1441
+msgid "First seen {first} · last try {last}"
+msgstr ""
+
+#: js_i18n.py:1442
+msgid "First seen {first}"
+msgstr ""
+
+#: js_i18n.py:1443
+msgid "Next try: when the file changes, or at a full rescan"
+msgstr ""
+
+#: js_i18n.py:1444
+msgid "Next try: at the next scan"
+msgstr ""
+
+#: js_i18n.py:1445
+msgid "No audio could be decoded from it"
+msgstr ""
+
+#: js_i18n.py:1446
+msgid "Too short to fingerprint"
+msgstr ""
+
+#: js_i18n.py:1447
+msgid "No audio stream in the file"
+msgstr ""
+
+#: js_i18n.py:1448
+msgid "Couldn't open the file"
+msgstr ""
+
+#: js_i18n.py:1449
+msgid "Damaged: the audio can't be decoded"
+msgstr ""
+
+#: js_i18n.py:1450
+msgid "Couldn't fingerprint it"
+msgstr ""
+
+#: js_i18n.py:1459
+msgid "Couldn't read the file"
+msgstr ""
+
+#: js_i18n.py:1451
+msgid "Damaged partway: fingerprinted from the part that reads"
 msgstr ""
 
 #: main.py:2089
@@ -3436,6 +4585,12 @@ msgstr ""
 msgid "Unknown mirror sink."
 msgstr ""
 
+#: playlists.py:508
+msgid ""
+"Only playlists you made on Spotify can be mirrored. Spotify's terms don't"
+" allow copying someone else's playlist to another service."
+msgstr ""
+
 #: main.py:3588 main.py:4006
 msgid "Name cannot be empty."
 msgstr ""
@@ -3458,6 +4613,10 @@ msgstr ""
 
 #: main.py:3672
 msgid "Unsupported artist image setting."
+msgstr ""
+
+#: web_common.py:235
+msgid "Unsupported player profile."
 msgstr ""
 
 #: main.py:3690
@@ -4054,9 +5213,6 @@ msgstr "Most tracks"
 msgid "Newest in Trobar"
 msgstr "Newest in Trobar"
 
-#: templates/index.html
-msgid "Name (A–Z)"
-msgstr "Name (A–Z)"
 
 #: templates/index.html:895
 msgid "Hide playlists with no local tracks"
@@ -4072,6 +5228,10 @@ msgstr ""
 
 #: templates/index.html:1066
 msgid "Added by public link"
+msgstr ""
+
+#: templates/index.html
+msgid "Open in Spotify"
 msgstr ""
 
 #: templates/index.html:943
@@ -4252,10 +5412,6 @@ msgstr ""
 msgid "Streaming accounts"
 msgstr ""
 
-#: templates/index.html:1723
-msgid "Connect Tidal"
-msgstr ""
-
 msgid "My Tidal app has playlists.write enabled"
 msgstr ""
 
@@ -4268,15 +5424,21 @@ msgstr ""
 msgid "Sharing playlists needs a new permission from Tidal."
 msgstr ""
 
+msgid "It refused Trobar's access, so its playlists stopped syncing. Connect it again on your Profile."
+msgstr ""
+
 msgid "Reconnect Tidal"
+msgstr ""
+
+#: templates/index.html:2307
+msgid ""
+"Your Spotify playlists sync as yours. They stay Spotify's: when you "
+"disconnect, Trobar deletes them here, as Spotify's terms require, unless "
+"you keep a copy first."
 msgstr ""
 
 #: templates/index.html:1726
 msgid "Connecting to Tidal failed. Please try again."
-msgstr ""
-
-#: templates/index.html:1745
-msgid "Connect Spotify"
 msgstr ""
 
 #: templates/index.html:1748
@@ -4289,10 +5451,6 @@ msgstr ""
 
 #: templates/index.html:1755 templates/index.html:1756
 msgid "Last.fm username"
-msgstr ""
-
-#: templates/index.html:1760 templates/index.html:1761
-msgid "Last.fm API key"
 msgstr ""
 
 #: templates/index.html:1765 templates/index.html:1766
@@ -4443,7 +5601,7 @@ msgid "Re-pair in app"
 msgstr ""
 
 #: templates/index.html:1933
-msgid "Replaces…"
+msgid "Replaces a device…"
 msgstr ""
 
 #: templates/index.html:1936
@@ -4471,6 +5629,11 @@ msgid "Enable"
 msgstr ""
 
 #: templates/index.html:2086
+msgid "Off"
+msgstr ""
+
+#: js_i18n.py:270
+msgctxt "state"
 msgid "Off"
 msgstr ""
 
@@ -4522,10 +5685,6 @@ msgstr ""
 
 #: templates/index.html:2199
 msgid "Playlist mirrors"
-msgstr ""
-
-#: templates/index.html:2203
-msgid "Background jobs"
 msgstr ""
 
 #: templates/index.html:2213
@@ -4791,14 +5950,6 @@ msgstr ""
 msgid "Client secret"
 msgstr ""
 
-#: templates/index.html:2657
-msgid ""
-"Register an app at developer.tidal.com to get these. Unlike "
-"Roon/Subsonic/Jellyfin above, this doesn't connect a shared library — "
-"each household member links their own Tidal account individually, in "
-"their own Profile tab."
-msgstr ""
-
 #: templates/index.html:2660
 msgid "Spotify (direct playlist provider) — experimental"
 msgstr ""
@@ -4808,8 +5959,8 @@ msgid ""
 "Register an app at developer.spotify.com to get these, with redirect URI "
 "<this server>/profile/spotify/callback. Like Tidal, each household member"
 " links their own Spotify account in their own Profile tab. Note: the "
-"person who registers the app needs Spotify Premium, and a Dev-Mode app is"
-" limited to 5 linked users."
+"person who registers the app needs Spotify Premium, and an app on "
+"Spotify's Personal tier serves at most 5 users."
 msgstr ""
 
 #: templates/index.html:2676
@@ -4829,9 +5980,43 @@ msgstr ""
 msgid "Playlist track matching"
 msgstr ""
 
-#: templates/index.html:2704
-msgid "AcoustID API key"
+#: templates/index.html:3250
+msgid "AcoustID application key"
+msgstr "AcoustID application key"
+
+#: templates/index.html:3263
+msgid "AcoustID user key"
+msgstr "AcoustID user key"
+
+#: templates/index.html:3264
+msgid "From your acoustid.org account"
+msgstr "From your acoustid.org account"
+
+#: templates/index.html:3266
+msgid ""
+"From 1 January 2027 AcoustID answers a lookup only when it also carries a"
+" user key. Sign in at acoustid.org and copy the key shown on your API key"
+" page. It is sent with every lookup, next to the application key, and is "
+"used for nothing else."
 msgstr ""
+"From 1 January 2027 AcoustID answers a lookup only when it also carries a"
+" user key. Sign in at acoustid.org and copy the key shown on your API key"
+" page. It is sent with every lookup, next to the application key, and is "
+"used for nothing else."
+
+#: templates/index.html:3270
+msgid ""
+"An application key is set but no user key. Lookups still work until 31 "
+"December 2026; from 1 January AcoustID refuses them, and tracks wait "
+"unchecked until a user key is added here."
+msgstr ""
+"An application key is set but no user key. Lookups still work until 31 "
+"December 2026; from 1 January AcoustID refuses them, and tracks wait "
+"unchecked until a user key is added here."
+
+#: main.py:982
+msgid "AcoustID needs a user key"
+msgstr "AcoustID needs a user key"
 
 #: templates/index.html:2705
 msgid "Optional — free key from acoustid.org"
@@ -4887,39 +6072,12 @@ msgstr ""
 msgid "Subsonic mirror-target URL"
 msgstr ""
 
-#: templates/index.html:2775
-msgid ""
-"Optional — lets any user mirror a playlist to a playlist on this "
-"Subsonic/Navidrome server instead of (or alongside) the .m3u file above. "
-"Matches tracks on the target server by artist/album/title, so it works "
-"best when it indexes the same music library. Clear all three fields and "
-"save to stop mirroring to it entirely."
-msgstr ""
-
 #: templates/index.html:2782
 msgid "Jellyfin mirror-target URL"
 msgstr ""
 
-#: templates/index.html:2812
-msgid ""
-"Optional — lets any user mirror a playlist to a playlist on this Jellyfin"
-" server instead of (or alongside) the sinks above. Matches tracks on the "
-"target server by artist/album/title, so it works best when it indexes the"
-" same music library. Clear all three fields and save to stop mirroring to"
-" it entirely."
-msgstr ""
-
 #: templates/index.html:2819
 msgid "Emby mirror-target URL"
-msgstr ""
-
-#: templates/index.html:2849
-msgid ""
-"Optional — lets any user mirror a playlist to a playlist on this Emby "
-"server instead of (or alongside) the sinks above. Matches tracks on the "
-"target server by artist/album/title, so it works best when it indexes the"
-" same music library. Clear all three fields and save to stop mirroring to"
-" it entirely."
 msgstr ""
 
 #: templates/index.html:2854
@@ -4929,10 +6087,11 @@ msgstr ""
 #: templates/index.html:2878
 msgid ""
 "Optional — lets any user mirror a playlist to a playlist on this Plex "
-"server. The copies belong to the token's Plex account. Tracks are matched"
-" by their folders and file name, then by artist/album/title, so it works "
-"best when Plex indexes the same music library. Clear both fields and save"
-" to stop mirroring to it entirely."
+"server. The copies belong to the Plex account that allowed Trobar, or the"
+" pasted token's. Tracks are matched by their folders and file name, then "
+"by artist/album/title, so it works best when Plex indexes the same music "
+"library. To stop mirroring to it entirely, disconnect, then clear the URL"
+" and save."
 msgstr ""
 
 #: templates/index.html:2889
@@ -5103,10 +6262,6 @@ msgid ""
 "provider ever becomes unreachable."
 msgstr ""
 
-#: templates/index.html:3127
-msgid "Check"
-msgstr ""
-
 #: templates/index.html:3161
 msgid "Library has never been scanned"
 msgstr ""
@@ -5245,11 +6400,7 @@ msgid "Support on Ko-fi"
 msgstr ""
 
 #: templates/index.html:250
-msgid "Thank"
-msgstr ""
-
-#: templates/index.html:250
-msgid "you"
+msgid "Thank [you]"
 msgstr ""
 
 #: templates/index.html:250
@@ -5319,6 +6470,10 @@ msgstr ""
 
 #: templates/index.html:3731
 msgid "New"
+msgstr ""
+
+#: templates/index.html:1439
+msgid "Keep a copy…"
 msgstr ""
 
 #: templates/index.html:3746
@@ -5863,7 +7018,7 @@ msgstr ""
 
 #: app/device_api.py
 #, python-format
-msgid "plays must be a list of at most %(n)d track_id and played_at pairs."
+msgid "plays must be a list of at most %(n)d plays, each a track_id or an artist and title, with played_at."
 msgstr ""
 
 #: app/user_profile.py
@@ -5992,8 +7147,9 @@ msgstr ""
 msgid "It rejected {n} plays, which won't be sent."
 msgstr ""
 
-#: app/main.py
-msgid "The ListenBrainz user token, the Maloja API key and the Last.fm session are stored encrypted."
+msgid ""
+"The ListenBrainz user token, the Maloja API key, the Koito API key and "
+"the Last.fm session are stored encrypted."
 msgstr ""
 
 #: app/main.py
@@ -6037,7 +7193,7 @@ msgid "since {since} · {n} run · {reason}"
 msgstr ""
 
 #: templates/index.html
-msgid "Every place a playlist sync reads from, and how its runs have gone. A source that fails {runs} runs in a row, for at least {hours} hours, shows in the header for admins until it recovers."
+msgid "Every place a playlist sync reads from, and how its runs have gone. A source that fails {runs} runs in a row, for at least {hours} hours, is in the admins' notifications until it recovers."
 msgstr ""
 
 #: templates/index.html
@@ -6054,14 +7210,6 @@ msgstr ""
 
 #: templates/index.html
 msgid "{user} (own listing)"
-msgstr ""
-
-#: templates/index.html
-msgid "{n} playlist sources are failing: {names}"
-msgstr ""
-
-#: templates/index.html
-msgid "{n} playlist source is failing: {names}"
 msgstr ""
 
 #: templates/index.html
@@ -6089,15 +7237,7 @@ msgid "OK"
 msgstr ""
 
 #: templates/index.html
-msgid "{source} has failed since {since}"
-msgstr ""
-
-#: templates/index.html
 msgid "Source"
-msgstr ""
-
-#: templates/index.html
-msgid "see Administration"
 msgstr ""
 
 #: templates/index.html
@@ -6240,4 +7380,842 @@ msgid "The size must be between {min} and {max} pixels."
 msgstr ""
 
 msgid "This cover address is not valid."
+msgstr ""
+
+#: app/main.py
+msgid "Fill from"
+msgstr ""
+
+#: app/main.py
+msgid "My library"
+msgstr ""
+
+#: app/main.py
+msgid "My listening history"
+msgstr ""
+
+#: app/main.py
+msgid "No listening history account yet"
+msgstr ""
+
+
+#: app/main.py
+msgid "Open my Profile"
+msgstr ""
+
+#: app/main.py
+msgid "The tracks I played most in the last"
+msgstr ""
+
+#: app/main.py
+msgid "Forgotten favourites"
+msgstr ""
+
+#: app/main.py
+msgid "Tracks I played before, and not once in the last"
+msgstr ""
+
+#: app/main.py
+msgid "Period"
+msgstr ""
+
+#: app/main.py
+msgid "30 days"
+msgstr ""
+
+#: app/main.py
+msgid "90 days"
+msgstr ""
+
+#: app/main.py
+msgid "6 months"
+msgstr ""
+
+#: app/main.py
+msgid "a year"
+msgstr ""
+
+
+#: app/main.py
+msgid "Order: most played first"
+msgstr ""
+
+
+#: app/main.py
+msgid "From your {source} account on your Profile. Tracks not in the library are left out."
+msgstr ""
+
+#: app/main.py
+msgid "From your {sources} and {last} accounts on your Profile. A track scrobbled to more than one counts once, with the higher count. Tracks not in the library are left out."
+msgstr ""
+
+#: app/main.py
+msgid "Add an account to see what this would hold."
+msgstr ""
+
+#: app/main.py
+msgid "A listening history service didn't answer, so nothing can be counted right now."
+msgstr ""
+
+#: app/main.py
+msgid "Try again in a moment. A saved playlist keeps its tracks until it answers."
+msgstr ""
+
+#: app/main.py
+msgid "None of the tracks played in this period is in the library."
+msgstr ""
+
+#: app/main.py
+msgid "{n} played tracks are in the library; the limit keeps the most played."
+msgstr ""
+
+#: main.py:1147
+msgid "Played lately, not yet on a device"
+msgstr ""
+
+#: main.py:1148
+msgid "that aren't on"
+msgstr ""
+
+#: main.py:1149
+msgid ""
+"Anything an album, an artist or another playlist already puts on it is "
+"left out. What this playlist puts there stays while it is in the period."
+msgstr ""
+
+#: main.py:1150
+msgid "Needs a device of yours: pair a phone or player first."
+msgstr ""
+
+#: main.py:1151
+msgid "Device"
+msgstr ""
+
+#: main.py:1152
+msgid "Pick a device"
+msgstr ""
+
+#: main.py:1153
+msgid "no device"
+msgstr ""
+
+#: main.py:1154
+msgid ""
+"The device this playlist was for has been removed. Pick another one; "
+"until then the playlist keeps its tracks."
+msgstr ""
+
+#: main.py:1155
+msgid "Pick a device to see what this would hold."
+msgstr ""
+
+#: main.py:1156
+#, python-brace-format
+msgid "Not yet on {device}"
+msgstr ""
+
+#: playlists.py:186
+msgid "playlist_id must be a playlist id."
+msgstr ""
+
+#: app/templates/index.html
+msgid "Trobar fills this playlist from your listening history and refills it once a day. Devices and mirrors treat it like any other playlist."
+msgstr ""
+
+#: app/main.py
+msgid "Add your Last.fm or ListenBrainz username, or your Maloja or Koito URL, on your Profile, and this playlist can fill itself from what you play."
+msgstr ""
+
+#: main.py:1145
+msgid "Last.fm has more plays in this period than Trobar can count."
+msgstr ""
+
+#: main.py:1146
+msgid "Pick a shorter period. A saved playlist keeps its tracks meanwhile."
+msgstr ""
+
+#: app/templates/index.html
+msgid "Koito URL"
+msgstr ""
+
+#: app/templates/index.html
+msgid "Trobar can't reach this Koito."
+msgstr ""
+
+#: app/device_api.py
+msgid "keep must be a list of track ids."
+msgstr ""
+
+#: app/device_api.py
+msgid "An ack needs a track id and a status of downloaded or removed."
+msgstr ""
+
+#: app/device_api.py
+msgid "bytes_on_device must be a number of bytes."
+msgstr ""
+
+#: templates/index.html:2520
+msgid "Hidizs playlists"
+msgstr ""
+
+#: templates/index.html:2530
+msgid "This card is in a Hidizs player"
+msgstr ""
+
+#: templates/index.html:2531
+msgid "It has the player's playlist_data folder. A Hidizs player lists only playlists written there, in its own format: Trobar's playlists at the card root don't show on it."
+msgstr ""
+
+#: templates/index.html:2534
+msgid "Write playlists for the Hidizs"
+msgstr ""
+
+#: templates/index.html:2536
+msgid "Keep the standard format"
+msgstr ""
+
+#: templates/index.html:2588
+msgid "Playlists: standard (.m3u8 at the card root)"
+msgstr ""
+
+#: templates/index.html:2589
+msgid "Playlists: Hidizs (playlist_data folder)"
+msgstr ""
+
+#: templates/index.html
+msgid "Sign-in"
+msgstr ""
+
+#: main.py
+msgid "{service}: {name}"
+msgstr ""
+
+#: main.py
+msgid "Signed in with a password"
+msgstr ""
+
+#: main.py
+msgid "Signed in through this installation's sign-in service"
+msgstr ""
+
+#: main.py
+msgid "None connected"
+msgstr ""
+
+#: main.py
+msgid "None set up"
+msgstr ""
+
+#: main.py
+msgid "On: {n} play so far"
+msgstr ""
+
+#: main.py
+msgid "On: {n} plays so far"
+msgstr ""
+
+#: main.py
+msgid "Tidal needs reconnecting"
+msgstr ""
+
+#: main.py
+msgid "A stored key can't be read"
+msgstr ""
+
+#: main.py
+msgid "Last.fm refused your key"
+msgstr ""
+
+msgid "Notifications"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} notification"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} notifications"
+msgstr ""
+
+msgid "For you"
+msgstr ""
+
+msgid "For everyone on this server"
+msgstr ""
+
+msgid "A playlist source keeps failing"
+msgstr ""
+
+#, python-brace-format
+msgid "Your {provider} playlists keep failing to sync"
+msgstr ""
+
+#, python-brace-format
+msgid "Failed {n} runs in a row, since {since}"
+msgstr ""
+
+#, python-brace-format
+msgid "{service} needs reconnecting"
+msgstr ""
+
+#, python-brace-format
+msgid "{owner} shares a Tidal playlist with you"
+msgstr ""
+
+#, python-brace-format
+msgid "“{title}”: accept or decline it on your Profile."
+msgstr ""
+
+#, python-brace-format
+msgid "{n} entry on {device} waits for review"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} entries on {device} wait for review"
+msgstr ""
+
+msgid "Last.fm refuses your API key"
+msgstr ""
+
+msgid "Reading play history with your own key needs Last.fm Pro."
+msgstr ""
+
+msgid "Last.fm refuses this server's API key"
+msgstr ""
+
+msgid "An administrator needs to change it, or you can add your own key."
+msgstr ""
+
+msgid "Members without a key of their own get no play history from Last.fm."
+msgstr ""
+
+msgid "Koito asks for a sign-in"
+msgstr ""
+
+msgid "Add a Koito API key on your Profile."
+msgstr ""
+
+#, python-brace-format
+msgid "{service} refuses your API key"
+msgstr ""
+
+msgid "Change the key on your Profile."
+msgstr ""
+
+#, python-brace-format
+msgid "{service} doesn't answer"
+msgstr ""
+
+msgid "Trobar can't read your play history from it."
+msgstr ""
+
+msgid "The library source isn't connected"
+msgstr ""
+
+#, python-brace-format
+msgid "{provider}: pair it again under Administration."
+msgstr ""
+
+msgid "The library source waits for approval"
+msgstr ""
+
+#, python-brace-format
+msgid "{provider}: approve Trobar's extension there."
+msgstr ""
+
+#, python-brace-format
+msgid "{service} isn't connected"
+msgstr ""
+
+msgid "Check its address and key under Administration."
+msgstr ""
+
+msgid "AcoustID refuses the key"
+msgstr ""
+
+msgid "Tracks stay unchecked until the key is fixed."
+msgstr ""
+
+msgid "A background task failed"
+msgstr ""
+
+msgid "A background task seems stuck"
+msgstr ""
+
+#, python-brace-format
+msgid "{job}: no progress for {n} minutes"
+msgstr ""
+
+#, python-brace-format
+msgid "Saving was held up for {n} second"
+msgstr ""
+
+#, python-brace-format
+msgid "Saving was held up for {n} seconds"
+msgstr ""
+
+#, python-brace-format
+msgid "{holder} kept the database to itself: anything else saving then waited behind it."
+msgstr ""
+
+#: js_i18n.py:681
+#, python-brace-format
+msgid "Mirroring stopped for {n} Spotify playlist"
+msgstr ""
+
+#: js_i18n.py:682
+#, python-brace-format
+msgid "Mirroring stopped for {n} Spotify playlists"
+msgstr ""
+
+#: js_i18n.py:683
+msgid ""
+"Spotify's terms allow copying only the playlists you made to another "
+"service. Mirrors of playlists you follow were switched off and their "
+"copies deleted."
+msgstr ""
+
+msgid "No way back in if sign-in fails"
+msgstr ""
+
+msgid "Set a password for an administrator account."
+msgstr ""
+
+#: js_i18n.py:120
+msgid ""
+"Your Tidal playlists sync as yours, and you can share playlists with "
+"other members."
+msgstr ""
+
+#: js_i18n.py:121
+msgid "a Tidal account: you sign in at Tidal."
+msgstr ""
+
+#: js_i18n.py:122 templates/index.html:2230
+msgid "Your Spotify playlists sync as yours."
+msgstr ""
+
+#: templates/index.html:2382
+msgid ""
+"In a Jellyfin app where you're signed in as yourself, open Settings › "
+"Quick Connect and enter:"
+msgstr ""
+
+#: templates/index.html:2400
+msgid ""
+"This proves which Jellyfin account is yours, instead of an administrator "
+"matching it for you. Trobar keeps no key of yours: your playlists are "
+"read with the server's API key, as now."
+msgstr ""
+
+#: user_profile.py:600
+msgid "Members can't confirm a Jellyfin account on this server now."
+msgstr ""
+
+#: user_profile.py:603
+msgid ""
+"Quick Connect is turned off on the Jellyfin server. Ask an administrator "
+"to turn it on."
+msgstr ""
+
+#: user_profile.py:606
+msgid "The Jellyfin server did not answer. Try again in a moment."
+msgstr ""
+
+#: js_i18n.py:129
+msgid "The playlists you keep in this household's Jellyfin sync as yours."
+msgstr ""
+
+#: js_i18n.py:130
+msgid ""
+"approving a Quick Connect code in a Jellyfin app where you're signed in. "
+"Trobar keeps no key of yours."
+msgstr ""
+
+#: js_i18n.py:360
+msgid "Confirm with Quick Connect…"
+msgstr ""
+
+#: js_i18n.py:361
+msgid "Try again…"
+msgstr ""
+
+#: js_i18n.py:362
+msgid "Confirm it's yours…"
+msgstr ""
+
+#: js_i18n.py:363
+msgid "Not confirmed"
+msgstr ""
+
+#: js_i18n.py:364
+msgid "An administrator matched a Jellyfin account to you"
+msgstr ""
+
+#: js_i18n.py:365
+#, python-brace-format
+msgid "Your Jellyfin account: {account}, confirmed {date}"
+msgstr ""
+
+#: js_i18n.py:366
+#, python-brace-format
+msgid "{n} of your Jellyfin playlists syncs as yours."
+msgstr ""
+
+#: js_i18n.py:367
+#, python-brace-format
+msgid "{n} of your Jellyfin playlists sync as yours."
+msgstr ""
+
+#: js_i18n.py:368
+msgid ""
+"That Jellyfin account is already another member's here. Approve the code "
+"while signed in as yourself."
+msgstr ""
+
+#: js_i18n.py:369
+msgid ""
+"That is the Jellyfin account Trobar reads the library or writes its mirror"
+" copies with: its playlists are the household's. Approve the code while "
+"signed in as yourself."
+msgstr ""
+
+#: js_i18n.py:336
+#, python-brace-format
+msgid "Connected as {account} since {date}"
+msgstr ""
+
+#: js_i18n.py:335
+msgid "Not connected"
+msgstr ""
+
+#: js_i18n.py:334
+msgid "Connect your Plex account…"
+msgstr ""
+
+#: templates/index.html:2356
+msgid ""
+"Opens plex.tv, where you sign in with your own Plex account and allow "
+"Trobar. Trobar keeps a key to this household's Plex server only, so the "
+"playlists you keep in Plex sync as yours, private to you until you share "
+"them."
+msgstr ""
+
+#: js_i18n.py:342
+msgid "Plex connection ended"
+msgstr ""
+
+#: templates/index.html:2329
+msgid ""
+"Plex no longer accepts Trobar's key for your account. Your playlists stay"
+" in Trobar, but stop following Plex until you connect again."
+msgstr ""
+
+#: templates/index.html:2337
+msgid ""
+"Sign in at plex.tv in the tab that opened, with your own Plex account, "
+"and allow Trobar. This page updates by itself once you do."
+msgstr ""
+
+#: js_i18n.py:340
+msgid ""
+"That Plex account is already another member's here. Sign in at plex.tv "
+"with your own account, then connect again."
+msgstr ""
+
+#: js_i18n.py:341
+msgid ""
+"That is the Plex account Trobar reads the library with: its playlists are"
+" the household's. Sign in at plex.tv with your own account, then connect "
+"again."
+msgstr ""
+
+#: js_i18n.py:339
+msgid ""
+"The Plex account you allowed has no access to this household's Plex "
+"server. Sign in at plex.tv with the account the server is shared with, "
+"then connect again."
+msgstr ""
+
+#: templates/index.html:2327
+msgid ""
+"The library source isn't Plex any more, so nothing syncs. You can still "
+"disconnect."
+msgstr ""
+
+#: user_profile.py:552
+msgid "The library source isn't Plex any more."
+msgstr ""
+
+#: user_profile.py:596
+msgid "keep_missing must be true or false."
+msgstr ""
+
+#: user_profile.py:622
+msgid "playlist_id must be a playlist's id."
+msgstr ""
+
+#: user_profile.py:630
+msgid ""
+"Only a Spotify playlist you made can be kept: Spotify's terms let you "
+"move your own playlists, not other people's."
+msgstr ""
+
+#: user_profile.py:644
+msgid "keep_copies must be true or false."
+msgstr ""
+
+#: js_i18n.py:127
+msgid ""
+"The playlists you keep in this household's Plex sync as yours, private to"
+" you until you share them."
+msgstr ""
+
+#: js_i18n.py:128
+msgid ""
+"signing in at plex.tv with your own Plex account. Trobar keeps a key to "
+"this household's server only."
+msgstr ""
+
+#: js_i18n.py:337
+#, python-brace-format
+msgid "{n} of your Plex playlists syncs as yours."
+msgstr ""
+
+#: js_i18n.py:338
+#, python-brace-format
+msgid "{n} of your Plex playlists sync as yours."
+msgstr ""
+
+#: templates/index.html:2231
+msgid ""
+"Spotify is turned off on this server, so nothing syncs. You can still "
+"disconnect."
+msgstr ""
+
+#: templates/index.html:2315
+msgid "Keep copies of my playlists…"
+msgstr ""
+
+#: templates/index.html:5180
+msgid "Disconnect Spotify?"
+msgstr ""
+
+#: templates/index.html:5181
+msgid ""
+"Trobar stops reading your Spotify account now, and deletes what it read "
+"from Spotify, as Spotify's terms require: your Spotify playlists here, "
+"their copies on your devices, and their mirrors."
+msgstr ""
+
+#: templates/index.html:5369
+msgid "Before deleting"
+msgstr ""
+
+#: templates/index.html:5375
+msgid ""
+"Each becomes a playlist of your own with the same tracks, with no Spotify"
+" link, and stops following Spotify. It stays on your devices and in your "
+"mirrors."
+msgstr ""
+
+#: templates/index.html:5383
+msgid "Delete everything"
+msgstr ""
+
+#: templates/index.html:5182
+msgid ""
+"To remove Trobar from your Spotify account too, use Manage apps in your "
+"Spotify account settings."
+msgstr ""
+
+#: templates/index.html:5414
+msgid ""
+"None of your Spotify playlists here is one you made, so there is nothing "
+"to keep."
+msgstr ""
+
+#: templates/index.html:5425
+msgid "Keep them as missing entries"
+msgstr ""
+
+#: templates/index.html:5426
+msgid "Artist and title only, listed as missing in the copy."
+msgstr ""
+
+#: templates/index.html:5432
+msgid "Leave them out"
+msgstr ""
+
+#: templates/index.html:5436
+msgid ""
+"Only for playlists you made on Spotify: Spotify's terms let you move your"
+" own playlists to another service, not other people's."
+msgstr ""
+
+#: templates/index.html
+msgid "Disconnect every member from Spotify?"
+msgstr "Disconnect every member from Spotify?"
+
+#: templates/index.html
+msgid "Without both credentials no member's Spotify account can be read. Trobar ends every member's link and deletes what it read from Spotify, as Spotify's terms require: their Spotify playlists here, their copies on devices, and their mirrors. This can't be undone."
+msgstr "Without both credentials no member's Spotify account can be read. Trobar ends every member's link and deletes what it read from Spotify, as Spotify's terms require: their Spotify playlists here, their copies on devices, and their mirrors. This can't be undone."
+
+#: templates/index.html
+msgid "Nothing has been saved yet. Cancel leaves the saved credentials as they are."
+msgstr "Nothing has been saved yet. Cancel leaves the saved credentials as they are."
+
+#: templates/index.html
+msgid "Disconnect everyone and save"
+msgstr "Disconnect everyone and save"
+
+#: admin.py
+msgid "Emptying a Spotify credential disconnects every member linked to Spotify and deletes their Spotify playlists. Confirm it to go on."
+msgstr "Emptying a Spotify credential disconnects every member linked to Spotify and deletes their Spotify playlists. Confirm it to go on."
+
+#: templates/index.html:3576
+msgid ""
+"Emptying either field disconnects every member's Spotify account, and "
+"their Spotify playlists are deleted."
+msgstr ""
+
+#: js_i18n.py:123
+msgid "a Spotify account: you sign in at Spotify."
+msgstr ""
+
+#: js_i18n.py:124
+msgid ""
+"The playlists you keep in this server's Navidrome sync as yours, private "
+"ones staying private."
+msgstr ""
+
+#: js_i18n.py:125
+msgid ""
+"your Navidrome username and password. The password is checked once and "
+"never stored."
+msgstr ""
+
+#: js_i18n.py:126
+msgid ""
+"Your plays and loved tracks. Connected, it also receives the plays from "
+"your devices."
+msgstr ""
+
+#: js_i18n.py:127
+msgid "your Last.fm username; to send plays, signing in at Last.fm."
+msgstr ""
+
+#: js_i18n.py:128
+msgid ""
+"Your plays. With your user token, it also receives the plays from your "
+"devices."
+msgstr ""
+
+#: js_i18n.py:129
+msgid "your ListenBrainz username; to send plays, your user token."
+msgstr ""
+
+#: js_i18n.py:130
+msgid ""
+"Your plays, from your own Maloja server. With an API key, it also "
+"receives the plays from your devices."
+msgstr ""
+
+#: js_i18n.py:131
+msgid "your Maloja server's address; to send plays, an API key."
+msgstr ""
+
+#: js_i18n.py:132
+msgid "Your plays, from your own Koito server. Trobar only reads it."
+msgstr ""
+
+#: js_i18n.py:133
+msgid "your Koito server's address; if its login gate is on, an API key."
+msgstr ""
+
+#: js_i18n.py:134
+#, python-brace-format
+msgid "{name} · plays from your devices can go here"
+msgstr ""
+
+#: js_i18n.py:135
+#, python-brace-format
+msgid ""
+"Remove your {service} account from Trobar? Its fields and any stored key "
+"are cleared."
+msgstr ""
+
+#: templates/index.html:2194
+msgid ""
+"Your own accounts on streaming services, on this server's Navidrome, and "
+"on Plex or Jellyfin when the library comes from there. The playlists you "
+"keep there sync into Trobar as yours."
+msgstr ""
+
+#: templates/index.html:2196
+msgid "Add a streaming account…"
+msgstr ""
+
+#: templates/index.html:2199
+msgid "No streaming account yet."
+msgstr ""
+
+#: templates/index.html:2212
+msgid ""
+"Your Tidal playlists sync as yours. Playlists shared with you, and the "
+"ones you share, are listed below."
+msgstr ""
+
+#: templates/index.html:2365
+msgid ""
+"The services that count your plays. Trobar reads your plays back from "
+"them for the history rules and suggestions, and some can also receive the"
+" plays from your devices."
+msgstr ""
+
+#: templates/index.html:2367
+msgid "Add a scrobbler account…"
+msgstr ""
+
+#: templates/index.html:2370
+msgid "No scrobbler account yet."
+msgstr ""
+
+#: templates/index.html:2388
+msgid "Last.fm API key (optional)"
+msgstr ""
+
+#: templates/index.html:2391
+msgid ""
+"Your own key, used instead of the server's. Leave it empty to use the "
+"server's."
+msgstr ""
+
+#: templates/index.html:5630
+msgid "Add a streaming account"
+msgstr ""
+
+#: templates/index.html:5631
+msgid "Only the services your administrator has turned on are listed."
+msgstr ""
+
+#: templates/index.html:5651
+msgid "Add a scrobbler account"
+msgstr ""
+
+#: templates/index.html:5652
+msgid "Each reads your plays back for the history rules and suggestions."
+msgstr ""
+
+msgid ""
+"Only for a Koito with its login gate on. In Koito: Settings, then API "
+"Keys; add one and paste it here. Trobar only reads with it."
+msgstr ""
+
+#: templates/index.html:3171
+msgid "Loading storage…"
+msgstr ""
+
+#: templates/index.html:3173
+msgid "Couldn't load this device's storage. Trying again shortly."
 msgstr ""

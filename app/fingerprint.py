@@ -43,6 +43,7 @@ import acoustid
 import requests
 
 import db
+import musicbrainz_pace
 
 _log = logging.getLogger(__name__)
 
@@ -67,11 +68,44 @@ _BATCH_LIMIT = 100
 _MATCH_SCORE_THRESHOLD = 0.7
 
 _MUSICBRAINZ_RECORDING_URL = "https://musicbrainz.org/ws/2/recording/{mbid}"
-# MusicBrainz's own strict webservice policy.
-_MUSICBRAINZ_RATE_LIMIT_SECONDS = 1.0
+# MusicBrainz's own strict webservice policy (one request a second) is kept
+# by musicbrainz_pace, shared with every other caller in this process.
 # MusicBrainz actively blocks generic/missing User-Agents — a static,
 # clearly-identifying string with a contact satisfies their policy; no
 # need to couple this to the running app version.
+_ACOUSTID_LOOKUP_URL = "https://api.acoustid.org/v2/lookup"
+#: AcoustID's documented limit is 3 requests a second. pyacoustid paced its own
+#: calls; now that the lookup is ours, so is the pacing.
+_ACOUSTID_REQUEST_INTERVAL = 0.34
+_last_lookup_at = 0.0
+
+#: AcoustID error codes that are about the keys, not about the track. AcoustID
+#: checks the keys first: a wrong user key sent with a broken fingerprint
+#: answers 6, not 3 (invalid fingerprint). Code 21 is a missing user key, which
+#: AcoustID refuses from 1 January 2027.
+_KEY_ERROR_CODES = {
+    4: "the application key is not valid",
+    6: "the user key is not valid",
+    21: "a user key is required",
+}
+
+
+class KeyRefused(Exception):
+    """AcoustID refused the keys. Nothing about the track was learned, so the
+    track must not be stamped as checked: once the key is fixed, the next run
+    looks it up. Raised out of the job, so the admin sees it in the job list,
+    and the queue's three attempts bound how often a bad key is retried."""
+
+    def __init__(self, code: int, message: str | None):
+        self.code = code
+        super().__init__(
+            f"AcoustID refused the lookup: {_KEY_ERROR_CODES[code]} (error {code}"
+            + (f": {message}" if message else "")
+            + "). Tracks were left unchecked. Check the AcoustID keys under "
+            "Administration, Playlists; the next scan retries them."
+        )
+
+
 _USER_AGENT = "Trobar-Server (+https://github.com/missing-foss/trobar-server; missing_foss@etik.com)"
 
 
@@ -92,6 +126,43 @@ def run_job(_payload: dict | None = None, report=None) -> dict:
     return resolve_pending_fingerprints(report)
 
 
+def _lookup(app_key: str, user_key: str | None, fingerprint: str, duration: float) -> dict:
+    """POST one fingerprint to AcoustID's lookup, both keys in headers.
+
+    Our own call rather than pyacoustid.lookup(), which (1.3.1, its latest
+    release) cannot send a user key. The keys go in the Acoustid-App-Key and
+    Acoustid-User-Key headers, which AcoustID recommends over URL parameters
+    because parameters end up in logs. The parsed JSON is what
+    acoustid.parse_lookup_result() reads, exactly as before."""
+    global _last_lookup_at
+    wait = _ACOUSTID_REQUEST_INTERVAL - (time.monotonic() - _last_lookup_at)
+    if wait > 0:
+        time.sleep(wait)
+    _last_lookup_at = time.monotonic()
+    headers = {"Acoustid-App-Key": app_key, "User-Agent": _USER_AGENT}
+    if user_key:
+        headers["Acoustid-User-Key"] = user_key
+    resp = requests.post(
+        _ACOUSTID_LOOKUP_URL,
+        data={"format": "json", "duration": int(duration),
+              "fingerprint": fingerprint, "meta": "recordings"},
+        headers=headers,
+        timeout=30,
+    )
+    try:
+        data = resp.json()
+    except ValueError:
+        resp.raise_for_status()
+        raise
+    if data.get("status") == "error":
+        error = data.get("error") or {}
+        code = error.get("code")
+        if code in _KEY_ERROR_CODES:
+            raise KeyRefused(code, error.get("message"))
+        raise RuntimeError(f"AcoustID error {code}: {error.get('message')}")
+    return data
+
+
 def resolve_pending_fingerprints(report=None) -> dict:
     """No-ops entirely if no AcoustID key is configured — same "opt-in,
     blank = skip" shape as lastfm_api_key_default. Returns
@@ -105,6 +176,7 @@ def resolve_pending_fingerprints(report=None) -> dict:
     conn = db.get_conn()
     try:
         api_key = db.get_config(conn, "acoustid_api_key")
+        user_key = db.get_config(conn, "acoustid_user_key")
     finally:
         conn.close()
     if not api_key:
@@ -122,7 +194,7 @@ def resolve_pending_fingerprints(report=None) -> dict:
     if not _FINGERPRINT_LOCK.acquire(blocking=False):
         return {"checked": 0, "resolved": 0, "already_running": True}
     try:
-        return _resolve_pending_fingerprints(api_key, report)
+        return _resolve_pending_fingerprints(api_key, report, user_key=user_key)
     finally:
         _FINGERPRINT_LOCK.release()
 
@@ -145,14 +217,15 @@ def _pending_lookup_count(conn) -> int:
     ).fetchone()[0]
 
 
-def _resolve_pending_fingerprints(api_key: str, report=None) -> dict:
+def _resolve_pending_fingerprints(api_key: str, report=None, *, user_key: str | None = None) -> dict:
     """Batches until nothing claimable is left, rather than one batch per call.
 
     Same gap as provenance.ensure_library_fingerprints had: the only trigger is a
     completed scan, so "one batch" meant 100 ISRCs resolved per rescan on a
-    59,000-track library. Terminates because _resolve_one always stamps
-    fingerprint_checked_at — success or failure — and the query below excludes
-    stamped rows, so every pass strictly shrinks the candidate set.
+    59,000-track library. Terminates because _resolve_one stamps
+    fingerprint_checked_at on every answer, success or failure, and the query
+    below excludes stamped rows, so every pass strictly shrinks the candidate
+    set. The one unstamped outcome, KeyRefused, ends the run by raising.
 
     Paced external HTTP per track, so this is deliberately a LONG-lane job.
 
@@ -175,7 +248,7 @@ def _resolve_pending_fingerprints(api_key: str, report=None) -> dict:
     if report is not None:
         report(0, total, None)
     while True:
-        batch_checked, batch_resolved, exhausted = _resolve_one_batch(api_key, root)
+        batch_checked, batch_resolved, exhausted = _resolve_one_batch(api_key, root, user_key=user_key)
         checked += batch_checked
         resolved += batch_resolved
         if report is not None:
@@ -194,7 +267,7 @@ def _resolve_pending_fingerprints(api_key: str, report=None) -> dict:
     return {"checked": checked, "resolved": resolved}
 
 
-def _resolve_one_batch(api_key: str, root) -> tuple:
+def _resolve_one_batch(api_key: str, root, *, user_key: str | None = None) -> tuple:
     conn = db.get_conn()
     try:
         rows = conn.execute(
@@ -222,8 +295,10 @@ def _resolve_one_batch(api_key: str, root) -> tuple:
     checked = resolved = 0
     for row in rows:
         checked += 1
+        # A KeyRefused leaves this loop, and the job: the keys are wrong for
+        # every track alike, so trying the rest would only repeat the refusal.
         if _resolve_one(api_key, root, row["id"], row["relative_path"],
-                        row["fingerprint"], row["duration"]):
+                        row["fingerprint"], row["duration"], user_key=user_key):
             resolved += 1
     # Short batch => the candidate set is drained; no need for another query.
     return checked, resolved, len(rows) < _BATCH_LIMIT
@@ -231,7 +306,7 @@ def _resolve_one_batch(api_key: str, root) -> tuple:
 
 def _resolve_one(api_key: str, root, track_id: int, relative_path: str,
                  cached_fingerprint: str | None = None,
-                 cached_duration: float | None = None) -> bool:
+                 cached_duration: float | None = None, *, user_key: str | None = None) -> bool:
     """Own short transaction per track — never one long one, same
     principle as scanner.py's commit per file. Returns True iff an ISRC
     was actually resolved and persisted."""
@@ -240,7 +315,7 @@ def _resolve_one(api_key: str, root, track_id: int, relative_path: str,
         # fingerprint from these exact bytes, on its own (device-sync)
         # trigger. Decoding the audio again to reproduce a value we already
         # hold is pure waste, so reuse it and go straight to the lookup.
-        # Needs a duration too, since acoustid.lookup() takes one:
+        # Needs a duration too, since the lookup sends one:
         # tracks.duration (from tags) is the right equivalent — the
         # duration fingerprint_file() returns is audioread's own full-file
         # duration, unaffected by the 120s cap on how much audio actually
@@ -265,11 +340,12 @@ def _resolve_one(api_key: str, root, track_id: int, relative_path: str,
         return False
 
     try:
-        # pyacoustid's own _rate_limit decorator on _api_request already
-        # paces AcoustID lookups to <=3 req/sec (their documented limit)
-        # — no separate sleep needed here.
-        response = acoustid.lookup(api_key, fingerprint, _duration)
+        # _lookup paces itself to AcoustID's 3 requests a second.
+        response = _lookup(api_key, user_key, fingerprint, _duration)
         best = max(acoustid.parse_lookup_result(response), key=lambda r: r[0], default=None)
+    except KeyRefused:
+        # Not stamped: nothing about this track was learned (see KeyRefused).
+        raise
     except Exception:
         _log.warning("AcoustID lookup failed for %s", relative_path, exc_info=True)
         _persist(track_id, fingerprint, None, None)
@@ -286,7 +362,7 @@ def _resolve_one(api_key: str, root, track_id: int, relative_path: str,
 
 
 def _fetch_musicbrainz_isrc(mbid: str) -> str | None:
-    time.sleep(_MUSICBRAINZ_RATE_LIMIT_SECONDS)  # MusicBrainz's own 1 req/sec policy
+    musicbrainz_pace.wait()  # MusicBrainz's own 1 req/sec policy, shared by every caller
     try:
         resp = requests.get(
             _MUSICBRAINZ_RECORDING_URL.format(mbid=mbid),

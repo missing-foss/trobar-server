@@ -16,6 +16,11 @@ A rule is JSON:
      "seed": int,            # random only: the same seed, the same order
      "limit": int | null}
 
+or a history rule, filled from the owner's listening history instead of the
+library's tags (history_rules):
+
+    {"history": {"family", "days", "device"?}, "limit": int | null}
+
 A condition is {"field", "op", "value"}; a group is {"match", "conditions"},
 nested at most MAX_DEPTH deep. Only the fields and operators in _FIELDS are
 accepted, and every value reaches SQL as a bound parameter, never as text.
@@ -27,6 +32,7 @@ import logging
 import re
 import uuid
 
+import history_rules
 import playlist_sync
 
 _log = logging.getLogger(__name__)
@@ -172,6 +178,9 @@ def validate(rule) -> dict:
     """The rule, normalised, or RuleError. What is stored is what this returns."""
     if not isinstance(rule, dict):
         raise RuleError("a rule must be an object")
+    if "history" in rule:
+        out: dict = {"history": history_rules.validate(rule["history"], RuleError)}
+        return _with_limit(out, rule)
     _group(rule, 1, [0])
     sort = rule.get("sort", "added")
     if sort not in SORTS:
@@ -179,10 +188,18 @@ def validate(rule) -> dict:
     out = {**_clean(rule), "sort": sort}
     if sort == "random":
         out["seed"] = _int(rule.get("seed", 1), "seed", 0, 2**31 - 1)
+    return _with_limit(out, rule)
+
+
+def _with_limit(out: dict, rule: dict) -> dict:
     limit = rule.get("limit")
     if limit is not None:
         out["limit"] = _int(limit, "limit", 1, playlist_sync.TROBAR_TRACKS_MAX)
     return out
+
+
+def _cap(rule: dict) -> int:
+    return min(rule.get("limit") or playlist_sync.TROBAR_TRACKS_MAX, playlist_sync.TROBAR_TRACKS_MAX)
 
 
 def _where(rule: dict) -> tuple[str, list]:
@@ -190,15 +207,22 @@ def _where(rule: dict) -> tuple[str, list]:
     return f"deleted_at IS NULL AND ({sql})", params
 
 
-def count(conn, rule: dict) -> int:
-    """How many library tracks the rule matches, before any limit."""
+def count(conn, rule: dict, user_id: int | None = None, playlist_id: int | None = None) -> int:
+    """How many library tracks the rule matches, before any limit. A history
+    rule reads `user_id`'s accounts (HistoryUnavailable if it can't);
+    `playlist_id` is the playlist it fills, None for a new one."""
+    if "history" in rule:
+        return len(history_rules.track_ids(conn, user_id, rule["history"], playlist_id=playlist_id))
     where, params = _where(rule)
     return conn.execute(f"SELECT COUNT(*) FROM tracks WHERE {where}", params).fetchone()[0]
 
 
-def track_ids(conn, rule: dict) -> list[int]:
+def track_ids(conn, rule: dict, user_id: int | None = None, playlist_id: int | None = None) -> list[int]:
     """The matching tracks, in the rule's order, cut to its limit and to what
-    a playlist can hold."""
+    a playlist can hold. A history rule reads `user_id`'s accounts, for the
+    playlist `playlist_id` (None for a new one)."""
+    if "history" in rule:
+        return history_rules.track_ids(conn, user_id, rule["history"], playlist_id=playlist_id)[:_cap(rule)]
     where, params = _where(rule)
     order = {
         "added": "scanned_at DESC, id",
@@ -211,55 +235,72 @@ def track_ids(conn, rule: dict) -> list[int]:
         # its place when others come and go.
         seed = str(rule["seed"]).encode()
         ids.sort(key=lambda i: hashlib.sha256(seed + b":" + str(i).encode()).digest())
-    cap = min(rule.get("limit") or playlist_sync.TROBAR_TRACKS_MAX, playlist_sync.TROBAR_TRACKS_MAX)
-    return ids[:cap]
+    return ids[:_cap(rule)]
 
 
-def preview(conn, rule: dict) -> dict:
+def preview(conn, rule: dict, user_id: int | None = None, playlist_id: int | None = None) -> dict:
     """What the dialog's live count shows: how many tracks match, and how many
-    of them the playlist would hold after its limit."""
-    matches = count(conn, rule)
-    cap = min(rule.get("limit") or playlist_sync.TROBAR_TRACKS_MAX, playlist_sync.TROBAR_TRACKS_MAX)
-    return {"matches": matches, "tracks": min(matches, cap)}
+    of them the playlist would hold after its limit (`playlist_id`: the one
+    being edited, None for a new one)."""
+    matches = count(conn, rule, user_id, playlist_id)
+    return {"matches": matches, "tracks": min(matches, _cap(rule))}
 
 
 def create(conn, user_id: int, title: str, rule: dict) -> int:
     """A new rule playlist owned by `user_id`, private, filled from `rule`,
-    which validate() has returned. Commits."""
+    which validate() has returned. Commits. The tracks are found first, so a
+    history source that doesn't answer (HistoryUnavailable) leaves nothing
+    behind."""
+    ids = track_ids(conn, rule, user_id)
     cur = conn.execute(
         "INSERT INTO playlists (title, source_provider, source_playlist_id, owner_user_id, shared, rule, "
         "last_synced_at) VALUES (?, ?, ?, ?, 0, ?, datetime('now'))",
         (title, RULE_SOURCE, uuid.uuid4().hex, user_id, json.dumps(rule)))
     playlist_id = cur.lastrowid
-    refresh(conn, playlist_id, json.dumps(rule))
+    playlist_sync.set_trobar_playlist_tracks(conn, playlist_id, ids)
     return playlist_id
 
 
 def update(conn, playlist_id: int, title: str, rule: dict) -> int:
     """Replaces a rule playlist's title and rule and refills it; returns how
-    many tracks it now holds. Commits."""
+    many tracks it now holds. Commits. A history rule reads its owner's
+    accounts, whoever edits it; the tracks are found before anything is
+    written, so HistoryUnavailable changes nothing."""
+    ids = track_ids(conn, rule, _owner(conn, playlist_id), playlist_id)
     conn.execute("UPDATE playlists SET title = ?, rule = ? WHERE id = ?",
                  (title, json.dumps(rule), playlist_id))
-    return refresh(conn, playlist_id, json.dumps(rule))
+    return playlist_sync.set_trobar_playlist_tracks(conn, playlist_id, ids)
+
+
+def _owner(conn, playlist_id: int) -> int | None:
+    row = conn.execute("SELECT owner_user_id FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+    return row["owner_user_id"] if row else None
 
 
 def refresh(conn, playlist_id: int, rule_json: str) -> int:
     """Rewrites one rule playlist's tracks from its rule; returns how many.
     Devices and mirrors follow, as for any playlist edit."""
     rule = validate(json.loads(rule_json))
-    return playlist_sync.set_trobar_playlist_tracks(conn, playlist_id, track_ids(conn, rule))
+    return playlist_sync.set_trobar_playlist_tracks(conn, playlist_id, track_ids(conn, rule, _owner(conn, playlist_id), playlist_id))
 
 
 def refresh_all(conn) -> dict:
-    """Every rule playlist, from its rule. A rule that no longer validates is
-    left as it was and counted, never emptied."""
-    done = failed = 0
+    """Every rule playlist, from its rule. A rule that no longer validates,
+    or a history rule whose source doesn't answer, is left as it was and
+    counted, never emptied. A history rule refilled less than REFRESH_HOURS
+    ago is left alone and counted as skipped: it calls outside services."""
+    done = failed = skipped = 0
     for row in conn.execute(
-            "SELECT id, rule FROM playlists WHERE source_provider = ?", (RULE_SOURCE,)).fetchall():
+            "SELECT id, rule, last_synced_at >= datetime('now', ?) AS fresh FROM playlists "
+            "WHERE source_provider = ?",
+            (f"-{history_rules.REFRESH_HOURS} hours", RULE_SOURCE)).fetchall():
         try:
+            if row["fresh"] and "history" in validate(json.loads(row["rule"])):
+                skipped += 1
+                continue
             refresh(conn, row["id"], row["rule"])
             done += 1
-        except (RuleError, ValueError, TypeError) as e:
+        except (RuleError, ValueError, TypeError, history_rules.HistoryUnavailable) as e:
             _log.warning("Rule playlist %s kept as it was: %s", row["id"], e)
             failed += 1
-    return {"refreshed": done, "failed": failed}
+    return {"refreshed": done, "failed": failed, "skipped": skipped}

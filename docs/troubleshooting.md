@@ -87,6 +87,21 @@ incremental and cheap — forced ones only happen when you ask for one.
 files outside both conventions land in Unknown. Fix the tags and rescan —
 the Library health panel counts these for you.
 
+**A file is listed under "Files that couldn't be read or fingerprinted".**
+The Library health panel gives fpcalc's reason for each one. A file that
+couldn't be opened (permissions, a mount that was away) is tried again at
+the next scan. One whose content is at fault (too short, no audio stream,
+damaged) waits until the file changes or a full rescan, so replace it with a
+good copy. A damaged file that still got a fingerprint from the part that
+reads is listed below the others, with a *Fingerprinted* pill, and not
+counted. A file leaves the list as soon as it reads.
+
+The same list shows the files the scan itself couldn't read (an I/O error on
+a network share, say) as *Couldn't read the file*, with the system's reason.
+Such a file isn't added to the library until it reads, and a track it
+already was stays as it was. Each scan tries it again; it leaves the list
+once a scan reads it or no longer finds it.
+
 ## Building your own APK
 
 The Android app is signed with the maintainer's key on Releases. If you
@@ -103,7 +118,31 @@ build your own, set `TROBAR_KEYSTORE`, `TROBAR_KEYSTORE_PASSWORD`,
 
 ## "Database is locked" (HTTP 500)
 
-Should not happen since scanning commits in small batches, but if you drive
-the SQLite database from outside the app (manual scripts against
-`DATA_DIR/music-sync.db`), keep your transactions short — the app's API
-waits up to 30 seconds for a competing writer, then gives up.
+Something kept the database's write lock for 30 seconds: anything else that
+needed to save waited behind it, then gave up.
+
+Trobar notices a long hold before it gets that far. In the server's log, a
+warning names each write held 2 seconds or more: what held it (a background
+task by its type and number, or a request by its method and route), for how
+long, and how many statements it ran:
+
+```
+write lock held 12.4 s by job library_scan #418 (3 statement(s))
+```
+
+A hold of 10 seconds or more also puts a notice under the administrators'
+bell, once a day per holder. When "database is locked" does happen, the log
+says who held the lock at that moment:
+
+```
+database is locked in POST /api/basket; write lock held by job library_scan #418 for 30.1 s
+```
+
+A holder named "unlabelled" is code that saved outside a request or a task;
+the function in brackets is where it began. Each of these is worth an issue,
+with the log line. So is a hold that ends with "then its connection was
+dropped without commit or close": what it saved was undone.
+
+What happens outside the app is not seen. If you drive the SQLite database
+yourself (scripts against `DATA_DIR/music-sync.db`), keep your transactions
+short: the log then says the lock was held by no transaction of this process.

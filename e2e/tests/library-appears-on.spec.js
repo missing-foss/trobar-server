@@ -4,7 +4,7 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // The Library by album artist: an artist's page lists the albums by others
 // they play on under "Also appears on", each a link to its album artist, and

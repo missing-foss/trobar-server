@@ -23,12 +23,14 @@ import json
 import os
 import logging
 import re
+import subprocess
 import threading
 import time
 from pathlib import Path
 
 from tinytag import TinyTag
 
+import cover_warmup
 import covers
 import db
 import fingerprint
@@ -54,7 +56,7 @@ _SCAN_LOCK = threading.Lock()
 # .alac extension); AIFF is scanned so the lossless set sync_state transcodes
 # (_LOSSLESS_EXTS) is all reachable. docs/using/library-selections.md lists
 # these, with what a transcoding device gets for each.
-AUDIO_EXTENSIONS = {".flac", ".wav", ".aiff", ".aif", ".mp3", ".m4a", ".ogg", ".opus", ".aac"}
+AUDIO_EXTENSIONS = {".flac", ".wav", ".aiff", ".aif", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wv", ".ape", ".mpc", ".mp+"}
 
 # How many files between progress reports. Writes aren't batched: each file's
 # are committed before the next file is read (see tick() in _scan_library),
@@ -74,6 +76,23 @@ def _int_field(value) -> int | None:
         return int(str(value).split("/")[0])
     except (ValueError, TypeError):
         return None
+
+
+def _after_slash(value):
+    """The total of an "n/m" disc or track field, or None."""
+    if value is None or "/" not in str(value):
+        return None
+    return str(value).split("/", 1)[1]
+
+
+def _total_field(value) -> int:
+    """A disc total as the tags give it: a positive int, else 0 for none
+    (0, never NULL: NULL is a track whose tags weren't read for it yet)."""
+    try:
+        n = int(str(value).strip())
+    except (ValueError, TypeError):
+        return 0
+    return n if n > 0 else 0
 
 
 def _first(value):
@@ -126,9 +145,37 @@ def _recording_mbid(other: dict) -> str | None:
     return None
 
 
+def _single_mbid(other: dict, *keys: str) -> str | None:
+    """The one MusicBrainz id the file's tag under any of [keys] holds, or
+    None when it holds none or several. A track credited to several artists
+    carries one id per artist: as a list (FLAC/Vorbis), joined by NUL in one
+    value (ID3v2.4), or by "/" or ";" (ID3v2.3 as some taggers write it).
+    Every id found counts, whatever separates them; picking one of several
+    would be a guess. Lower-cased."""
+    found: set[str] = set()
+    for key in keys:
+        for value in other.get(key) or []:
+            if isinstance(value, bytes):
+                value = value.decode("latin-1")
+            if isinstance(value, str):
+                found.update(_MBID.findall(value.lower()))
+    return found.pop() if len(found) == 1 else None
+
+
+def _artist_mbids(other: dict) -> tuple[str | None, str | None]:
+    """The track artist's and the album artist's MusicBrainz ids, as
+    tinytag 2.3.2 reports their tags (measured on hand-built files):
+    FLAC/Vorbis `musicbrainz_artistid` / `musicbrainz_albumartistid`, ID3
+    TXXX and MP4 `musicbrainz artist id` / `musicbrainz album artist id`."""
+    return (_single_mbid(other, "musicbrainz_artistid", "musicbrainz artist id"),
+            _single_mbid(other, "musicbrainz_albumartistid", "musicbrainz album artist id"))
+
+
 # Lossless whatever their content. An .m4a is lossless when it holds ALAC,
-# which tinytag reports with a bit depth; AAC has none.
-_LOSSLESS_SUFFIXES = {".flac", ".wav", ".aiff", ".aif"}
+# which tinytag reports with a bit depth; AAC has none. A WavPack file is
+# lossless unless it is hybrid (_wavpack_hybrid). Monkey's Audio has no
+# lossy mode.
+_LOSSLESS_SUFFIXES = {".flac", ".wav", ".aiff", ".aif", ".ape"}
 
 
 def _lossless(path: Path, tag) -> int:
@@ -137,7 +184,156 @@ def _lossless(path: Path, tag) -> int:
         return 1
     if suffix == ".m4a":
         return 1 if tag is not None and getattr(tag, "bitdepth", None) else 0
+    if suffix == ".wv":
+        return 1 if _wavpack_hybrid(path) is False else 0
     return 0
+
+
+# WavPack's block header: "wvpk", then the flags as a little-endian 32-bit
+# word at byte 24. HYBRID_FLAG marks the lossy part of a hybrid file; the
+# rest of the audio lives in a .wvc correction file beside it, which ffmpeg
+# doesn't read, so what a device would get is the lossy part.
+_WAVPACK_HYBRID_FLAG = 0x8
+_WAVPACK_SEARCH = 64 * 1024
+
+
+def _wavpack_hybrid(path: Path) -> bool | None:
+    """Whether a WavPack file is hybrid (lossy without its .wvc), from its
+    first block's header; None when no block header is found near the start,
+    or the file can't be read. The first block may follow an ID3v2 or APEv2
+    tag at the start, so the first 64 KiB are searched."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(_WAVPACK_SEARCH)
+    except OSError:
+        return None
+    at = head.find(b"wvpk")
+    if at < 0 or len(head) < at + 28:
+        return None
+    flags = int.from_bytes(head[at + 24:at + 28], "little")
+    return bool(flags & _WAVPACK_HYBRID_FLAG)
+
+
+# Formats tinytag has no reader for. Their tags are APEv2, which ffprobe
+# reads, as it does their audio: one ffprobe process per file, for these
+# only. ffprobe ships with ffmpeg, which transcoding already needs.
+_FFPROBE_SUFFIXES = {".wv", ".ape", ".mpc", ".mp+"}
+_MUSEPACK_SUFFIXES = {".mpc", ".mp+"}
+_FFPROBE_TIMEOUT = 30
+
+
+class _ProbedTag:
+    """ffprobe's answer in the shape _read_tags reads from tinytag: the
+    common fields as attributes, and every tag in `other` under its
+    lower-cased key, as a one-item list (APEv2 keys keep their case in
+    ffprobe's output: "Album Artist", "MUSICBRAINZ_TRACKID")."""
+
+    def __init__(self, tags: dict, duration):
+        lowered = {str(k).lower(): str(v) for k, v in tags.items()}
+        self.other = {k: [v] for k, v in lowered.items()}
+        self.artist = lowered.get("artist")
+        self.albumartist = (lowered.get("album artist") or lowered.get("album_artist")
+                            or lowered.get("albumartist"))
+        self.album = lowered.get("album")
+        self.title = lowered.get("title")
+        self.track = lowered.get("track")
+        self.disc = lowered.get("disc") or lowered.get("disc_number")
+        self.disc_total = (lowered.get("disctotal") or lowered.get("totaldiscs")
+                           or _after_slash(self.disc))
+        self.year = lowered.get("year") or lowered.get("date")
+        self.bitdepth = None
+        try:
+            self.duration = float(duration) if duration else None
+        except (TypeError, ValueError):
+            self.duration = None
+
+
+def _ffprobe_tag(path: Path):
+    """A _ProbedTag for `path`, or None when ffprobe is missing, fails or
+    times out: the file is then catalogued from its folder and file name,
+    like a file whose tags tinytag can't read."""
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_format", "-of", "json", str(path)],
+            capture_output=True, timeout=_FFPROBE_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        fmt = json.loads(proc.stdout).get("format") or {}
+    except (ValueError, AttributeError):
+        return None
+    duration = fmt.get("duration")
+    if not _positive(duration) and path.suffix.lower() in _MUSEPACK_SUFFIXES:
+        duration = _musepack_duration(path)
+    return _ProbedTag(fmt.get("tags") or {}, duration)
+
+
+def _positive(value) -> bool:
+    try:
+        return float(value) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+# Musepack SV8: "MPCK", then packets, each a 2-letter key and its size as a
+# variable-length number (7 bits a byte, high bit set on all but the last)
+# counting the key and itself. The stream header "SH" holds a CRC (4 bytes),
+# the version, the sample count, the silent samples at the start, then the
+# sample rate's index in the top 3 bits of the next byte. ffprobe gives no
+# duration for an SV8 file, so it is read here. The magic may follow an
+# ID3v2 tag at the start, so the first 64 KiB are searched.
+_MUSEPACK_RATES = (44100, 48000, 37800, 32000)
+_MUSEPACK_SEARCH = 64 * 1024
+
+
+def _varint(data: bytes, at: int) -> tuple[int, int]:
+    value = 0
+    while True:
+        if at >= len(data):
+            raise ValueError("truncated")
+        byte = data[at]
+        at += 1
+        value = (value << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            return value, at
+
+
+def _musepack_duration(path: Path) -> float | None:
+    """An SV8 Musepack file's duration in seconds, from its stream header;
+    None when there is none near the start (an SV7 file, say), or it can't
+    be read."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(_MUSEPACK_SEARCH)
+    except OSError:
+        return None
+    at = head.find(b"MPCK")
+    if at < 0:
+        return None
+    at += 4
+    try:
+        while at + 2 < len(head):
+            key = head[at:at + 2]
+            size, payload = _varint(head, at + 2)
+            if size < 3:
+                return None
+            if key == b"SH":
+                samples, i = _varint(head, payload + 5)
+                silence, i = _varint(head, i)
+                if i >= len(head):
+                    return None
+                rate = _MUSEPACK_RATES[head[i] >> 5] if head[i] >> 5 < len(_MUSEPACK_RATES) else None
+                if not rate or samples <= silence:
+                    return None
+                return (samples - silence) / rate
+            if key == b"SE":
+                return None
+            at += size
+    except ValueError:
+        return None
+    return None
 
 
 def _redeliver_as_transcoded(conn, track_ids: list) -> None:
@@ -163,6 +359,34 @@ def _move_key(size: int, tags) -> tuple:
             round(duration, 1) if duration else None)
 
 
+def _cover_keys(row) -> set[tuple[str, str]]:
+    """The keys a track's album cover is cached under: its artist's, and its
+    album artist's when that differs (a compilation's "Various Artists")."""
+    keys = {(row["artist"], row["album"])}
+    if row["album_artist"]:
+        keys.add((row["album_artist"], row["album"]))
+    return keys
+
+
+def _album_artist_keys(conn, groups) -> set[tuple[str, str]]:
+    """(album artist, album) for every track, deleted ones included, of the
+    albums in `groups` (album_key tuples)."""
+    keys: set[tuple[str, str]] = set()
+    for folder in {f for f, _album in groups}:
+        if folder:
+            rows = conn.execute(
+                "SELECT relative_path, album, album_artist FROM tracks "
+                "WHERE relative_path >= ? AND relative_path < ?",
+                (folder + "/", folder + "0")).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT relative_path, album, album_artist FROM tracks "
+                "WHERE relative_path NOT LIKE '%/%'").fetchall()
+        keys |= {(r["album_artist"], r["album"]) for r in rows
+                 if r["album_artist"] and album_artist.album_key(r["relative_path"], r["album"]) in groups}
+    return keys
+
+
 def _match_moves(vanished: list, added: list) -> list:
     """Pairs (vanished row, added file) whose keys match one-to-one. A key
     shared by two vanished tracks, or by two added files, is ambiguous and
@@ -181,8 +405,8 @@ def _match_moves(vanished: list, added: list) -> list:
 # what was read from it. The id, scanned_at ("first seen") and the
 # fingerprint columns stay the moved track's.
 _MOVED_COLUMNS = ("relative_path", "size", "mtime", "year", "reissue_year", "release_date",
-                  "isrc", "mbid", "artist_norm", "title_norm", "album_artist_tag",
-                  "album_artist", "album_artist_read", "lossless")
+                  "isrc", "mbid", "artist_mbid", "album_artist_mbid", "artist_norm", "title_norm", "album_artist_tag",
+                  "album_artist", "album_artist_read", "lossless", "disc_total")
 
 
 # What can point at a track. The scan commits file by file, so a new row is
@@ -230,12 +454,19 @@ def _read_tags(path: Path) -> dict:
     """
     artist = album = title = album_artist_tag = None
     track_no = disc_no = year = reissue_year = None
-    duration = release_date = isrc = mbid = None
+    # None when the tags can't be read: not known, so a disc-1 track keeps
+    # its device name (device_store._device_path), never 0 on a guess.
+    disc_total: int | None = None
+    duration = release_date = isrc = mbid = artist_mbid = album_artist_mbid = None
 
-    try:
-        tag = TinyTag.get(path)
-    except Exception:
-        tag = None
+    tag: TinyTag | _ProbedTag | None
+    if path.suffix.lower() in _FFPROBE_SUFFIXES:
+        tag = _ffprobe_tag(path)
+    else:
+        try:
+            tag = TinyTag.get(path)
+        except Exception:
+            tag = None
 
     if tag is not None:
         artist = tag.artist or None
@@ -245,6 +476,7 @@ def _read_tags(path: Path) -> dict:
         duration = tag.duration or None # seconds — (autofit estimates)
         track_no = _int_field(tag.track)
         disc_no = _int_field(tag.disc)
+        disc_total = _total_field(tag.disc_total)
         # `year` = ORIGINAL release year: tinytag's `.year` is the file's
         # date/reissue field (for a remaster, the reissue year — e.g. 2022 for
         # a 2022 pressing of a 1966 album), so prefer originaldate/originalyear
@@ -266,6 +498,7 @@ def _read_tags(path: Path) -> dict:
         # copes with that via its later tiers.
         isrc = _first(tag.other.get("isrc"))
         mbid = _recording_mbid(tag.other)
+        artist_mbid, album_artist_mbid = _artist_mbids(tag.other)
 
     # Counted by the scan (`from_folder` in its result, over the files it read,
     # not the ones it skipped as unchanged): a file whose artist, album or
@@ -285,12 +518,15 @@ def _read_tags(path: Path) -> dict:
         "title": title,
         "track_no": track_no,
         "disc_no": disc_no,
+        "disc_total": disc_total,
         "year": year,
         "reissue_year": reissue_year,
         "duration": duration,
         "release_date": release_date,
         "isrc": isrc,
         "mbid": mbid,
+        "artist_mbid": artist_mbid,
+        "album_artist_mbid": album_artist_mbid,
         "album_artist_tag": album_artist_tag,
         "lossless": _lossless(path, tag),
         "from_folder": from_folder,
@@ -428,6 +664,9 @@ def scan_status() -> dict:
     running scan is. `last_scan_at` (#475) is a later, purely additive field —
     existing consumers that don't know about it simply ignore an extra key.
 
+    `state`, `queued_at` and `started_at` (#846) are additive too: whether
+    the pending scan is still queued or running, and since when.
+
     `running` covers QUEUED as well as running: from the caller's point of view a
     scan that is waiting for the long lane has been started and is going to
     happen, and reporting it as not-running would make the UI offer to start
@@ -435,8 +674,8 @@ def scan_status() -> dict:
     conn = db.get_conn()
     try:
         pending = conn.execute(
-            "SELECT progress FROM jobs WHERE type = ? AND state IN ('queued', 'running') "
-            "ORDER BY id LIMIT 1", (JOB_TYPE,)).fetchone()
+            "SELECT state, progress, created_at, started_at FROM jobs WHERE type = ? "
+            "AND state IN ('queued', 'running') ORDER BY id LIMIT 1", (JOB_TYPE,)).fetchone()
         finished = conn.execute(
             "SELECT state, result, last_error, finished_at FROM jobs WHERE type = ? "
             "AND state IN ('done', 'failed', 'cancelled') ORDER BY id DESC LIMIT 1",
@@ -467,8 +706,15 @@ def scan_status() -> dict:
     progress = None
     if pending is not None and pending["progress"]:
         progress = json.loads(pending["progress"])
+    # #846: a queued scan waits behind whatever else holds the long lane (a
+    # fingerprint lookup can take most of an hour), with no progress yet, so
+    # "running" alone showed only a greyed button. `state` says which, and the
+    # two times say since when. All three are null when no scan is pending.
     return {"running": pending is not None, "last_result": last_result,
-            "progress": progress, "last_scan_at": last_scan_at}
+            "progress": progress, "last_scan_at": last_scan_at,
+            "state": pending["state"] if pending is not None else None,
+            "queued_at": pending["created_at"] if pending is not None else None,
+            "started_at": pending["started_at"] if pending is not None else None}
 
 
 def start_scan(root: Path, force: bool = False, confirm_mass_removal: bool = False) -> dict:
@@ -625,6 +871,8 @@ def _scan_library(root: Path, force: bool = False, report=None,
     counts = {"added": 0, "updated": 0, "removed": 0, "moved": 0, "unchanged": 0, "skipped_dirs": 0,
               "vanished_files": 0, "unreadable_files": 0, "from_folder": 0}
     unreadable: list[str] = []
+    # Files found but not readable this scan (relative paths).
+    unreadable_files: set[str] = set()
     seen_paths: set[str] = set()
     # Albums whose art may have changed — their cached cover is dropped at the
     # end so replaced/edited art propagates without a manual refresh.
@@ -650,8 +898,15 @@ def _scan_library(root: Path, force: bool = False, report=None,
     processed = 0
     total = None
     if report is not None:
+        # Reported as it goes, not only at its start: on a large library on a
+        # slow mount this walk alone can take long enough for a job that
+        # reports nothing to look stuck (notifications.STUCK_MINUTES).
         report(0, None, "counting files")
-        total = sum(1 for _ in _iter_audio_files(root, []))
+        total = 0
+        for _ in _iter_audio_files(root, []):
+            total += 1
+            if total % _REPORT_EVERY == 0:
+                report(0, None, "counting files")
         report(0, total)
 
     def tick() -> None:
@@ -673,7 +928,7 @@ def _scan_library(root: Path, force: bool = False, report=None,
             row["relative_path"]: row
             for row in conn.execute(
                 "SELECT id, relative_path, artist, album, title, track_no, disc_no, duration, "
-                "size, mtime, deleted_at, album_artist_read, lossless FROM tracks"
+                "size, mtime, deleted_at, album_artist, album_artist_read, lossless FROM tracks"
             )
         }
 
@@ -697,6 +952,13 @@ def _scan_library(root: Path, force: bool = False, report=None,
                 _log.warning("library scan: can't read %s: %s", abs_path, err.strerror)
                 seen_paths.add(rel_path)
                 counts["unreadable_files"] += 1
+                # Listed on the health page (#847), first seen kept.
+                unreadable_files.add(rel_path)
+                conn.execute(
+                    "INSERT INTO scan_unreadable_files (relative_path, reason, first_at, last_at) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT(relative_path) DO UPDATE SET "
+                    "reason = excluded.reason, last_at = excluded.last_at",
+                    (rel_path, err.strerror, scan_started, scan_started))
                 processed += 1
                 tick()
                 continue
@@ -743,13 +1005,15 @@ def _scan_library(root: Path, force: bool = False, report=None,
             if row is None:
                 cur = conn.execute(
                     "INSERT INTO tracks (relative_path, artist, album, title, track_no, "
-                    "disc_no, year, reissue_year, duration, release_date, isrc, mbid, size, mtime, "
+                    "disc_no, disc_total, year, reissue_year, duration, release_date, isrc, mbid, artist_mbid, "
+                    "album_artist_mbid, size, mtime, "
                     "artist_norm, title_norm, album_artist_tag, album_artist, album_artist_read, "
                     "lossless, scanned_at, deleted_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, datetime('now'), NULL)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, datetime('now'), NULL)",
                     (rel_path, tags["artist"], tags["album"], tags["title"],
-                     tags["track_no"], tags["disc_no"], tags["year"], tags["reissue_year"],
-                     tags["duration"], tags["release_date"], tags["isrc"], tags["mbid"], size, mtime,
+                     tags["track_no"], tags["disc_no"], tags["disc_total"], tags["year"], tags["reissue_year"],
+                     tags["duration"], tags["release_date"], tags["isrc"], tags["mbid"],
+                     tags["artist_mbid"], tags["album_artist_mbid"], size, mtime,
                      matching.normalize(tags["artist"]), matching.normalize(tags["title"]),
                      tags["album_artist_tag"], tags["album_artist_tag"] or tags["artist"], tags["lossless"]),
                 )
@@ -759,7 +1023,7 @@ def _scan_library(root: Path, force: bool = False, report=None,
             else:
                 # If the track moved to a different album/artist, the old
                 # album's cached cover may now be stale too.
-                touched_albums.add((row["artist"], row["album"]))
+                touched_albums.update(_cover_keys(row))
                 touched_groups.add(album_artist.album_key(rel_path, row["album"]))
                 # scanned_at is deliberately NOT touched here — it means
                 # "first seen", not "last touched" (see suggestions.py's
@@ -770,14 +1034,16 @@ def _scan_library(root: Path, force: bool = False, report=None,
                 if tags["lossless"] and not row["lossless"] and abs_path.suffix.lower() == ".m4a":
                     became_lossless.append(row["id"])
                 conn.execute(
-                    "UPDATE tracks SET artist=?, album=?, title=?, track_no=?, disc_no=?, "
-                    "year=?, reissue_year=?, duration=?, release_date=?, isrc=?, mbid=?, size=?, mtime=?, "
+                    "UPDATE tracks SET artist=?, album=?, title=?, track_no=?, disc_no=?, disc_total=?, "
+                    "year=?, reissue_year=?, duration=?, release_date=?, isrc=?, mbid=?, artist_mbid=?, "
+                    "album_artist_mbid=?, size=?, mtime=?, "
                     "artist_norm=?, title_norm=?, album_artist_tag=?, album_artist_read=1, lossless=?, "
                     "deleted_at=NULL "
                     "WHERE id=?",
                     (tags["artist"], tags["album"], tags["title"], tags["track_no"],
-                     tags["disc_no"], tags["year"], tags["reissue_year"], tags["duration"],
-                     tags["release_date"], tags["isrc"], tags["mbid"], size, mtime,
+                     tags["disc_no"], tags["disc_total"], tags["year"], tags["reissue_year"], tags["duration"],
+                     tags["release_date"], tags["isrc"], tags["mbid"], tags["artist_mbid"],
+                     tags["album_artist_mbid"], size, mtime,
                      matching.normalize(tags["artist"]), matching.normalize(tags["title"]),
                      tags["album_artist_tag"], tags["lossless"], row["id"]),
                 )
@@ -806,7 +1072,10 @@ def _scan_library(root: Path, force: bool = False, report=None,
                     conn.execute(
                         "UPDATE tracks SET fingerprint=NULL, acoustid_isrc=NULL, "
                         "acoustid_mbid=NULL, fingerprint_checked_at=NULL, "
-                        "fingerprint_failed_at=NULL, fingerprint_seq=NULL WHERE id=?",
+                        "fingerprint_failed_at=NULL, fingerprint_failed_content=0, "
+                        "fingerprint_failed_first_at=NULL, fingerprint_failed_reason=NULL, "
+                        "fingerprint_damage=NULL, fingerprint_damaged_at=NULL, "
+                        "fingerprint_seq=NULL WHERE id=?",
                         (row["id"],),
                     )
                 counts["updated"] += 1
@@ -851,7 +1120,7 @@ def _scan_library(root: Path, force: bool = False, report=None,
         moved = _match_moves(vanished, added)
         for old, new in moved:
             _move_track(conn, old["id"], new["id"])
-            touched_albums.add((old["artist"], old["album"]))
+            touched_albums.update(_cover_keys(old))
             touched_groups.add(album_artist.album_key(old["relative_path"], old["album"]))
         counts["moved"] = len(moved)
         counts["added"] -= len(moved)
@@ -871,16 +1140,29 @@ def _scan_library(root: Path, force: bool = False, report=None,
             raise MassRemovalRefused(
                 f"The scan {reason} Nothing was removed. If the library really shrank, "
                 "an admin can run the scan again with confirm_mass_removal=1.")
+        # A file listed as unreadable that this scan read, or didn't find,
+        # leaves the list; one under a folder it couldn't list wasn't looked at.
+        # After the guard: a refused scan (an unmounted folder) removes nothing,
+        # from this list either.
+        for row in conn.execute("SELECT relative_path FROM scan_unreadable_files").fetchall():
+            rel_path = row["relative_path"]
+            if rel_path not in unreadable_files and not under_skipped(rel_path):
+                conn.execute("DELETE FROM scan_unreadable_files WHERE relative_path = ?", (rel_path,))
         for row in vanished:
             conn.execute(
                 "UPDATE tracks SET deleted_at=? WHERE id=?",
                 (scan_started, row["id"])
             )
-            touched_albums.add((row["artist"], row["album"]))
+            touched_albums.update(_cover_keys(row))
             touched_groups.add(album_artist.album_key(row["relative_path"], row["album"]))
             counts["removed"] += 1
 
         album_artist.refresh(conn, touched_groups)
+        # The album-artist page asks for a cover under the album artist, which
+        # the refresh above may have just decided: take each touched album's
+        # keys as they now stand too. (A forced rescan clears every cover.)
+        if not force:
+            touched_albums |= _album_artist_keys(conn, touched_groups)
         _redeliver_as_transcoded(conn, became_lossless)
 
         # Garbage-collect soft-deleted tracks no device still references.
@@ -897,6 +1179,14 @@ def _scan_library(root: Path, force: bool = False, report=None,
             for device in conn.execute("SELECT id FROM devices").fetchall():
                 sync_state.recompute_device_state(conn, device["id"], commit=False)
 
+        # A full rescan looks at everything again, fingerprints included: a
+        # file whose last fingerprint failed on its content (it waits for its
+        # bytes to change, provenance) gets one more try. A file that only
+        # looked damaged, say a read cut short on a network mount, comes back
+        # this way; a damaged one fails again and is marked again.
+        if force:
+            conn.execute("UPDATE tracks SET fingerprint_failed_content = 0 "
+                         "WHERE fingerprint_failed_content = 1 AND deleted_at IS NULL")
         conn.commit()
     finally:
         conn.close()
@@ -907,6 +1197,11 @@ def _scan_library(root: Path, force: bool = False, report=None,
     if not force:
         for artist, album in touched_albums:
             covers.invalidate(artist, album)
+        # And make them again in the background, so the first browse
+        # after an import doesn't read each picture over the share.
+        cover_warmup.queue(touched_albums)
+    else:
+        cover_warmup.forget_all()
     # The page asks for a cover by a URL the browser keeps for a day, so a
     # cover dropped here would show stale that long. A new epoch in the URL
     # (main's index route puts it into coverUrl()) makes the next page load

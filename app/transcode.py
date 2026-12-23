@@ -57,6 +57,10 @@ _log = logging.getLogger(__name__)
 
 BITRATES = {"mp3_320": "320k", "mp3_256": "256k", "mp3_192": "192k", "mp3_128": "128k"}
 
+# Opus files keep their tags on the audio stream, not the file: `-map_metadata
+# 0` alone would give an MP3 with no tags. Their stream's tags are mapped too.
+_STREAM_TAGGED_SUFFIXES = {".opus"}
+
 _cond = threading.Condition()
 _active = 0
 
@@ -190,7 +194,7 @@ def _remove(path: str) -> None:
 
 
 def start(abs_path, transcode_format: str, nice_level: int,
-          out_dir: Path | None = None) -> tuple[subprocess.Popen, str, str]:
+          out_dir: Path | None = None, kbps: int | None = None) -> tuple[subprocess.Popen, str, str]:
     """Starts ffmpeg transcoding abs_path to transcode_format into a fresh
     temp file (see module docstring for why not stdout/pipe:1) and returns
     (proc, out_path, err_path). stderr is captured to its own temp file,
@@ -206,7 +210,9 @@ def start(abs_path, transcode_format: str, nice_level: int,
     out_path/err_path, once the process is fully drained or killed (see
     wait_for and iter_file — they do all of this). With `out_dir`, the
     output is written there instead of the system temp directory, so keep()
-    can move it into the cache with a rename."""
+    can move it into the cache with a rename. `kbps` overrides the format's
+    bitrate: a lossy source is not encoded above its own (see
+    device_store.transcode_kbps)."""
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
     fd, out_path = tempfile.mkstemp(suffix=".mp3", prefix=_TEMP_PREFIX, dir=out_dir)
@@ -219,9 +225,10 @@ def start(abs_path, transcode_format: str, nice_level: int,
         # First audio stream + the cover art if there is one. Explicit
         # maps: a plain `-map 0` would abort on any exotic extra stream.
         "-map", "0:a:0", "-map", "0:v:0?",
-        "-c:a", "libmp3lame", "-b:a", BITRATES[transcode_format],
+        "-c:a", "libmp3lame", "-b:a", f"{kbps}k" if kbps else BITRATES[transcode_format],
         "-c:v", "copy",
         "-map_metadata", "0",
+        *(["-map_metadata", "0:s:a:0"] if Path(abs_path).suffix.lower() in _STREAM_TAGGED_SUFFIXES else []),
         "-id3v2_version", "3",
         "-f", "mp3", out_path,
     ]

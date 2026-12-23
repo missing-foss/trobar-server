@@ -38,6 +38,16 @@ test("a failed source shows on arrival and can be dismissed", async ({ page }) =
   await expect(banner).toHaveCount(0);
 });
 
+test("a spent Spotify quota is said in words, not as its code", async ({ page }) => {
+  await status(page, { status: "ok", source_failures: [
+    { provider: "spotify", user_id: 1, username: "alice", reason: "quota_exceeded" },
+  ] });
+  await gotoPlaylists(page);
+  const banner = page.locator("[data-source-failure] [role=status]");
+  await expect(banner).toHaveText(
+    "Spotify couldn't be synced for alice: Spotify's quota for this app is used up. Its playlists are unchanged.");
+});
+
 test("a healthy sync shows nothing", async ({ page }) => {
   await status(page, { status: "ok" });
   await gotoPlaylists(page);

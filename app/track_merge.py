@@ -68,7 +68,8 @@ def _move_device_rows(conn, old, new) -> None:
         # isn't carried, and the device at worst downloads it once more, never
         # the reverse. excluded: the owner chose not to have it, and still
         # doesn't. pending: never delivered, nothing to keep.
-        delivered = state["status"] == "downloaded" or (
+        # A 'gone' copy is a delivered file whose library twin is back.
+        delivered = state["status"] in ("downloaded", "gone") or (
             state["status"] == "removed" and state["delivered_path"] is not None)
         status = "downloaded" if delivered else ("excluded" if state["status"] == "excluded" else None)
         if status is not None:

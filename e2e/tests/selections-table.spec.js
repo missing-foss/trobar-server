@@ -4,7 +4,7 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // The Selections table: a box someone else's selection keeps is locked and
 // names them, unticking your own asks first (with the server's count), a
@@ -48,6 +48,7 @@ async function setup(page, { toggleStatus = 200 } = {}) {
     const d = window.Alpine.$data(document.querySelector("[x-data]"));
     d.devices = [{ id: 901, name: "Phone", device_type: "phone" }, { id: 902, name: "SD card", device_type: "sdcard" }];
     d.goToTab("selections");
+    d.syncView = "item"; // By device opens first; this file is about the matrix
     d.setSubTab("selections", "albums");
     await d.loadSelections();
   });

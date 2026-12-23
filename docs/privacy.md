@@ -193,18 +193,34 @@ Everything is in `DATA_DIR` on your machine (see
 - **accounts:** username; email address, for users who sign in through an
   identity provider; a password hash, when Trobar does the sign-in; an
   uploaded profile picture; your settings; your Last.fm and ListenBrainz
-  usernames and Last.fm API key, and your Maloja address, if you entered
-  them. Your Maloja API key and ListenBrainz user token, if you entered them,
+  usernames and Last.fm API key, and your Maloja and Koito addresses, if
+  you entered them. Your Maloja API key and ListenBrainz user token, if you entered them,
   and your Last.fm session and account name, if you connected it, are stored
   encrypted, the name aside (see below);
 - **linked accounts:** when you link Spotify or Tidal, that account's id,
-  display name and access, and for Tidal which permissions the link was
-  granted; when you map your account to a Jellyfin, Emby or
-  Roon user, that user's id or profile; when you give your Navidrome
+  display name and access, for Tidal which permissions the link was
+  granted, and for Spotify when you linked it, so Trobar can ask you to
+  reconnect before Spotify's 6 months are up; if a sync finds the link
+  refused and removes its access, when that happened, kept until you
+  connect or disconnect it, so Trobar can tell you. For Spotify, 5 days
+  after that, the account's id, name and dates go too, with your Spotify
+  playlists, unless you reconnect first; the same applies if the server's
+  Spotify app is removed;
+  disconnecting Spotify deletes, at once, the playlists Trobar read from
+  it, with their copies on devices and their mirrors, except your own
+  playlists you chose to keep as copies, which keep nothing from Spotify
+  but their title and tracks;
+  when you map your account to a Jellyfin, Emby or
+  Roon user, that user's id or profile; when you confirm your Jellyfin user
+  on Profile, also its name and when you confirmed it, and while a code
+  waits, that code and its secret, encrypted, until it expires after ten
+  minutes, and
+  never the sign-in it gives: it is used once and signed out; when you give your Navidrome
   username, that username, and never the password you proved it with: it
   is used for one sign-in and not kept;
 - **devices:** name, type, owner, a hash of the device's token (not the token
-  itself), storage figures the device reported, and when it last synced;
+  itself), storage figures the device reported, and when it last synced
+  (its last track received or removed, or its last sync reported finished);
 - **access for apps:** hashes of pairing codes and of the tokens
   administrators create for integrations such as Home Assistant, and a list
   of signed-out sessions;
@@ -223,11 +239,14 @@ Everything is in `DATA_DIR` on your machine (see
   one number for the whole server, with nothing about which device or
   account they came from. It decides when administrators see a thank-you
   card, and whether each administrator dismissed it;
+- **dismissed notifications:** for each notification you dismissed, what it
+  was about and which occurrence of it, so the same problem coming back is
+  shown again;
 - **connections you set up:** provider addresses, keys and passwords, the
-  Roon pairing token, and the access granted when you link a Spotify
-  account. These are stored in plain text, so protect `DATA_DIR` like
-  a password store. The Maloja API key, ListenBrainz user token and Last.fm
-  session, and the access granted when you link Tidal, are the exception: they
+  and the Roon pairing token. These are stored in plain text, so protect
+  `DATA_DIR` like a password store. The Maloja API key, ListenBrainz user token
+  and Last.fm session, and the access granted when you link Spotify or Tidal,
+  are the exception: they
   are encrypted, with a key kept in a file of its own. That
   protects a leaked database or snapshot. It protects against someone who can
   read all of `DATA_DIR` only if an administrator keeps that key elsewhere;
@@ -261,9 +280,9 @@ storing new plays and stops using the stored ones: they stay stored but aren't
 used, and count again if you turn it back on. You can delete what is stored at
 any time, and removing your account deletes it.
 
-When you connect Last.fm, ListenBrainz or Maloja, the server reads your history
-from there when a page needs it, and holds the answer in memory for five
-minutes.
+When you connect Last.fm, ListenBrainz, Maloja or Koito, the server reads
+your history from there when a page or a history-rule playlist needs it, and
+holds the answer in memory for five minutes.
 
 If you keep plays, you can also turn on sending them to your own Maloja,
 ListenBrainz or Last.fm. Each is a separate switch, off by default. Plays already sent stay
@@ -276,15 +295,20 @@ below happens only when you, or your administrator, set it up:
 
 | Service | When | What it is sent |
 |---|---|---|
-| Your music server (Roon, Jellyfin, Plex…), Lidarr, Music Assistant, Kodi, Maloja | once you configure it | what that connection needs |
+| Your music server (Roon, Jellyfin, Plex…), Lidarr, Music Assistant, Kodi | once you configure it | what that connection needs |
 | Your identity provider | when sign-in through it is set up | the sign-in exchange, to learn who you are |
 | Last.fm | once a username or an API key is set | the API key; your username, to read your history and charts; artist names, to find similar artists. By default these requests use HTTPS, and the API key is kept out of the server's log; if you turn on sending, your session and each play: artist, title, album and time |
 | ListenBrainz | once a username is entered | the username, to read listening history and charts; if you turn on sending, your user token and each play: artist, title, album and time |
+| Your Maloja | once its address is entered | requests for your charts and recent plays, with no key; if you turn on sending, your Maloja API key and each play: artist, title, album and time |
+| Your Koito | once its address is entered | requests for your charts and recent plays, with no name; with its login gate on, your Koito API key. Plays are never sent to it |
 | Spotify, Tidal | once a user links an account | requests on that account, to read its playlists |
+| plex.tv | when an admin presses *Connect Plex…* (Administration › Library, or Playlist mirroring for the Plex mirror target), and until the request is allowed or expires | a request for a PIN, under the name Trobar and an identifier made once per install; then that PIN, to learn whether it was allowed: every second, and again each time the Administration page checks (every 3 seconds while it is open), until the PIN expires, 30 minutes after it was requested as plex.tv sets it today; once the PIN is allowed, your Plex account's token, to read your Plex user name and the servers your account reaches. Trobar keeps only the key to one server, never the account's token |
 | Tidal | only for a playlist shared between two linked members, while the share is active, and once after it ends if its owner asks for their original to be deleted | requests on the recipient's account, to create and update the copy; for a two-way share, on the owner's account, to add or remove tracks; and for that deletion, on both, to check the copy holds every track before deleting the owner's playlist |
-| Spotify, YouTube Music | once a user adds a public playlist link | the playlist's address, to read it |
+| Spotify, YouTube Music | once a user adds a public playlist link (Spotify's only on a server with no Spotify app) | the playlist's address, to read it |
 | Tidal | once a user adds a public playlist link | the playlist's id, with the server's own Tidal app credentials, to read it |
-| AcoustID, then MusicBrainz | only with an AcoustID key | each track's audio fingerprint to AcoustID, and the recording it matched to MusicBrainz, to find the track's ISRC |
+| AcoustID, then MusicBrainz | only with an AcoustID application key | each track's audio fingerprint to AcoustID, with the application key and, once set, the AcoustID user key, which lets AcoustID attribute the lookups to that account; and the recording it matched to MusicBrainz, to find the track's ISRC |
+| ListenBrainz | only while an admin turns on *Ask ListenBrainz for similar artists* (Administration › Listening › Similar artists) | the MusicBrainz id of the artist whose page someone opens, to find similar artists; no name and no account |
+| MusicBrainz | only while an admin turns on both *Similar artists* switches | for an artist whose tags carry no MusicBrainz id: its name and the title of one of its tracks, once per artist, to find its id |
 | MusicBrainz | only while Lidarr requests are set up | the artist and title (or ISRC) of playlist tracks missing from your library |
 | TheAudioDB | only with a TheAudioDB key | artist names, for artist pictures |
 

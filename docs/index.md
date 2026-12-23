@@ -6,11 +6,16 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 # Trobar
 
-A self-hosted, multi-user music library sync: pick artists, albums, or
-playlists and keep them offline on Android phones, tablets, watches, dedicated
-audio players (DAPs), or any mass-storage device — an SD card, a USB drive, a
-laptop's own folder. Files are copied as-is by default — byte-for-byte, no
-quality loss — with optional per-device MP3 transcoding for space-limited cards.
+The offline and device layer for the music server you already run: pick what
+goes on each phone, watch, SD card or player, and Trobar keeps it there. It sits
+next to Jellyfin, Emby, Plex, Navidrome and the others (or simply a folder of
+music), self-hosted and multi-user, and syncs to Android phones and tablets,
+watches, dedicated audio players (DAPs) and any mass-storage device: an SD card,
+a USB drive, a laptop's own folder. Files are copied as-is by default,
+byte-for-byte with no quality loss, with optional per-device MP3 transcoding
+for space-limited cards.
+
+![Demo: in Trobar's web UI an album, then a playlist, is sent to a phone; the Trobar app on the phone syncs both, the files land in its music folder, and another music player plays them with the network off](screenshots/demo-loop.webp)
 
 ## Why Trobar
 

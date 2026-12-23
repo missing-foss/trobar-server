@@ -530,7 +530,8 @@ def mirror_create_or_replace_playlist(
     incremental add. That's the entire "one-way, golden-wins, full
     idempotent rewrite, never a delta" semantics #189 settled on, in a
     single request — no delete+recreate, no updatePlaylist add/remove-by-
-    index dance. Returns {"status": "ok", "remote_id": str} or
+    index dance. Returns {"status": "ok", "remote_id": str}, with "kept":
+    int when the server says how many songs it kept (see below), or
     {"status": "error", "reason": str, "code": int | None} — `code` is
     Subsonic's own numeric error code when the server returned one (None
     for a request that failed before getting a response at all), so a
@@ -548,7 +549,18 @@ def mirror_create_or_replace_playlist(
         error = (resp or {}).get("error", {})
         return {"status": "error", "reason": error.get("message", "request failed"),
                 "code": error.get("code")}
-    return {"status": "ok", "remote_id": str(resp["playlist"]["id"])}
+    # Navidrome (measured on 0.64.2 and 0.65.0) drops song ids it doesn't
+    # know and still answers ok; its songCount is what it kept. Logged so a
+    # short copy has a cause on record, and returned so the copy's
+    # description counts what it really holds; the write itself still stands.
+    out: dict = {"status": "ok", "remote_id": str(resp["playlist"]["id"])}
+    kept = resp["playlist"].get("songCount")
+    if isinstance(kept, int) and not isinstance(kept, bool):
+        out["kept"] = kept
+        if kept < len(song_ids):
+            _log.warning("subsonic mirror: %r kept %d of %d songs; the server dropped %d it did not know",
+                         name, kept, len(song_ids), len(song_ids) - kept)
+    return out
 
 
 def mirror_read_items(remote_id: str) -> list[dict] | None:

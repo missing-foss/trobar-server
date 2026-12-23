@@ -20,6 +20,7 @@ and /api/device/file/<id> must agree on), the concurrency gate (wrong
 by one and either transcoding is unlimited or the app deadlocks), and the
 cache of finished transcodes (what it keeps, and what it evicts first).
 """
+import json
 import os
 import shutil
 import sqlite3
@@ -59,12 +60,20 @@ class WantsTranscodeTests(unittest.TestCase):
                     sync_state.wants_transcode(_row(f"Artist/Album/01 - Track.{ext}"), "mp3_320")
                 )
 
-    def test_lossy_source_never_wants_transcode(self):
-        for ext in ("mp3", "m4a", "ogg", "opus"):
+    def test_a_lossy_source_most_devices_play_is_copied(self):
+        for ext in ("mp3", "m4a", "ogg", "aac"):
             with self.subTest(ext=ext):
                 self.assertFalse(
                     sync_state.wants_transcode(_row(f"Artist/Album/01 - Track.{ext}"), "mp3_320")
                 )
+
+    def test_an_opus_source_is_transcoded_and_named_mp3(self):
+        row = _row("Artist/Album/01 - Track.OPUS", lossless=0, artist="A", album="B", title="T",
+                   track_no=1, disc_no=None)
+        self.assertTrue(sync_state.wants_transcode(row, "mp3_128"))
+        self.assertFalse(sync_state.wants_transcode(row, None))
+        self.assertEqual(sync_state.device_path(row, "mp3_128"), "A/B/01 - T.mp3")
+        self.assertEqual(sync_state.device_path(row, None), "A/B/01 - T.OPUS")
 
     def test_an_m4a_is_transcoded_when_the_scan_found_alac(self):
         alac = _row("Artist/Album/01 - Track.m4a", lossless=1)
@@ -149,6 +158,74 @@ class ConcurrencyGateTests(unittest.TestCase):
         transcode.acquire_slot(0)
         self.assertEqual(transcode._active, 1)
         transcode.release_slot()
+
+
+class TranscodeKbpsTests(unittest.TestCase):
+    """A lossless source gets the device's bitrate; a lossy one no more than
+    its own, rounded down to an MP3 bitrate."""
+
+    def _kbps(self, path, fmt, size=None, duration=None, lossless=0):
+        return sync_state.transcode_kbps(_row(path, size=size, duration=duration, lossless=lossless), fmt)
+
+    def test_a_lossless_source_gets_the_devices_bitrate(self):
+        self.assertEqual(self._kbps("a/x.flac", "mp3_192", size=50_000_000, duration=60, lossless=1), 192)
+        self.assertEqual(self._kbps("a/x.flac", "mp3_320", size=10, duration=60, lossless=None), 320)
+
+    def test_a_lossy_source_gets_no_more_than_its_own(self):
+        cases = {  # (size over 60 s, device format): kbit/s
+            (720_000, "mp3_320"): 96,      # exactly 96
+            (727_500, "mp3_320"): 96,      # 97, rounded down
+            (975_000, "mp3_320"): 128,     # 130, rounded down
+            (840_000, "mp3_320"): 112,     # 112 (kilo as 1000); as 1024, 109 -> 96
+            (960_000, "mp3_320"): 128,     # exactly 128
+            (1_920_000, "mp3_128"): 128,   # 256 capped at the device's
+            (4_000_000, "mp3_320"): 320,   # above any MP3 bitrate
+            (100, "mp3_320"): 32,          # below the lowest
+        }
+        for (size, fmt), expected in cases.items():
+            with self.subTest(size=size, fmt=fmt):
+                self.assertEqual(self._kbps("a/x.opus", fmt, size=size, duration=60), expected)
+
+    def test_without_a_size_or_duration_the_devices(self):
+        self.assertEqual(self._kbps("a/x.opus", "mp3_192", size=720_000, duration=None), 192)
+        self.assertEqual(self._kbps("a/x.opus", "mp3_192", size=None, duration=60), 192)
+
+
+class StartKbpsTests(unittest.TestCase):
+    def test_kbps_overrides_the_formats_bitrate(self):
+        import unittest.mock as mock
+
+        with mock.patch("subprocess.Popen") as popen:
+            popen.return_value = mock.Mock()
+            proc, out_path, err_path = transcode.start("/music/a.opus", "mp3_320", 10, kbps=96)
+            try:
+                (cmd,), _ = popen.call_args
+                self.assertEqual(cmd[cmd.index("-b:a") + 1], "96k")
+                # Its tags are on the audio stream: mapped after the file's.
+                self.assertEqual(cmd[cmd.index("-map_metadata"):cmd.index("-id3v2_version")],
+                                 ["-map_metadata", "0", "-map_metadata", "0:s:a:0"])
+            finally:
+                os.remove(out_path)
+                os.remove(err_path)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg and ffprobe")
+    def test_a_real_opus_file_becomes_an_mp3_at_its_bitrate(self):
+        work = Path(tempfile.mkdtemp(prefix="trobar-test-opus-"))
+        self.addCleanup(shutil.rmtree, work, True)
+        source = work / "a.opus"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=440:d=3",
+                        "-c:a", "libopus", "-b:a", "96k", "-metadata", "title=Harbour",
+                        "-metadata", "artist=Alice Ray", str(source)], check=True)
+        proc, out_path, err_path = transcode.start(source, "mp3_320", 0, out_dir=work, kbps=96)
+        self.assertTrue(transcode.wait_for(proc, out_path, err_path))
+        probe = json.loads(subprocess.run(
+            ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", out_path],
+            capture_output=True, check=True).stdout)
+        self.assertEqual(probe["streams"][0]["codec_name"], "mp3")
+        self.assertEqual(probe["streams"][0]["bit_rate"], "96000")
+        self.assertEqual((probe["format"]["tags"]["title"], probe["format"]["tags"]["artist"]),
+                         ("Harbour", "Alice Ray"))
+        os.remove(out_path)
 
 
 class StartCommandTests(unittest.TestCase):

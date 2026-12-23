@@ -4,6 +4,7 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
+const { openProfileSections } = require("../support/profile");
 
 // Maloja as a listening-history source, on the user's Profile: a malformed
 // URL and a loopback one are refused with the server's own message, a saved
@@ -22,11 +23,15 @@ const PASSWORD = "e2e-password-not-a-secret";
 async function gotoProfile(page) {
   await page.goto("/#/profile");
   await page.waitForFunction(() => window.Alpine && !!window.Alpine.$data(document.querySelector("[x-data]")));
+  await openProfileSections(page);
   await page.evaluate(() => {
     const d = window.Alpine.$data(document.querySelector("[x-data]"));
     d.goToTab("profile");
     d.setSubTab("profile", "account");
   });
+  // A new account has no scrobbler: Maloja's card comes from Add.
+  await page.locator("[data-scrobbler-add]").click();
+  await page.locator("[data-scrobbler-add-dialog]").getByRole("button", { name: /^Maloja/ }).click();
   await expect(page.getByLabel("Maloja URL")).toBeVisible();
 }
 

@@ -46,6 +46,7 @@ import threading
 import time
 
 import db
+import write_lock_guard
 
 _log = logging.getLogger(__name__)
 
@@ -137,6 +138,15 @@ _cancel_lock = threading.Lock()
 # Job types an admin has cancelled since this process started, for an idle
 # hook that would otherwise queue the same work again (see cancelled_this_run).
 _cancelled_types: set[str] = set()
+
+
+class RetryLater(Exception):
+    """Raised by a handler that stopped on something that may pass (a service
+    unreachable for a while). Tried again after the same backoff as any
+    failure, but logged as a warning, not an error with a traceback; once the
+    attempts are spent the job ends done, not failed, with the reason in its
+    result. The handler has already recorded the outcome where its owner sees
+    it, so a spent retry is not a server fault for the admin's list."""
 
 
 class JobCancelled(BaseException):
@@ -451,7 +461,7 @@ def claim(conn, lane: str = LANE_SHORT):
         params = tuple(long_types)
     row = conn.execute(
         "UPDATE jobs SET state = 'running', attempts = attempts + 1, "
-        "started_at = datetime('now') WHERE id = ("
+        "started_at = datetime('now'), progress_at = NULL WHERE id = ("
         "  SELECT id FROM jobs WHERE state = 'queued' "
         "  AND (run_after IS NULL OR run_after <= datetime('now')) "
         f" {predicate} "
@@ -484,7 +494,7 @@ def set_progress(job_id: int, done: int, total: int | None = None,
         payload["label"] = label
     try:
         with db.write() as conn:
-            conn.execute("UPDATE jobs SET progress = ? WHERE id = ?",
+            conn.execute("UPDATE jobs SET progress = ?, progress_at = datetime('now') WHERE id = ?",
                          (json.dumps(payload), job_id))
     except Exception:
         _log.debug("could not record progress for job %s", job_id, exc_info=True)
@@ -569,6 +579,14 @@ def run_one(lane: str = LANE_SHORT) -> bool:
 
 
 def _run_claimed(job) -> None:
+    token = write_lock_guard.set_holder(f"job {job['type']} #{job['id']}")
+    try:
+        _run_labelled(job)
+    finally:
+        write_lock_guard.reset_holder(token)
+
+
+def _run_labelled(job) -> None:
     handler = _HANDLERS.get(job["type"])
     payload = json.loads(job["payload"]) if job["payload"] else {}
     try:
@@ -595,8 +613,21 @@ def _run_claimed(job) -> None:
         finally:
             conn.close()
         return
+    except RetryLater as exc:
+        conn = db.get_conn()
+        try:
+            if job["attempts"] < _MAX_ATTEMPTS:
+                _log.warning("job %s (%s) will be tried again: %s", job["id"], job["type"], exc)
+                _fail(conn, job["id"], job["attempts"], f"{type(exc).__name__}: {exc}")
+            else:
+                _log.warning("job %s (%s) left after %d attempts: %s", job["id"], job["type"], job["attempts"], exc)
+                _finish(conn, job["id"], {"left": str(exc)})
+        finally:
+            conn.close()
+        return
     except Exception as exc:
         _log.exception("job %s (%s) failed", job["id"], job["type"])
+        write_lock_guard.log_if_locked(exc, f"job {job['type']} #{job['id']}")
         conn = db.get_conn()
         try:
             attempts = _MAX_ATTEMPTS if isinstance(exc, LookupError) else job["attempts"]

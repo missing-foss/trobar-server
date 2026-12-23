@@ -25,9 +25,11 @@ from typing import Any, Callable, NoReturn
 from urllib.parse import quote, urlsplit
 
 import click
-from flask import Flask, jsonify, request, render_template, send_file, abort, Response, session, redirect, url_for
+from flask import (Flask, jsonify, request, render_template, send_file, abort, Response, session, redirect,
+                   url_for, copy_current_request_context, got_request_exception)
 from flask_babel import Babel, gettext as _, get_locale
 from flask_compress import Compress
+from markupsafe import Markup, escape
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -35,21 +37,29 @@ from authlib.integrations.flask_client import OAuth
 
 import album_lookup
 import artist_images
+import cover_warmup
 import covers
 import db
+import device_store
 import emby_client
 import filesystem_client
 import fingerprint
 import history_cache
+from js_i18n import build as _build_js_i18n
 import jellyfin_client
 import jobs
 import lastfm
+import lastfm_keys
 import library_quiz
 import lidarr_client
 import lidarr_requests
 import listenbrainz
+import credential_store
+import koito
 import maloja
 import lms_client
+import artist_mbid_backfill
+import disc_total_backfill
 import mbid_backfill
 import music_assistant_client
 import mirror
@@ -71,6 +81,8 @@ import subsonic_client
 import suggestions
 import sync_state
 import spotify_client
+import spotify_forget
+import spotify_expiry
 import spotify_public_client
 import tidal_client
 import transcode
@@ -85,10 +97,14 @@ import user_profile
 import admin
 import app_api
 import playlists
+import jellyfin_link
+import plex_link
 import selections
 import integrations
+import notifications
 import auth
 import tidal_share_routes
+import write_lock_guard
 from web_common import (
     APP_API_VERSION,
     write_oidc_state_cookie,
@@ -207,23 +223,24 @@ from web_common import (
 # http.client.HTTPConnection.debuglevel, which nothing here sets. Don't set it.
 _APP_LOGGERS = (
     "main",  # also Flask's app.logger, since the app is named after this module
-    "album_artist", "album_lookup", "artist_image_keys", "artist_images", "audiodb_client",
-    "autofit", "basket_store", "cover_links", "covers", "credential_store", "db", "device_store", "admin", "app_api", "auth",
+    "album_artist", "album_lookup", "artist_image_keys", "artist_mbid_backfill", "artist_images", "disc_total_backfill", "audiodb_client",
+    "artist_mbid_lookup", "autofit", "basket_store", "cover_links", "cover_warmup", "covers", "credential_store", "db", "device_store", "admin", "app_api", "auth",
     "device_api", "device_plays", "devices",
-    "integrations", "library", "ops", "playlists", "selections", "user_profile", "web_common",
-    "emby_client", "filesystem_client", "fingerprint", "history_cache", "identity",
-    "gaps", "itunes_library", "jellyfin_client", "jobs", "lastfm", "library_quiz", "lidarr_client",
-    "lidarr_requests", "listenbrainz", "lms_client", "maloja", "matching", "mbid_backfill",
+    "integrations", "library", "ops", "playlists", "jellyfin_link", "plex_link", "plex_member", "jellyfin_member", "selections", "user_profile", "web_common",
+    "emby_client", "filesystem_client", "fingerprint", "history_cache", "history_rules", "history_tracks", "identity", "koito",
+    "gaps", "itunes_library", "jellyfin_client", "jobs", "lastfm", "lastfm_keys", "library_quiz", "lidarr_client",
+    "lidarr_requests", "listenbrainz", "lms_client", "maloja", "matching", "mbid_backfill", "musicbrainz_pace",
     "play_forward",
     "mediabrowser_client",
     "mirror", "mirror_copies", "mirror_emby", "mirror_jellyfin", "mirror_mediabrowser", "mirror_notes", "mirror_music_assistant",
     "mirror_plex", "mirror_runs", "mirror_sinks", "mirror_subsonic", "music_assistant_client",
+    "notifications", "notification_text", "js_i18n", "player_profiles",
     "playlist_sync",
     "plex_client",
-    "provenance", "provider_config", "roon_client", "rule_playlists", "scanner", "selection_store", "settings",
-    "source_health", "spotify_client", "spotify_public_client", "subsonic_client", "suggestions", "sync_state",
+    "provenance", "provider_config", "roon_client", "rule_playlists", "scanner", "sealed_token", "selection_store", "settings",
+    "source_health", "spotify_client", "spotify_forget", "spotify_expiry", "spotify_keep", "spotify_mirror", "spotify_public_client", "spotify_public_removal", "spotify_token", "subsonic_client", "suggestions", "sync_state",
     "tidal_client", "tidal_public_client", "tidal_share_routes", "tidal_shares", "tidal_token", "token_store", "track_merge", "transcode", "unresolved_store", "url_guard",
-    "ytmusic_client",
+    "write_lock_guard", "ytmusic_client",
 )
 
 
@@ -292,6 +309,8 @@ jobs.register(lidarr_requests.JOB_TYPE, lidarr_requests.run_job, lane=jobs.LANE_
 # A one-time re-read of every library file's tags for its MusicBrainz
 # recording id; runs to completion over the whole library.
 jobs.register(mbid_backfill.JOB_TYPE, mbid_backfill.run_job, lane=jobs.LANE_LONG)
+jobs.register(artist_mbid_backfill.JOB_TYPE, artist_mbid_backfill.run_job, lane=jobs.LANE_LONG)
+jobs.register(disc_total_backfill.JOB_TYPE, disc_total_backfill.run_job, lane=jobs.LANE_LONG)
 jobs.register(play_forward.JOB_TYPE, play_forward.run_job, lane=jobs.LANE_LONG)
 # #356: both of these decode audio (rematch's per-candidate re-verification,
 # device_fingerprints' per-track compute) — genuinely SHORT anyway, because
@@ -335,6 +354,10 @@ jobs.register(provenance.JOB_TYPE_LIBRARY_FINGERPRINTS,
 # silently acquiring background behaviour.
 jobs.on_idle(scanner.maybe_schedule_rescan)
 jobs.on_idle(mbid_backfill.maybe_queue)
+jobs.on_idle(artist_mbid_backfill.maybe_queue)
+jobs.on_idle(disc_total_backfill.maybe_queue)
+# Re-make the covers a normal scan dropped, one album at a time.
+jobs.on_idle(cover_warmup.warm_some)
 
 
 def _run_playlist_sync(payload, report):
@@ -359,10 +382,37 @@ def _run_playlist_sync(payload, report):
     sources). The payload keeps the id for the jobs view."""
     with db.connection() as conn:
         provider_id = _active_provider_id(conn)
-    return playlist_sync.sync_playlists(_PROVIDERS[provider_id], provider_id, report)
+    try:
+        return playlist_sync.sync_playlists(_PROVIDERS[provider_id], provider_id, report)
+    finally:
+        # A member who disconnected Spotify while this ran may have had
+        # playlists written back after their deletion was queued.
+        with db.connection() as conn:
+            spotify_forget.queue_if_pending(conn)
 
 
 jobs.register(playlist_sync.JOB_TYPE, _run_playlist_sync)
+jobs.register(spotify_forget.JOB_TYPE, spotify_forget.run_job)
+
+
+_spotify_deadline_checked = 0.0
+
+
+def _queue_spotify_deadlines() -> None:
+    """An ended Spotify link's playlists go 5 days after it ended, whether
+    or not a playlist sync runs then: looked at every few minutes while the
+    worker idles. Both lanes may call this at once; the job is queued only
+    once (spotify_forget.queue)."""
+    global _spotify_deadline_checked
+    now = time.monotonic()
+    if now - _spotify_deadline_checked < 600:
+        return
+    _spotify_deadline_checked = now
+    with db.connection() as conn:
+        spotify_forget.queue_if_pending(conn)
+
+
+jobs.on_idle(_queue_spotify_deadlines)
 
 
 # Set when a scan changed the library and a playlist sync should follow
@@ -487,6 +537,32 @@ app.config["SESSION_COOKIE_SECURE"] = (
 app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024
 
 
+# Registered before every other request hook, so a transaction any of them
+# opens is already named. The route rule, never the URL: a URL carries ids
+# and query arguments, and the log only needs to say which route held the
+# write lock (write_lock_guard).
+def _route_label() -> str:
+    rule = request.url_rule.rule if request.url_rule is not None else "(no route)"
+    return f"{request.method} {rule}"
+
+
+@app.before_request
+def _name_write_lock_holder() -> None:
+    write_lock_guard.set_holder(_route_label())
+
+
+@app.teardown_request
+def _clear_write_lock_holder(_exc) -> None:
+    write_lock_guard.set_holder(None)
+
+
+def _log_locked_request(_sender, exception, **_extra) -> None:
+    write_lock_guard.log_if_locked(exception, _route_label())
+
+
+got_request_exception.connect(_log_locked_request, app)
+
+
 @app.after_request
 def _security_headers(resp):
     """#92: defense-in-depth response headers on every response. A full
@@ -568,6 +644,20 @@ def _get_locale() -> str:
 
 babel = Babel(app, locale_selector=_get_locale)
 app.jinja_env.globals["get_locale"] = get_locale
+
+
+def accent(message: str) -> Markup:
+    """A translated message whose part in [brackets] shows in the accent
+    colour, so each language picks its own accented words ("Thank [you]",
+    "[Merci]"). A message without a bracketed part shows plain."""
+    before, opened, rest = message.partition("[")
+    inner, closed, after = rest.partition("]")
+    if not (opened and closed):
+        return escape(message)
+    return Markup('{}<span class="text-accent">{}</span>{}').format(before, inner, after)
+
+
+app.jinja_env.globals["accent"] = accent
 
 # DB-first (app_config 'music_root', set by the setup wizard),
 # env var only seeds the initial default — see db.get_music_root(). Read
@@ -728,1106 +818,6 @@ def api_error_json(e: HTTPException):
 # Web UI
 # ---------------------------------------------------------------------------
 
-def _build_js_i18n() -> dict:
-    """Strings needed by index.html's Alpine app() for client-side dynamic
-    content (relative-time, confirm/alert dialogs, catch-block wrappers) —
-    resolved through the same gettext() catalog as every server-rendered
-    string, so client and server never disagree on language for a request."""
-    return {
-        "locale": str(get_locale()),
-        "tabs": {
-            "library": _("Library"),
-            "playlists": _("Playlists"),
-            "selections": _("Sync"),
-            "suggestions": _("Suggestions"),
-            "devices": _("Devices"),
-        },
-        "themeOptions": {
-            "auto": _("System"),
-            "light": _("Light"),
-            "dark": _("Dark"),
-        },
-        # The brand themes' names are proper names (brand/BRAND.md) and stay
-        # as they are in every language; their one-line character translates.
-        "brandOptions": {
-            "troubadour": _("Default · cream"),
-            "nuech": _("Night · dark only"),
-            "garriga": _("Sage · olive"),
-            "peira": _("Stone · terracotta"),
-            "contraste": _("High contrast · dark only"),
-        },
-        "deviceType": {
-            "phone": _("Phone"), "tablet": _("Tablet"),
-            "watch": _("Smartwatch"), "dap": _("Dedicated audio player"),
-            # #218: relabelled from "SD card / USB storage" — a local-folder
-            # target (device_type 'folder', below) used to have nowhere to
-            # go but this bucket, so the old wording overclaimed what it
-            # covered. The stored value is unchanged, existing devices are
-            # unaffected.
-            "sdcard": _("Removable storage"),
-            "folder": _("Local folder"),
-        },
-        # Home dashboard widget catalog labels — keyed by the ids of
-        # DASHBOARD_WIDGET_CATALOG; a test holds the two together.
-        "widgets": {
-            "library": _("Library"),
-            "devices": _("Devices"),
-            "suggestions": _("Suggestions"),
-            "recently_added": _("Recently added"),
-            "recently_released": _("Recently released"),
-            "most_played": _("Most played"),
-            "administration": _("Administration"),
-        },
-        # #263: accessible labels for the Preferences widget-reorder buttons
-        # — dynamic (which widget), so can't be a static Jinja _() call in
-        # the template like most of this file's strings.
-        "moveWidgetUp": _("Move {name} up"),
-        "moveWidgetDown": _("Move {name} down"),
-        # #265: the storage-breakdown bar's aria-label, spelling out what the
-        # segments are for anyone not reading the colors (screen reader, or
-        # just someone who wants the numbers) — same role="img" + text-label
-        # pattern as the Library widget's codec/decade charts.
-        # Music already in the sync folder that Trobar did not put there.
-        # "Max music size" is the limit on that folder, so this counts
-        # against it -- named for what it is from the user's side rather
-        # than as "foreign", which is our word for it and not theirs.
-        "storageForeignShare": _("{gb} GB already in the folder"),
-        "foreignBytesUnmeasured": _(
-            "This device hasn't reported what else is in its music folder yet, so "
-            "anything already there isn't counted against the limit."),
-        "folderOverLimit": _(
-            "The music folder holds {used} GB, over its {max} GB limit — including "
-            "music Trobar didn't put there."),
-        "storageManualShare": _("{gb} GB manual picks"),
-        "storageAutofitShare": _("{gb} GB auto-fit (up to {pct}%)"),
-        "storageFreeShare": _("{gb} GB headroom"),
-        "providerState": {
-            "paired": _("Connected"),
-            "pending_approval": _("Awaiting approval"),
-            "disconnected": _("Disconnected"),
-        },
-        # Administration > Configuration's collapsible sections: the names
-        # (for "unsaved changes in …"), the one-line summary each header
-        # shows, and the warnings that stay on a header even when its
-        # section is collapsed.
-        "configSectionNames": {
-            "library": _("Library"),
-            "sources": _("Playlist sources"),
-            "playlists": _("Playlists"),
-            "listening": _("Listening"),
-            "devices": _("Devices"),
-            "maintenance": _("Maintenance"),
-            "security": _("Security"),
-        },
-        # Change library source dialog.
-        "switchSteps": {
-            "choose": _("Choose"),
-            "connect": _("Connect"),
-            "review": _("Review and confirm"),
-            "done": _("Done"),
-        },
-        "switchChooseIntro": _("Where should Trobar read your library's playlists from? {current}, the current source, isn't listed."),
-        "switchNeeds": _("Needs: {needs}"),
-        # The providers docs table's "What you get / What it needs".
-        "switchProviders": {
-            "filesystem": {"gets": _("Library browsing and sync, zero dependencies"),
-                           "needs": _("nothing, just the music folder")},
-            "roon": {"gets": _("Playlists, live pairing status"), "needs": _("a Roon Core on the LAN")},
-            "jellyfin": {"gets": _("Playlists"), "needs": _("server URL, API key and username")},
-            "emby": {"gets": _("Playlists"), "needs": _("server URL, API key and username")},
-            "plex": {"gets": _("Playlists"), "needs": _("server URL and token")},
-            "lms": {"gets": _("Playlists"), "needs": _("server URL (and user and password if secured)")},
-            "subsonic": {"gets": _("Playlists"), "needs": _("server URL, user and password")},
-            "music_assistant": {"gets": _("Playlists, and a mirror target"),
-                                "needs": _("server URL and a long-lived token")},
-        },
-        "switchField": {
-            "host": _("Roon host"),
-            "port": _("Port"),
-            "url": _("Server URL"),
-            "username": _("Username"),
-            "password": _("Password"),
-            "api_key": _("API key"),
-            "token": _("Token"),
-            "usernameOptional": _("Username (optional)"),
-            "passwordOptional": _("Password (optional)"),
-        },
-        "switchConnectIntro": _("Enter {provider}'s connection details and test them."),
-        "switchFilesystemNothing": _("Nothing to connect: Filesystem reads playlists from the music folder Trobar already uses."),
-        "switchSetupGuide": _("{provider} setup guide"),
-        "switchTest": _("Test connection"),
-        "switchTesting": _("Testing…"),
-        "switchTestFirst": _("Test the connection to continue."),
-        "switchTestOk": _("✓ Connected"),
-        "switchTestReachable": _("✓ Roon Core reachable. After the switch, approve Trobar in Roon (Settings, Extensions)."),
-        "switchTestFailed": _("Couldn't connect with these details."),
-        "switchReviewIntro": _("Nothing has changed yet. This is what switching from {from} to {to} does, counted on this server just now. Only {from}'s own playlists are affected."),
-        "switchRemovedHead": {
-            "one": _("Removed: {n} playlist from {from}"),
-            "other": _("Removed: {n} playlists from {from}"),
-        },
-        "switchRemovedNone": _("Removed: no playlists, {from} has none of its own"),
-        "switchCarriedHead": {
-            "one": _("Carried over: {n} of {from}'s {of} playlists"),
-            "other": _("Carried over: {n} of {from}'s {of} playlists"),
-        },
-        "switchCarriedWhat": _("{to} has a playlist with the same name, owner and most of the same tracks. Each keeps its device selections, mirroring, shared/private choice and excluded gaps. Its tracks are refreshed from {to} on the first sync."),
-        "switchRemovedNotThere": {
-            "one": _("Removed: {n} playlist {to} doesn't have"),
-            "other": _("Removed: {n} playlists {to} doesn't have"),
-        },
-        "switchCarryNone": _("{to} has no playlist with the same name, owner and most of the same tracks."),
-        "switchCarryRoon": _("None can be carried over: Roon can't list its playlists until Trobar is approved in Roon, after the switch."),
-        "switchCarryFailed": _("None can be carried over: {to} couldn't list its playlists just now. Go back and test again to retry."),
-        "switchCarryListed": _("None can be carried over: {to}'s playlists are already in Trobar as playlists of their own."),
-        "switchDoneCarried": {
-            "one": _("{n} playlist was carried over, with its settings."),
-            "other": _("{n} playlists were carried over, with their settings."),
-        },
-        "switchRemovedNoneMerged": _("Removed: no playlists. The .m3u folder's playlists stay: they are read whichever source is active."),
-        "switchRemovedMirrored": {
-            "one": _("Mirroring was on for {n} of them; its mirrored copies are removed too."),
-            "other": _("Mirroring was on for {n} of them; their mirrored copies are removed too."),
-        },
-        "switchDeviceHas": {
-            "one": _("{name} has {n} of them selected."),
-            "other": _("{name} has {n} of them selected."),
-        },
-        "switchDevicesConsequence": _("Those selections are removed with the playlists. On each device's next sync, Trobar removes those playlist files, and any tracks no other selection keeps on the device."),
-        "switchImages": _("Also the artist-image cache: images are fetched again from {to}."),
-        "switchUntouchedPlaylists": {
-            "one": _("{n} playlist from other sources, with its settings: {sources}."),
-            "other": _("{n} playlists from other sources, with all their settings: {sources}."),
-        },
-        "switchKeptFrom": _("{n} from {source}"),
-        "switchSources": {
-            "filesystem": _("the .m3u folder and iTunes"),
-            "music_assistant": _("Music Assistant"),
-            "tidal": _("linked Tidal accounts"),
-            "spotify": _("linked Spotify accounts"),
-            "ytmusic": _("YouTube Music subscriptions"),
-            "spotify_public": _("Spotify playlist links"),
-            "tidal_public": _("Tidal playlist links"),
-            "other": _("no recorded source"),
-        },
-        "switchUntouchedRest": _("The library, users and devices; artist, album and track selections; listening history; every other setting on this page."),
-        "switchNothingSaved": _("Nothing is saved until the last step."),
-        "switchConfirm": _("Switch to {provider}"),
-        "switchSwitching": _("Switching…"),
-        "switchDoneHead": _("✓ Switched to {provider}"),
-        "switchDoneRemoved": {
-            "one": _("{n} playlist from the old source was removed."),
-            "other": _("{n} playlists from the old source were removed."),
-        },
-        "switchDoneDevices": {
-            "one": _("{n} device had playlist selections removed; its next sync drops those files."),
-            "other": _("{n} devices had playlist selections removed; their next sync drops those files."),
-        },
-        "switchDoneRoon": _("Approve Trobar in Roon (Settings, Extensions) so it can read your playlists."),
-        "switchSyncRunning": _("First playlist sync from {provider}: running…"),
-        "switchSyncDone": {
-            "one": _("First playlist sync: {n} playlist."),
-            "other": _("First playlist sync: {n} playlists."),
-        },
-        "playlistSourceFailed": _("{provider} couldn't be synced for {user}: {reason}. Its playlists are unchanged."),
-        "switchSyncPrimaryFailed": _("First playlist sync: {provider} couldn't list its playlists yet; the other sources synced ({n})."),
-        "switchSyncFailed": _("The first playlist sync failed: {error}. Run it again from Playlists once the connection works."),
-        "switchSyncNotStarted": _("The first playlist sync didn't start: another one is running. Its result appears in Playlists."),
-        "switchDoneHint": _("Open Playlists to check them, or select playlists for a device again from its page."),
-        "configUnsavedChange": _("Unsaved change"),
-        # Administration > Users headers.
-        "usersSumAccounts": {"one": _("{n} user"), "other": _("{n} users")},
-        "usersSumAdmins": {"one": _("{n} admin"), "other": _("{n} admins")},
-        "usersSumBreakGlassOk": _("break-glass ✓"),
-        "usersWarnNoBreakGlass": _("No break-glass account"),
-        "usersSumDelegations": {"one": _("{n} delegation"), "other": _("{n} delegations")},
-        "usersSumNoDelegations": _("none"),
-        "userManages": _("manages: {names}"),
-        "userManagedBy": _("managed by: {names}"),
-        "configUnsavedIn": _("Unsaved changes in: {sections}"),
-        "cfgSumLibrary": _("{provider} · {state}"),
-        "cfgSumRescanEvery": _("rescan every {n} h"),
-        "cfgSumRescanOff": _("automatic rescan off"),
-        "cfgSumPlaylistSyncEvery": _("playlist sync every {n} h"),
-        "cfgSumPlaylistSyncOff": _("automatic playlist sync off"),
-        "cfgSumSources": _("{n} of {total} set up"),
-        "cfgSumAcoustidOn": _("AcoustID matching on"),
-        "cfgSumAcoustidOff": _("AcoustID matching off"),
-        "cfgSumMirrorTargets": {
-            "one": _("mirroring to {n} target"),
-            "other": _("mirroring to {n} targets"),
-        },
-        "cfgSumMirrorNone": _("no mirror target"),
-        "cfgSumLidarrOn": _("Lidarr connected"),
-        "cfgSumLidarrOff": _("no Lidarr"),
-        "cfgSumLastfmKey": _("default Last.fm key set"),
-        "cfgSumLastfmNoKey": _("no default Last.fm key"),
-        "cfgSumListenStandard": _("standard Last.fm and ListenBrainz servers"),
-        "cfgSumListenCustom": _("custom listening-history servers"),
-        "cfgSumTranscode": _("{n} transcodes at a time, priority {nice}"),
-        "cfgSumTranscodeCache": _("{n} GB cache"),
-        "cfgSumTranscodeNoCache": _("no cache"),
-        "cfgSumJobs": _("job history kept {n} days"),
-        "cfgSumSignIn": _("sign-in: {mode}"),
-        "cfgWarnFieldToFix": _("A field to fix"),
-        "cfgWarnWritable": _("Library mounted writable"),
-        "cfgWarnProviderDown": _("Library source disconnected"),
-        "cfgWarnProviderPending": _("Library source awaiting approval"),
-        "cfgWarnMaDown": _("Music Assistant unreachable"),
-        "cfgWarnMirrorDown": _("{target} mirror target unreachable"),
-        "cfgWarnLidarrDown": _("Lidarr unreachable"),
-        "cfgWarnLidarrIncomplete": _("Lidarr: profiles not chosen"),
-        "cfgWarnBreakGlass": _("Break-glass password not set"),
-        # #509: Lidarr-specific — the only provider config in Administration
-        # with a post-pairing step (root folder + quality/metadata
-        # profiles). "Connected" alone used to be shown as soon as
-        # url/api_key worked, even with none of the three chosen, which put
-        # Administration and the per-playlist request button in flat
-        # contradiction (green here, "not set up" there). Distinct text and
-        # colour (amber, not the plain green providerState.paired gets) so
-        # it reads as its own state, not a variant of "done".
-        "lidarrConnectedIncomplete": _("Connected — choose a root folder and profiles below"),
-        # #509 item 3: the admin config form's live pre-save check — fires
-        # on blur once a field group looks complete, shown next to the
-        # group being tested rather than replacing that provider's own
-        # (last-SAVED) status line above, since the two mean different
-        # things: this one is about what's currently typed, not yet saved.
-        "connectionCheckChecking": _("Checking…"),
-        "connectionCheckOk": _("✓ Reachable"),
-        "connectionCheckFailed": _("Could not connect — check the URL and credentials."),
-        # Same message as the Flask-side abort() in _is_valid_url()'s
-        # caller — kept as one string in two catalogs (Python's gettext
-        # and this JS one) rather than a shared constant, matching how
-        # every other message already duplicated between a save-time
-        # abort() and a JS-side hint in this file is handled.
-        "invalidUrlMessage": _("Enter a valid http:// or https:// URL."),
-        "lastfmOk": _("Connected"),
-        "lastfmError": _("Connection error"),
-        "selectAlbums": {"one": _("Select {n} album"), "other": _("Select {n} albums")},
-        "sortByName": _("Sort: name"),
-        "sortByAlbumCount": _("Sort: album count"),
-        "scanning": _("Scanning…"),
-        "rescan": _("Rescan"),
-        "confirmFullRescan": _("A full rescan re-reads every file and can take a while. Continue?"),
-        "albumCount": {"one": _("{n} album"), "other": _("{n} albums")},
-        "reissuedSuffix": _("reissued {y}"),
-        "listView": _("List view"),
-        "coverView": _("Cover view"),
-        "trackCount": {"one": _("{n} track"), "other": _("{n} tracks")},
-        "discLabel": _("Disc {n}"),
-        "appearsOnCount": _("appears on {n}"),
-        "appearsOnHint": _("Albums by other artists with {artist} on them. Selecting one syncs only {artist}'s tracks on it."),
-        "appearsOnLabel": _("{artist} on {album}"),
-        "appearsOnRow": {"one": _("{count} of {n} track"), "other": _("{count} of {n} tracks")},
-        "wholeAlbumRow": {"one": _("whole album, {n} track"), "other": _("whole album, {n} tracks")},
-        "selectedBy": _("Selected by {name}"),
-        "confirmRemoveFromDevice": {
-            "one": _("Remove {item} from {device}? Its {n} track is deleted from {device} at its next sync, unless another selection still needs it."),
-            "other": _("Remove {item} from {device}? Its {n} tracks are deleted from {device} at its next sync, unless another selection still needs them.")},
-        "matrixAddFailed": _("Couldn't add {item} to {device}: {error}. Nothing changed."),
-        "matrixRemoveFailed": _("Couldn't remove {item} from {device}: {error}"),
-        "matrixForgetFailed": _("Couldn't forget {item}: {error}"),
-        "libraryDuration": _("{duration} of music"),
-        # #187: "%" kept clear of a following letter so Babel doesn't misread it
-        # as a printf conversion (e.g. "% of" → %o), which breaks .po compilation.
-        "libraryFormatShare": _("tracks {tracks}%, storage {storage}%"),
-        "durationDaysHours": _("{days} days, {hours} hours"),
-        "durationHours": _("{hours} hours"),
-        "syncing": _("Syncing…"),
-        "refreshPlaylists": _("Refresh playlists"),
-        # Playlists made in Trobar: created, filled from the Library, edited.
-        "newPlaylist": _("New playlist"),
-        "newPlaylistEllipsis": _("New playlist…"),
-        "editPlaylist": _("Edit"),
-        "playlistName": _("Playlist name"),
-        "playlistSourceTrobar": _("Made in Trobar"),
-        "deletePlaylist": _("Delete…"),
-        "playlistEditorDone": _("Done"),
-        "playlistEditorHint": _("Drag a track by its handle, or use the arrows. Add tracks from the Library with “Add to playlist…”."),
-        "playlistEditorEmpty": _("No tracks yet. Add some from the Library with “Add to playlist…”."),
-        "moveTrackUp": _("Move {title} up"),
-        "moveTrackDown": _("Move {title} down"),
-        "removeTrack": _("Remove {title}"),
-        # #287: plain words for what a delete does, for every playlist delete.
-        "confirmDeletePlaylist": _("Delete the playlist “{title}”? Devices it was synced to remove it at their next sync, except devices set to keep their content. Copies Trobar made of it on other music servers or in the playlist folder are deleted too. The songs stay in your library."),
-        "playlistActions": _("Actions"),
-        "playlistActionsFor": _("Actions for “{title}”"),
-        "playlistEditFailed": _("The playlist couldn't be saved."),
-        "playChoiceFailed": _("What the watch plays couldn't be saved."),
-        "notInLibrary": _("not in the library"),
-        "addToPlaylist": _("Add to playlist…"),
-        "addAlbumTo": {"one": _("Add the {n} track to"), "other": _("Add the {n} tracks to")},
-        "addTrackToPlaylist": _("+ Playlist"),
-        "addTrackTo": _("Add this track to"),
-        "addTrackToPlaylistLabel": _("Add “{title}” to a playlist"),
-        "addedToPlaylist": {"one": _("Added {n} track to “{title}”."),
-                            "other": _("Added {n} tracks to “{title}”.")},
-        # Uploading a .m3u/.m3u8 as a playlist, and downloading any playlist
-        # as one.
-        "uploadPlaylist": _("Upload playlist…"),
-        "playlistUploaded": {"one": _("“{title}” uploaded: {matched} of {n} track matched."),
-                             "other": _("“{title}” uploaded: {matched} of {n} tracks matched.")},
-        "playlistUploadReplaced": {"one": _("“{title}” replaced: {matched} of {n} track matched."),
-                                   "other": _("“{title}” replaced: {matched} of {n} tracks matched.")},
-        "playlistUploadUnmatched": {"one": _("The {n} other is in its unresolved list."),
-                                    "other": _("The {n} others are in its unresolved list.")},
-        "playlistUploadNoneMatched": _("They are all in its unresolved list."),
-        "playlistUploadFailed": _("The upload failed."),
-        "playlistSourceUpload": _("Uploaded file"),
-        "historySourceDevices": _("My devices"),
-        "credentialSaved": _("Saved, encrypted"),
-        "lastfmConnectedAs": _("Connected as {name}"),
-        "credentialUnreadable": _("This can't be read any more: enter it again."),
-        "playSendMalojaUrl": _("Add your Maloja URL in Scrobbler accounts."),
-        "playSendMalojaKey": _("Add your Maloja API key in Scrobbler accounts."),
-        "playSendLbUser": _("Add your ListenBrainz username in Scrobbler accounts."),
-        "playSendLbToken": _("Add your ListenBrainz user token in Scrobbler accounts."),
-        "playSendLfmApp": _("An admin needs to set up Last.fm first."),
-        "playSendLfmConnect": _("Connect Last.fm in Scrobbler accounts."),
-        "playSendUnreadable": _("Enter it again in Scrobbler accounts."),
-        "playSendRefused": _("It refused the credential: check it in Scrobbler accounts."),
-        "playSendUnreachable": _("It didn't answer. Plays go when it's back, with the next ones."),
-        "playSendRejected": {"one": _("It rejected {n} play, which won't be sent."),
-                             "other": _("It rejected {n} plays, which won't be sent.")},
-        "devicePlaysNone": _("No plays stored."),
-        "devicePlaysStored": {"one": _("{n} play stored."), "other": _("{n} plays stored.")},
-        "devicePlaysDeleteTitle": {"one": _("Delete {n} play?"), "other": _("Delete {n} plays?")},
-        "newRulePlaylist": _("New rule playlist…"),
-        "editRule": _("Edit rule…"),
-        "playlistSourceRule": _("Rule playlist"),
-        "ruleNewTitle": _("New rule playlist"),
-        "ruleEditTitle": _("Edit rule playlist"),
-        "ruleFieldLabel": _("Field"),
-        "ruleTestLabel": _("Test"),
-        "ruleValueLabel": _("Value"),
-        "ruleValueToLabel": _("To"),
-        "ruleMatchLabel": _("All or any"),
-        "ruleAll": _("all"),
-        "ruleAny": _("any"),
-        "ruleYes": _("yes"),
-        "ruleNo": _("no"),
-        "ruleAnd": _("and"),
-        "ruleMinutes": _("min"),
-        "ruleDays": _("days"),
-        "ruleRemove": _("Remove this condition"),
-        "ruleRemoveGroup": _("Remove this group"),
-        "ruleAddCondition": _("+ Add a condition"),
-        "ruleAddGroup": _("+ Add a group"),
-        "ruleNoLimit": _("no limit"),
-        "ruleCreate": _("Create"),
-        "ruleSave": _("Save"),
-        "ruleFieldYear": _("Year"),
-        "ruleFieldFormat": _("File type"),
-        "ruleFieldLossless": _("Lossless"),
-        "ruleFieldAdded": _("Added"),
-        "ruleFieldArtist": _("Artist"),
-        "ruleFieldAlbum": _("Album"),
-        "ruleFieldLength": _("Length"),
-        "ruleOpBetween": _("between"),
-        "ruleOpIs": _("is"),
-        "ruleOpFrom": _("from"),
-        "ruleOpUntil": _("until"),
-        "ruleOpOneOf": _("is one of"),
-        "ruleOpSince": _("since"),
-        "ruleOpInLast": _("in the last"),
-        "ruleOpContains": _("contains"),
-        "ruleOpAtLeast": _("at least"),
-        "ruleOpAtMost": _("at most"),
-        "ruleFinish": _("Finish the conditions to see how many tracks match."),
-        "ruleInvalid": _("One of the values in this rule can't be used."),
-        "ruleNoMatch": _("No tracks match this rule yet."),
-        "ruleNoMatchHint": _("You can still save it: it fills when matching tracks are scanned."),
-        "ruleKeepsAdded": _("{n} match; the limit keeps the most recently added."),
-        "ruleKeepsArtist": _("{n} match; the limit keeps the first by artist."),
-        "ruleKeepsRandom": _("{n} match; the limit keeps a shuffled selection."),
-        "ruleWouldHold": {"one": _("Would hold {n} track"), "other": _("Would hold {n} tracks")},
-        "downloadPlaylist": _("Download…"),
-        "downloadPlaylistM3u8": _("Download .m3u8"),
-        "downloadIncludeUnmatched": _("Include unmatched entries, as comments"),
-        "dismiss": _("Dismiss"),
-        # #411: shown only while the hide-zero-match filter is on, so a
-        # filtered-down list doesn't just look short.
-        "playlistsShownCount": _("{shown} of {total} shown"),
-        "playlistAvailability": _("{matched}/{total} tracks available locally ({pct}%)"),
-        # Public-playlist URL subscriptions. The two "nothing matched"
-        # strings are separate on purpose: a playlist that fetched fine and
-        # matched nothing is a different problem from one we could not
-        # fetch, and the pasted URL looks identical in both cases.
-        "subscriptionAddFailed": _("Couldn't add that playlist."),
-        "subscriptionUnavailable": _("Unavailable — deleted, made private, or the link is wrong."),
-        # Source health (source_health.py): the admins' header line and the
-        # list in Administration.
-        "sourceAlertOne": _("{source} has failed since {since}"),
-        "sourceAlertMany": {
-            "one": _("{n} playlist source is failing: {names}"),
-            "other": _("{n} playlist sources are failing: {names}"),
-        },
-        "sourceAccountFor": _("{provider} for {account}"),
-        "sourceHealthHint": _("Every place a playlist sync reads from, and how its runs have gone. A source that fails {runs} runs in a row, for at least {hours} hours, shows in the header for admins until it recovers."),
-        "sourceHealthLibrary": _("Library source"),
-        "sourceHealthOwnListing": _("{user} (own listing)"),
-        "sourceHealthSynced": _("synced {when}"),
-        "sourceHealthDetail": {
-            "one": _("since {since} · {n} run · {reason}"),
-            "other": _("since {since} · {n} runs · {reason}"),
-        },
-        "sourceHealthWillAlert": _("alerts after {runs} runs and {hours} hours"),
-        # Music Assistant streaming accounts given to a member (Administration).
-        "maAccountPlaylists": {
-            "one": _("{n} playlist"),
-            "other": _("{n} playlists"),
-        },
-        "maAccountBelongsTo": _("Who {account} belongs to"),
-        "maPendingHeadline": {
-            "one": _("{account} → {user}: {n} playlist becomes private to {user}."),
-            "other": _("{account} → {user}: {n} playlists become private to {user}."),
-        },
-        "maPendingNoSelections": _("No other member has them on a device. {user} can share any of them again from its row."),
-        "maPendingRevoked": {
-            "one": _("{n} device selection by other members ({who}) is removed at the next sync, as when an owner stops sharing. {user} can share any of them again from its row."),
-            "other": _("{n} device selections by other members ({who}) are removed at the next sync, as when an owner stops sharing. {user} can share any of them again from its row."),
-        },
-        "subscriptionFetchFailed": _("Couldn't reach YouTube Music. Nothing already imported was changed."),
-        "subscriptionFetchFailedSpotify": _("Couldn't read this playlist from Spotify. Nothing already imported was changed."),
-        "subscriptionFetchFailedTidal": _("Couldn't read this playlist from Tidal. Nothing already imported was changed."),
-        # Spotify's embed page lists a playlist's first 100 tracks and gives
-        # no total, so a playlist at the limit may be longer. Said on the row
-        # so the missing tail doesn't read as tracks that failed to match.
-        "subscriptionAtLimit": _("Spotify shares only the first {limit} tracks of a playlist, so this one may be longer."),
-        "subscriptionNoMatches": _("Fetched, but none of its tracks are in your library."),
-        "subscriptionMatchCount": _("{matched} of {total} tracks in your library"),
-        "subscriptionRemoveConfirm": _("Remove \"{title}\" and the playlist it created?"),
-        "sending": _("Sending…"),
-        "chooseImage": _("Choose an image"),
-        "saving": _("Saving…"),
-        "disconnect": _("Disconnect"),
-        "tidalConnectedAs": _("Connected as {name}"),
-        # The header's avatar button, and its count of Tidal invitations.
-        "profileButton": _("Profile"),
-        "profileWithInvitations": {"one": _("Profile, {n} invitation"), "other": _("Profile, {n} invitations")},
-        "invitationsWaiting": {"one": _("{n} invitation waiting"), "other": _("{n} invitations waiting")},
-        # Tidal playlist shares (Playlists → Share with…, and Profile).
-        "tidalShareTitle": _("Share “{title}”"),
-        "tidalShareLinked": _("Tidal linked"),
-        "tidalShareMustReconnect": _("needs to reconnect Tidal"),
-        "tidalShareRecipientReconnect": _("{name} has to reconnect Tidal before the copy can appear. The invitation waits, and the copy follows once they do."),
-        "tidalShareSendInvitation": _("Send invitation"),
-        "tidalShareNow": _("Share now"),
-        "tidalShareInvited": _("Invitation sent to {name}. They answer it on their Profile."),
-        "tidalShareSharedNow": _("Shared with {name}. The copy appears in their Tidal account at the next playlist sync."),
-        "tidalSharePending": _("Waiting for an answer"),
-        "tidalShareNewInvitation": _("New invitation"),
-        "tidalShareSyncing": _("Syncing"),
-        "tidalShareNeedsAttention": _("Needs attention"),
-        "tidalShareEnded": _("Ended"),
-        "tidalShareWith": _("with {name}"),
-        "tidalShareFrom": _("From {name}"),
-        "tidalShareOneWayShort": _("one-way"),
-        "tidalShareTwoWayShort": _("two-way"),
-        "tidalShareTracks": {"one": _("{n} track"), "other": _("{n} tracks")},
-        "tidalShareInvitedWhen": _("invited {time}"),
-        "tidalShareEndedWhen": _("ended {time}"),
-        "tidalShareSyncedWhen": _("last synced {time}"),
-        "tidalShareNotSyncedYet": _("not synced yet"),
-        "tidalShareInviteOneWay": _("If you accept, Trobar creates “{title}” in your Tidal account and keeps it the same as {name}'s on each playlist sync. Changes you make to it are replaced; rename it if you like, the name stays yours."),
-        "tidalShareInviteTwoWay": _("If you accept, Trobar creates “{title}” in your Tidal account and keeps it in step with {name}'s on each playlist sync, both ways: what either of you adds or removes reaches the other."),
-        "tidalShareUnavailableYou": {"one": _("{n} track isn't available in your region, so your copy doesn't have it."), "other": _("{n} tracks aren't available in your region, so your copy doesn't have them.")},
-        "tidalShareStopKeeps": _("Stopping keeps your copy as your own playlist, and {name}'s as theirs."),
-        "tidalShareTwoWayFor": _("Two-way: {name}'s changes come back to your playlist"),
-        "tidalShareDeleteQueued": _("Your original will be deleted at the next playlist sync, once Trobar has checked {name}'s copy still has every track."),
-        "tidalShareDeleteTitle": _("Delete your original “{title}”?"),
-        "tidalShareDeleteCopyStays": _("{name}'s copy stays in their Tidal account as their own playlist. Yours is deleted from your Tidal account at the next playlist sync."),
-        "tidalShareErrNotLinked": _("Waiting for Tidal to be linked on both sides, yours and {name}'s."),
-        "tidalShareErrReconnect": _("Waiting for a Tidal reconnect before anything can be written."),
-        "tidalShareErrSourceDeleted": _("The original playlist was deleted in Tidal, so the share ended."),
-        "tidalShareErrCopyDeleted": _("The copy was deleted in Tidal, so the share ended."),
-        "tidalShareErrNotOwned": _("Two-way needs a playlist you own in Tidal; you only follow this one. Nothing is written until you switch it to one-way."),
-        "tidalShareErrNotOwnedRecipient": _("Paused: two-way needs a playlist {name} owns in Tidal, and they only follow this one."),
-        "tidalShareErrRetry": _("The last sync didn't come out as expected. Trobar tries again at the next one."),
-        "tidalShareKeptLacks": _("Your original was kept: {name}'s copy lacks some of its tracks (by position in your playlist: {positions}). Remove those from your playlist in Tidal and ask again, or keep the original."),
-        "tidalShareKeptCopyMissing": _("Your original was kept: {name}'s copy no longer exists in Tidal."),
-        "tidalShareKeptNotOwned": _("Your original was kept: you only follow that playlist in Tidal, so it isn't yours to delete."),
-        "tidalShareKeptStillShared": _("Your original was kept: it's still shared with someone else."),
-        "spotifyConnectedAs": _("Connected as {name}"),
-        "unknownTracksNote": _("{count} on device, not in library"),
-        "unknownTracksReviewHint": _("Review these tracks"),
-        "unknownTracksReviewTitle": _("On device, not in your library"),
-        "unknownTracksReviewHelp": _(
-            "These are on the device but match no track in your library — added "
-            "outside Trobar, or kept after a library change. Adopt to acknowledge "
-            "one as device-owned: the server records it and leaves it alone (it "
-            "isn't added to your library)."),
-        "unknownTrackAdopt": _("Adopt"),
-        "unknownTrackAdopted": _("Adopted"),
-        "unknownTracksAdoptAll": _("Adopt all"),
-        "unknownTracksError": _("Couldn't load or save — try again."),
-        "unresolvedTracksNote": _("{count} not matched locally"),
-        "unresolvedTracksReviewHint": _("Review these tracks"),
-        "unresolvedTracksReviewTitle": _("Not matched to your library"),
-        "unresolvedTracksReviewHelp": _(
-            "These tracks in this playlist don't match anything in your library — "
-            "streamed but never downloaded, a spelling mismatch, or genuinely "
-            "missing. Exclude to acknowledge one as expected: it stops being "
-            "flagged here (this doesn't change what syncs to a device)."),
-        "unresolvedTrackExclude": _("Exclude"),
-        "unresolvedTrackExcluded": _("Excluded"),
-        "unresolvedTracksExcludeAll": _("Exclude all"),
-        # A playlist made on a device: a match from the file name is only
-        # a suggestion until accepted.
-        "guessesHelp": _("Matched only by the file's name on the card. Not sent to a device or a mirror until you accept it."),
-        "guessedFromFileName": _("Guessed from the file name: {artist} – {title}"),
-        "acceptGuess": _("Accept"),
-        "acceptGuessLabel": _("Accept {artist} – {title}"),
-        "excludeGuessLabel": _("Exclude {artist} – {title}"),
-        "guessAccepted": _("Accepted: matched from now on"),
-        "guessUndo": _("Undo"),
-        "unresolvedTracksError": _("Couldn't load or save — try again."),
-        # After an album the source didn't give, found in MusicBrainz instead.
-        "unresolvedAlbumInferred": _("{album} (from MusicBrainz)"),
-        # #507: the four per-sink mirror buttons collapsed into one button
-        # that opens a picker — these three are the picker's own generic
-        # strings; the per-sink to/on/off/hint strings below are unchanged
-        # and now render as picker rows instead of buttons on the row.
-        "mirrorPickerButton": _("Mirror…"),
-        "mirrorPickerNotConfiguredHint": _("Mirroring isn't set up yet — ask an admin to configure a mirror target in Administration."),
-        # The identity-row badge's title/aria-label (#507 item 5) — a
-        # composed hand+provider icon needs a text equivalent, same
-        # "wasn't legible without it" reasoning as #410's error-line fix
-        # right below the button that used to carry this.
-        "mirroredToHint": _("Mirrored to {provider}"),
-        # Coverage of a mirror's last write (mirror_runs): the admin line,
-        # its Show list and the playlist row's icon tooltip.
-        "mirrorOnTarget": _("{on} / {total} on {sink}"),
-        "mirrorNotOnTarget": {"one": _("{n} not on {sink}"), "other": _("{n} not on {sink}")},
-        "mirrorRefusedBy": {"one": _("{n} refused by {sink}"), "other": _("{n} refused by {sink}")},
-        "mirrorShowMissing": _("Show"),
-        "mirrorHideMissing": _("Hide"),
-        "mirrorRecentWrites": _("Last writes: {list} on {sink}."),
-        "mirrorReasonNotOn": _("Not on {sink}"),
-        "mirrorReasonRefused": _("Refused after the write"),
-        "mirrorMissingCap": _("Showing {shown} of {n}: each write keeps the first {max}."),
-        "mirrorMissingFailed": _("The list could not be loaded."),
-        # What a mirror's last write overwrote on its target (mirror_runs):
-        # the admin line and its Show list, and the owner's icon tooltip.
-        "mirrorOverwritten": {"one": _("{n} edit overwritten"), "other": _("{n} edits overwritten")},
-        # The Profile's Navidrome username (#225).
-        "subsonicUser": _("Navidrome user {name}"),
-        "subsonicNoSuchUser": _("No Navidrome user called {name}"),
-        "subsonicClearConfirm": _("Clear {user}'s Navidrome user {name}? Their Navidrome playlists stop being theirs at the next sync."),
-        "subsonicPlaylistsOwned": {"one": _("{n} of your Navidrome playlists syncs as yours."),
-                                   "other": _("{n} of your Navidrome playlists sync as yours.")},
-        "mirrorOverwrittenExplain": _("Changed in {sink} since Trobar last wrote this copy, and undone by this write. Trobar's playlist is the source: edit it there to keep a change."),
-        "mirrorOverwrittenExplainFile": _("Changed in the .m3u file since Trobar last wrote it, and undone by this write. Trobar's playlist is the source: edit it there to keep a change."),
-        "mirrorChangeDiscarded": _("Added there, removed"),
-        "mirrorChangeRestored": _("Removed there, put back"),
-        "mirrorShortChip": {
-            "one": _("{n} playlist short on a target"),
-            "other": _("{n} playlists short on a target"),
-        },
-        "mirrorAllOnTarget": _("all {n} tracks on {provider}"),
-        "mirrorSomeOnTarget": {"one": _("{on} of {n} track on {provider}"),
-                               "other": _("{on} of {n} tracks on {provider}")},
-        "mirrorTo": _("Mirror to…"),
-        "mirroring": _("Mirroring"),
-        "mirrorOnHint": _("Kept in sync as a local .m3u file. Click to stop mirroring."),
-        "mirrorOffHint": _("Mirror this playlist to a local .m3u file, kept in sync as your library grows."),
-        "mirrorFolderUnset": _("No mirror folder configured — set one in Administration > Configuration."),
-        "mirrorLastWritten": _("Last written {when}"),
-        # Admin > Playlist mirrors: each target by name, what it is (in the
-        # nothing-configured explanation), its state, and the two sections'
-        # header summaries and warnings.
-        "mirrorSinkNames": {
-            "filesystem": _(".m3u folder"),
-            "subsonic": "Subsonic",
-            "jellyfin": "Jellyfin",
-            "emby": "Emby",
-            "music_assistant": "Music Assistant",
-            "plex": "Plex",
-        },
-        "mirrorSinkWhat": {
-            "filesystem": _("for players that read playlist files"),
-            "server": _("a playlist on that server"),
-        },
-        "mirrorStateReady": _("Ready"),
-        "mirrorStateConnected": _("Connected"),
-        "mirrorStateUnreachable": _("Unreachable"),
-        "mirrorStateNotWritable": _("Can't write to the folder"),
-        "mirrorStateWriteFailed": {
-            "one": _("{n} playlist failed its last write"),
-            "other": _("{n} playlists failed their last write"),
-        },
-        "mirrorStateLidarrIncomplete": _("Needs attention: root folder and profiles not chosen"),
-        "mirrorStateRequestFailed": {
-            "one": _("{n} playlist's last request failed"),
-            "other": _("{n} playlists' last request failed"),
-        },
-        "mirrorSumTargets": {
-            "one": _("{n} mirror target"),
-            "other": _("{n} mirror targets"),
-        },
-        "mirrorSumNoTarget": _("No mirror target"),
-        "mirrorNoTargetChip": _("No mirror target set up"),
-        "mirrorAlsoAvailable": _("Also available: {names}."),
-        "mirrorSumPlaylists": {
-            "one": _("{n} playlist"),
-            "other": _("{n} playlists"),
-        },
-        "mirrorFailedChip": {
-            "one": _("{n} playlist with a failed write"),
-            "other": _("{n} playlists with a failed write"),
-        },
-        # #428: mirror.py stores a machine-readable mirror_last_error_code
-        # alongside mirror_last_error now — a background job has no user
-        # locale to translate into, and the same row is read by users with
-        # different languages. unset_folder needs no prefix here, since
-        # it's fully covered by mirrorFolderUnset above with no detail to
-        # append. The other four interpolate an OS exception or a
-        # filename, which can never itself be translated (an OSError
-        # stringifies in the C library's locale, not the user's) — only
-        # the prefix is, the client appends the untranslated detail after it.
-        "mirrorErrorNotWritable": _("Mirror folder isn't writable:"),
-        "mirrorErrorBadFilename": _("Computed filename is invalid — not writing it:"),
-        "mirrorErrorMarkerUnsafe": _("A file already exists that wasn't created by Trobar — not overwriting it:"),
-        "mirrorErrorWriteFailed": _("Failed to write mirror file:"),
-        # #189: the second sink — a Subsonic/Navidrome server as a write
-        # target. Same shape as every filesystem-mirror key above, kept
-        # separate rather than parameterized since the two sinks' hint
-        # copy genuinely differs (a folder vs. a server) not just in name.
-        "subsonicMirrorTo": _("Mirror to Subsonic…"),
-        "subsonicMirroring": _("Mirroring to Subsonic"),
-        "subsonicMirrorOnHint": _("Kept in sync with your Subsonic/Navidrome mirror-target server. Click to stop mirroring."),
-        "subsonicMirrorOffHint": _("Mirror this playlist to your Subsonic/Navidrome mirror-target server, kept in sync as your library grows."),
-        "subsonicMirrorUrlUnset": _("No Subsonic mirror target configured — set one in Administration > Configuration."),
-        "subsonicMirrorErrorUnreachable": _("Could not reach the Subsonic mirror target:"),
-        "subsonicMirrorErrorWriteFailed": _("Failed to write the Subsonic mirror playlist:"),
-        # #189 review: none of this playlist's locally-matched tracks were
-        # found on the target -- the strong signal of a broken match or a
-        # target pointed at the wrong library/account, not an ordinary
-        # partial mirror (which stays silent, same as every other sink).
-        # #189 review: no detail ever follows this one (see mirror_subsonic.py's
-        # no_target_matches branch) -- a trailing colon with nothing after it
-        # read as broken. Self-contained, colon-free, same shape as
-        # mirrorFolderUnset above for the same reason.
-        "subsonicMirrorErrorNoTargetMatches": _("None of this playlist's tracks were found on the Subsonic mirror target."),
-        # #189: the third sink — a Jellyfin server as a write target. Same
-        # shape as the Subsonic sink's own keys just above; no_target_matches
-        # is self-contained/colon-free from the start here, learning from
-        # the review that caught the Subsonic one appending a detail that
-        # never actually follows it.
-        "jellyfinMirrorTo": _("Mirror to Jellyfin…"),
-        "jellyfinMirroring": _("Mirroring to Jellyfin"),
-        "jellyfinMirrorOnHint": _("Kept in sync with your Jellyfin mirror-target server. Click to stop mirroring."),
-        "jellyfinMirrorOffHint": _("Mirror this playlist to your Jellyfin mirror-target server, kept in sync as your library grows."),
-        "jellyfinMirrorUrlUnset": _("No Jellyfin mirror target configured — set one in Administration > Configuration."),
-        "jellyfinMirrorErrorUnreachable": _("Could not reach the Jellyfin mirror target:"),
-        "jellyfinMirrorErrorWriteFailed": _("Failed to write the Jellyfin mirror playlist:"),
-        "jellyfinMirrorErrorNoTargetMatches": _("None of this playlist's tracks were found on the Jellyfin mirror target."),
-        # #189: the fourth and (per the RFC) final sink — an Emby server as
-        # a write target. Same shape as the Jellyfin sink's own keys above.
-        "embyMirrorTo": _("Mirror to Emby…"),
-        "embyMirroring": _("Mirroring to Emby"),
-        "embyMirrorOnHint": _("Kept in sync with your Emby mirror-target server. Click to stop mirroring."),
-        "embyMirrorOffHint": _("Mirror this playlist to your Emby mirror-target server, kept in sync as your library grows."),
-        "embyMirrorUrlUnset": _("No Emby mirror target configured — set one in Administration > Configuration."),
-        "embyMirrorErrorUnreachable": _("Could not reach the Emby mirror target:"),
-        "embyMirrorErrorWriteFailed": _("Failed to write the Emby mirror playlist:"),
-        "embyMirrorErrorNoTargetMatches": _("None of this playlist's tracks were found on the Emby mirror target."),
-        "maMirrorTo": _("Mirror to Music Assistant…"),
-        "maMirroring": _("Mirroring to Music Assistant"),
-        "maMirrorOnHint": _("Kept in sync with a copy in Music Assistant. Click to stop mirroring."),
-        "maMirrorOffHint": _("Mirror this playlist to Music Assistant, kept in sync as your library grows."),
-        "maMirrorUrlUnset": _("Music Assistant isn't connected: set it up in Administration > Configuration."),
-        "maMirrorErrorUnreachable": _("Could not reach Music Assistant:"),
-        "maMirrorErrorWriteFailed": _("Failed to write the Music Assistant copy:"),
-        "maMirrorErrorNoTargetMatches": _("None of this playlist's tracks were found in Music Assistant's library."),
-        "maMirrorErrorReadback": _("Music Assistant's copy doesn't hold what was written:"),
-        "plexMirrorTo": _("Mirror to Plex…"),
-        "plexMirroring": _("Mirroring to Plex"),
-        "plexMirrorOnHint": _("Kept in sync with your Plex mirror-target server. Click to stop mirroring."),
-        "plexMirrorOffHint": _("Mirror this playlist to your Plex mirror-target server, kept in sync as your library grows."),
-        "plexMirrorUrlUnset": _("No Plex mirror target configured — set one in Administration > Configuration."),
-        "plexMirrorErrorUnreachable": _("Could not reach the Plex mirror target:"),
-        "plexMirrorErrorWriteFailed": _("Failed to write the Plex mirror playlist:"),
-        "plexMirrorErrorNoTargetMatches": _("None of this playlist's tracks were found on the Plex mirror target."),
-        "plexMirrorErrorReadback": _("Plex's copy doesn't hold what was written:"),
-        # "Request missing albums" — not a mirror sink (Lidarr isn't a
-        # copy destination, it's asked to acquire what's missing), and,
-        # unlike the sinks, not shown at all until Lidarr is configured.
-        # Shown, an off button is disabled only when there is nothing to
-        # ask for, with a hint for each case: no gaps at all, or gaps with
-        # no album, neither from their provider nor found in MusicBrainz.
-        # The not-configured hint names a run's unset_target error.
-        "lidarrRequestTo": _("Request missing albums…"),
-        "lidarrRequesting": _("Requesting missing albums"),
-        "lidarrRequestOnHint": _("Missing albums are requested from Lidarr as new gaps appear. Click to stop."),
-        "lidarrRequestOffHint": _("Request this playlist's missing albums from your configured Lidarr instance, monitor-only — Lidarr's own scheduled search finds them later."),
-        "lidarrRequestNotConfiguredHint": _("Lidarr requests aren't set up yet — ask an admin to configure a Lidarr connection in Administration."),
-        "lidarrRequestNoAlbumDataHint": _("This playlist's source doesn't provide album information for unresolved tracks, so nothing here can be requested."),
-        # A playlist with no gaps at all is not short of album data.
-        "lidarrRequestNothingMissingHint": _("Nothing is missing from this playlist, so there is nothing to request."),
-        "lidarrRequestLastRun": _("Requested {n} albums, last run {when}"),
-        # lidarr_request_last_error_code is one of 'unset_target' (reuses
-        # lidarrRequestNotConfiguredHint above, same as mirrorFolderUnset's
-        # own reuse), 'partial', or 'failed' — a run touches potentially
-        # several albums, so this is deliberately just "at least one album
-        # in the last run" granularity (#494's own settled decision:
-        # minimal feedback by design, not a per-album error list), with the
-        # untranslated reason code from lidarr_requests.py appended after a
-        # translated prefix, same shape as the mirror sinks' own error keys.
-        "lidarrRequestErrorPartial": _("An album was added to Lidarr but couldn't be put on the wanted list:"),
-        "lidarrRequestErrorFailed": _("Failed to request an album from Lidarr:"),
-        # The Gaps sub-tab of Playlists: every visible playlist's unresolved
-        # tracks, grouped by album, with bulk exclude and Lidarr requests.
-        "gapsTab": _("Gaps"),
-        "playlistsListTab": _("Playlists"),
-        "gapsIntro": _("Tracks in the playlists you can see that don't match anything in your library, grouped by album. Exclude one to stop flagging it: it doesn't change what syncs to a device."),
-        "gapsTotal": _("{tracks} tracks in {playlists} playlists"),
-        "gapsEmpty": _("Nothing missing: every track in the playlists you can see is in your library, or excluded."),
-        "gapsEmptyFiltered": _("No gaps match these filters."),
-        "gapsLoadError": _("Couldn't load the gaps."),
-        "gapsOwner": _("Owner"),
-        "gapsEveryone": _("Everyone"),
-        "gapsNoOwner": _("No owner"),
-        "gapsSource": _("Source"),
-        "gapsAllSources": _("All sources"),
-        "gapsShowExcluded": _("Show excluded"),
-        "gapsFromMusicBrainz": _("(from MusicBrainz)"),
-        "gapsOneTrack": _("1 track"),
-        "gapsTracks": _("{n} tracks"),
-        "gapsNoAlbum": _("No album known"),
-        "gapsNoAlbumHint": _("can be excluded, not requested"),
-        "gapsIn": _("In"),
-        "gapsShared": _("shared"),
-        "gapsExcludedTag": _("excluded"),
-        "gapsSelected": _("{albums} albums selected ({tracks} tracks)"),
-        "gapsRequest": _("Request from Lidarr"),
-        "gapsExclude": _("Exclude"),
-        "gapsInclude": _("Include again"),
-        "gapsCancel": _("Cancel"),
-        "gapsRequested": _("Requested from Lidarr, {when}"),
-        "gapsNoSuchArtist": _("Lidarr found no such artist"),
-        "gapsRequestQueued": _("Asked Lidarr for {n} albums. Each one shows here once Lidarr has answered."),
-        "gapsRequestNothing": _("Nothing was asked: none of those albums is an open gap any more."),
-        "gapsActionError": _("That didn't work. Try again."),
-        # #297 step 2: background-jobs admin panel.
-        "jobsRunning": _("Running"),
-        "jobsQueued": _("Queued"),
-        "jobsFailed": _("Failed"),
-        "jobsDone": _("Completed"),
-        "jobsNone": _("No background jobs yet."),
-        "jobsAllClear": _("Nothing running or waiting."),
-        "jobsRetry": _("Retry"),
-        "jobsCancel": _("Cancel"),
-        "jobsCancelling": _("Cancelling…"),
-        "jobsCancelled": _("Cancelled"),
-        "jobsRetrying": _("Retrying…"),
-        "jobsAttempts": _("attempt {n} of {max}"),
-        "jobsStarted": _("started {when}"),
-        "jobsFinished": _("finished {when}"),
-        # #297 step 3: live progress for a running job.
-        "jobsProgress": _("{done} of {total} files"),
-        # #360: fingerprint_backfill processes tracks, not files — its rows
-        # already have a fingerprint by the time this job sees them, it's only
-        # doing the AcoustID/MusicBrainz lookup, so "files" would describe
-        # work this job doesn't do.
-        "jobsProgressTracks": _("{done} of {total} tracks"),
-        "jobsProgressAlbums": _("{done} of {total} albums"),
-        "jobsPlaylistsSynced": {"one": _("{n} playlist synced"), "other": _("{n} playlists synced")},
-        "jobsCounting": _("counting files…"),
-        # #357: the Library tab's scan progressbar needs an accessible name
-        # (WCAG's "Name From: author" requirement for role=progressbar) —
-        # unlike the admin panel, where each job row already has a visible
-        # type label to point aria-labelledby at, there's only ever one scan
-        # here, so a fixed translated label is simpler than inventing one.
-        "libraryScanProgressLabel": _("Library scan progress"),
-        # #332: the delete-user dialog. Counts are pluralised the same way
-        # relativeTime's are (an {one,other} pair resolved by Intl.PluralRules),
-        # because "1 devices" in a blocking message reads as a bug in itself.
-        "deleteUserTitle": _("Delete \u201c{username}\u201d?"),
-        "deleteUserBlocked": _("This account can't be deleted yet — it still owns:"),
-        "deleteUserBlockedHint": _(
-            "Delete those first. Ownership can't be transferred from here: delegation lets "
-            "someone else manage a device without owning it, and a playlist's owner only "
-            "changes by re-syncing it."),
-        "deleteUserConfirm": _("This permanently deletes the account."),
-        "deleteUserAlsoRemoved": _(
-            "Their Last.fm, ListenBrainz, Tidal and Spotify connections go with it, along "
-            "with any delegations and pending device enrolments."),
-        "deleteAccount": _("Delete account"),
-        "deleting": _("Deleting…"),
-        "blockerDevices": {"one": _("{n} device"), "other": _("{n} devices")},
-        "blockerSelections": {"one": _("{n} selection"), "other": _("{n} selections")},
-        "blockerPlaylists": {"one": _("{n} playlist"), "other": _("{n} playlists")},
-        # #333: last_error shown against a job that is NOT failed — it describes a
-        # previous attempt, not the current state.
-        "jobsPreviousError": _("previous attempt: {error}"),
-        "jobsCheckedCount": _("{n} checked"),
-        "jobsQueuedAt": _("queued {when}"),
-        "jobsError": _("Couldn't load or update — try again."),
-        "shared": _("Shared"),
-        "private": _("Private"),
-        "playlistSharedHint": _("Visible to everyone in the household. Click to make it private."),
-        "playlistPrivateHint": _("Only visible to you (and the admin). Click to share it."),
-        "inferredOriginHint": _("Its tracks closely match a {provider} playlist — likely imported into Roon from there."),
-        "sharedByOwner": _("shared by {name}"),
-        "unknownProvider": _("Unknown source"),
-        # A playlist made on one of the user's devices: the device's name.
-        "fromDevice": _("From {name}"),
-        "syncToDevice": _("Sync {item} to {device}"),
-        "roonProfileForUser": _("Roon profile for {name}"),
-        "save": _("Save"),
-        "loading": _("Loading…"),
-        "refresh": _("Refresh"),
-        "roonProfileSuggested": _("suggested: {name}"),
-        # #262: same per-user mapping idea, generalized to Jellyfin/Emby —
-        # a single shared key rather than roonProfileSuggested's own,
-        # since the hint text itself doesn't vary by provider.
-        "jellyfinUserForUser": _("Jellyfin account for {name}"),
-        "embyUserForUser": _("Emby account for {name}"),
-        "userMappingSuggested": _("suggested: {name}"),
-        "setPassword": _("Set password"),
-        "changePassword": _("Change password"),
-        "lastSeen": _("Seen {time}"),
-        # #229: distinct from lastSeen — see sync_state.sync_status()'s own
-        # comment for why last_seen_at alone can't be trusted for this.
-        "syncStatusSynced": _("Synced {time}"),
-        "syncStatusSyncing": {"one": _("Syncing… {n} track left"), "other": _("Syncing… {n} tracks left")},
-        "syncStatusNeverSynced": _("Nothing synced yet"),
-        # #309: announced once when the wizard hands the user over, since
-        # the first scan now runs in the background instead of blocking.
-        "firstScanStarted": _("Scanning your library now — browse away, it fills in as it goes."),
-        "firstScanNotStarted": _("Setup saved, but the library scan didn't start. Use Rescan on the Library tab."),
-        "syncCompleteToast": _("{name} finished syncing"),
-        # #416: fan-out used to say nothing beyond the basket icon vanishing
-        # — indistinguishable from "Clear". count/skipped come straight from
-        # POST /api/basket/fan-out's own response.
-        "basketFanOutToast": {
-            "one": _("{n} item queued to {devices}"),
-            "other": _("{n} items queued to {devices}"),
-        },
-        # #416 part 2: a basket item whose type predates #352's validation
-        # (or a hand-edited DB) is skipped during fan-out and still cleared
-        # with the rest -- the backend already reported this in `skipped`,
-        # the frontend just used to throw it away.
-        "basketFanOutSkipped": _("{n} skipped (unrecognized type)"),
-        # #416 part 3: the single-item buttons need a dynamic label (JS
-        # t(), not the static Jinja {{ _() }} the rest of the template
-        # uses) since which one shows depends on reactive
-        # $store.basket.has() state, not the page's initial render.
-        #
-        # #501: "Select" and "Add to basket" collapse into one button
-        # everywhere — clicking it always opens the device picker now.
-        # inBasket ("In basket") is still exactly the right word for the
-        # staged state (it's still literally the basket). syncTo below is
-        # the not-yet-staged label on a row; addToBasket is the album dialog's.
-        "inBasket": _("In basket"),
-        "addToBasket": _("Add to basket"),
-        "syncTo": _("Sync to…"),
-        # The Library artist-header button keeps its own more specific
-        # not-yet-staged label (this syncs the WHOLE artist, not one
-        # album) instead of the generic syncTo above; inBasket covers its
-        # staged state the same way.
-        "syncEntireArtist": _("Sync entire artist"),
-        # #501: the device picker's two actions, replacing the old single
-        # Confirm. addAndSendNowWithCount's {n} is what THIS click would
-        # actually send — items already staged for the checked device(s)
-        # plus the new one(s) — shown only once that count is more than
-        # just the new item(s), so a quick single add into an empty
-        # section still reads as the plain, unqualified action. This is
-        # the fix for the edge case the issue itself calls out: a device's
-        # section already holding several staged items must not silently
-        # ride along on a quick unrelated add without being visible first.
-        "addAndKeepBrowsing": _("Add & keep browsing"),
-        "addAndSendNow": _("Add & send now"),
-        "addAndSendNowWithCount": {
-            "one": _("Add & send now ({n} item)"),
-            "other": _("Add & send now ({n} items)"),
-        },
-        "creating": _("Creating…"),
-        # #233: repurposed from the old standalone "+ New device" button —
-        # same action (createDevice()), now the submit button inside the
-        # guided Add Device modal's direct-token branch, so the "+" no
-        # longer fits.
-        "newDevice": _("Create device"),
-        "addDevice": _("+ Add device"),
-        "generatePairingCode": _("Generate pairing code"),
-        "enrollHintMobile": _("Scan the QR code shown next in the Trobar app, or type the code in by hand."),
-        "enrollHintWatch": _("Garmin can't scan a QR code — open Garmin Connect Mobile's settings for this app and enter the code shown next."),
-        "newLocalAccount": _("+ Local account"),
-        "newDelegation": _("+ Delegate"),
-        "usageNoLimit": _("{used} GB used"),
-        "usageWithLimit": _("{used} / {max} GB"),
-        "overLimitSuffix": _(" — over limit"),
-        "realFreeSpace": _("Actual free space on device: {free} GB"),
-        "limitExceedsCapacitySuffix": _(" — the configured limit exceeds physical capacity!"),
-        "usedOfTotal": _("{used} / {total} GB"),
-        "pickerSendSize": _("{gb} GB"),
-        "pickerLegendUsed": _("Used"),
-        "pickerLegendThisSend": _("This send"),
-        "pickerLegendRoomLeft": _("Room left"),
-        "pickerLegendDoesntFit": _("Doesn't fit"),
-        "pickerUsedOfCap": _("{used} GB used of {cap} GB ({why})"),
-        "pickerCapLimit": _("its limit"),
-        "pickerCapFree": _("the device's free space"),
-        "pickerCapFreeReserve": _("the device's free space, keeping {reserve} GB free"),
-        "pickerThisSend": _("this send {gb} GB"),
-        "pickerThisSendLeft": _("this send {gb} GB · {left} GB left"),
-        "pickerThisSendNeeds": _("this send needs {gb} GB"),
-        "pickerOverLimit": _("Over by {gb} GB (its limit). You can still send it; the limit is what the Devices tab warns about, and nothing refuses it."),
-        "pickerDoesntFitFree": _("Doesn't fit: needs {gb} GB more than the device's free space. Free some space on the device or send less."),
-        "pickerDoesntFitFreeReserve": _("Doesn't fit: needs {gb} GB more than the device can take while keeping {reserve} GB free. Free some space on the device or send less."),
-        "never": _("never"),
-        "justNow": _("just now"),
-        "minutesAgo": {"one": _("{n} minute ago"), "other": _("{n} minutes ago")},
-        "hoursAgo": {"one": _("{n} hour ago"), "other": _("{n} hours ago")},
-        "yesterday": _("yesterday"),
-        "daysAgo": {"one": _("{n} day ago"), "other": _("{n} days ago")},
-        "weeksAgo": {"one": _("{n} week ago"), "other": _("{n} weeks ago")},
-        "monthsAgo": {"one": _("{n} month ago"), "other": _("{n} months ago")},
-        "yearsAgo": {"one": _("{n} year ago"), "other": _("{n} years ago")},
-        "historyDownSome": {"one": _("{sources} didn't answer, so its most-played albums are missing below."),
-                            "other": _("{sources} didn't answer, so their most-played albums are missing below.")},
-        "historyDownAll": _("{sources} didn't answer"),
-        "mostPlayedDown": _("{sources} didn't answer, so the chart can't be drawn right now."),
-        "period_7day": _("Last 7 days"),
-        "period_1month": _("Last month"),
-        "period_3month": _("Last 3 months"),
-        "period_6month": _("Last 6 months"),
-        "period_12month": _("Last year"),
-        "period_overall": _("All time"),
-        "scanResultText": _("Last scan: {added} added, {updated} updated, {removed} removed ({unchanged} unchanged)."),
-        "scanSkippedDirs": {"one": _("{n} folder couldn't be read; its tracks were kept."),
-                            "other": _("{n} folders couldn't be read; their tracks were kept.")},
-        "scanMoved": {"one": _("{n} file moved and kept its track."),
-                      "other": _("{n} files moved and kept their tracks.")},
-        "scanUnreadableFiles": {"one": _("{n} file couldn't be read; its track was kept."),
-                                "other": _("{n} files couldn't be read; their tracks were kept.")},
-        "scanVanishedFiles": {"one": _("{n} file disappeared during the scan."),
-                              "other": _("{n} files disappeared during the scan.")},
-        "scanFromFolder": {"one": _("{n} file had no usable tags and was named from its folder."),
-                           "other": _("{n} files had no usable tags and were named from their folders.")},
-        "confirmDeleteAdminUser": _('Permanently delete the account "{username}"? Fails if this account still owns devices, selections, or playlists — delete or reassign those first.'),
-        "resetPassword": _("Reset password"),
-        "resetPasswordFor": _('Reset password for "{username}"'),
-        "genericFailure": _("Failed ({error})"),
-        # The messages of api() and showApiError().
-        "networkError": _("Can't reach the server. Check the connection and try again."),
-        "requestFailedStatus": _("Something went wrong (HTTP {status})."),
-        "unexpectedResponse": _("The server sent an unexpected response."),
-        "confirmRevokeDelegation": _("{grantee} will no longer be able to manage {target}'s devices. Continue?"),
-        "confirmUnpinDevice": _('Remove "{name}" from your list? You will no longer manage it until you add it again.'),
-        "confirmClearBasket": {"one": _("Clear the basket? Its {n} item is removed; nothing on your devices changes."),
-                               "other": _("Clear the basket? Its {n} items are removed; nothing on your devices changes.")},
-        "confirmRemoveAvatar": _("Remove your profile picture?"),
-        "confirmAutofitOff": _('Turn off auto-fill for "{name}"? The albums it picked are removed from the device at its next sync, unless another selection includes them.'),
-        "confirmAutofitOffKept": _('Turn off auto-fill for "{name}"? Its albums stay on the device while Keep device content is on, and turning auto-fill back on picks them afresh.'),
-        "confirmKeepContentOff": _('Let the server manage "{name}" again? Tracks on it that no selection includes are removed at its next sync.'),
-        "confirmKeepContentOffCount": {
-            "one": _('Let the server manage "{name}" again? This will remove {n} track from it at its next sync: no selection includes it.'),
-            "other": _('Let the server manage "{name}" again? This will remove {n} tracks from it at its next sync: no selection includes them.')},
-        "confirmCancelJob": _("Cancel this {type} job?"),
-        "confirmStopJob": _("Stop this running {type} job? It stops at its next safe point."),
-        "confirmRegenerateToken": _('Get a config file for "{name}", for a desktop app too old to read pairing codes? A new token is issued: the current one stops working immediately, and whatever is paired with it must be paired again.'),
-        "addMobileDevice": _("Add a mobile device"),
-        "enrollHelp": _("In the Trobar app, scan this QR or enter the code below. It works once and expires after 20 minutes."),
-        "repairDeviceTitle": _('Re-pair "{name}"'),
-        "repairDeviceHelp": _("In the Trobar app, scan this QR or enter the code below. The app reconnects to this device and keeps its music, settings and history. It works once and expires after 20 minutes."),
-        "pairDeviceTitle": _('Pair "{name}"'),
-        # The desktop app: no QR scanner, so the dialog also shows the URL.
-        "pairDesktopHelp": _("In the Trobar desktop app, open the card or folder and enter this server's URL and the code below. The device keeps its name, music and settings. The code works once and expires after 20 minutes."),
-        "confirmRepairDevice": _('Re-pair "{name}" with a fresh app install? The app keeps this device\'s music, settings and history. Whatever is paired now keeps working until the new app uses the code, within the 20 minutes before it expires; from then on, only the new app can sync.'),
-        "repairFailed": _("Could not create a re-pairing code ({error})"),
-        "confirmDeleteDevice": _('Permanently delete "{name}"? Its assigned selections will be unassigned (not deleted) and its token will stop working immediately.'),
-        "confirmTranscodeChange": _('Change the format for "{name}"? Every synced track gets a new file name, so the next sync re-downloads everything and removes the old files.'),
-        "transferTitle": _("This device replaces…"),
-        "transferHelp": _("Pick the old device this one is taking over from. Its selections and settings move over, and the old device is deleted. By default its synced tracks are re-downloaded fresh — check below if this device already has them."),
-        "transferButton": _("Transfer"),
-        "transferAssumePresentLabel": _("This device already has these files (e.g. a cloned card)"),
-        "transferTypeMismatchWarning": _("Different device type — the inherited storage limit and auto-fit settings may not make sense here."),
-        "confirmTransferDevice": _('"{new}" will take over everything "{old}" currently syncs (tracks, selections, and settings), and "{old}" will be permanently deleted. Continue?'),
-        "apiTokenMeta": _("Created {created} — last used {used}"),
-        "confirmRevokeApiToken": _('Revoke "{name}"? Anything using this token will stop working immediately.'),
-        "saveFailedCheckHostPort": _("Save failed ({error}) — check the host/port."),
-        "saveFailedRetry": _("Save failed ({error}) — try again."),
-        "scanRefreshFailed": _("Refresh after scan failed ({error}) — reload the page."),
-        "createFailedRetry": _("Creation failed ({error}) — try again."),
-        "addedTime": _("Added {time}"),
-        "listenedRecently": _("Recently played"),
-        "playCount": {"one": _("{n} play"), "other": _("{n} plays")},
-        "playlistFallback": _("Playlist #{id}"),
-        "autofitSummary": _("{albums} albums · {gb} GB of most-played"),
-        "autofitNoLastfm": _("Set up Last.fm on the owner's profile to rank most-played"),
-        "autofitBudgetFull": _("Manual selections already fill the storage limit"),
-        "autofitEmpty": _("No matching albums found in the library yet"),
-        "autofitFillPreview": _("≈ {gb} GB · ≈ {tracks} tracks (estimate)"),
-        "autofitFillPercentLabel": _("Fill percentage for {name}"),
-        "healthUnmatched": _("Playlist tracks with no local match"),
-        "healthUnknown": _("Tracks tagged Unknown Artist/Album"),
-        "healthDuplicates": _("Possible duplicate tracks"),
-        # #364: population A (fingerprint pass gave up) is a normal problem
-        # category — genuinely actionable, so it reads the same as the three
-        # above. Population B is deliberately NOT here: it's rendered as its
-        # own informational block below, not a chart/pill category, so it
-        # can't be mistaken for a problem when it's often just an unindexed
-        # recording.
-        "healthFingerprintFailed": _("Tracks the fingerprint pass gave up on"),
-        "healthUnidentified": _("Not found in AcoustID/MusicBrainz"),
-        "healthUnidentifiedHint": _(
-            "Fingerprinted successfully, but no match in either database — often just "
-            "means the recording isn't indexed there (live recordings, bootlegs, "
-            "self-released or local music, much classical). Not necessarily a problem."),
-        # #365: DATA_DIR-on-a-network-filesystem alert. Composed from the raw
-        # filesystem type (not the console warning text, which is untranslated
-        # and styled for stdout) so it goes through the same catalog as
-        # everything else in this panel.
-        "healthNetworkDataDir": _(
-            "DATA_DIR is on a network filesystem ({type}). SQLite needs working file "
-            "locking, which network shares don't reliably provide — this can corrupt "
-            "your database and lose your selections, device pairings and playlists. "
-            "Move DATA_DIR to local disk; a network-mounted music library is fine, "
-            "Trobar only reads it."),
-        "healthLastScanned": _("Library last scanned {time}"),
-        # #389: distinct-raw-peer-count alert, same "compose the translated
-        # message from a raw value" pattern as healthNetworkDataDir above.
-        "healthExposureWarning": _(
-            "This instance has been reached directly by {count} different addresses "
-            "in the last week while TROBAR_TRUSTED_PROXY is left at its default "
-            "(\"*\"). If this container's port is only reachable through your "
-            "reverse proxy, this just means the proxy's own address changed — "
-            "otherwise, the per-IP brute-force rate limiter may not be protecting "
-            "what you think it is, since anyone who can reach this port can claim "
-            "to be any address. See Networking & Reverse Proxy in the docs."),
-        # #389 (review feedback): the always-shown neutral counterpart —
-        # otherwise a signal that only ever speaks up past its threshold
-        # is indistinguishable from one that's silently never seeing
-        # anything, on a deployment where it can't work at all.
-        "healthExposureCount": {
-            "one": _("{n} distinct address has reached this instance directly in the last week"),
-            "other": _("{n} distinct addresses have reached this instance directly in the last week"),
-        },
-        # #362: "make the next scheduled run visible" was explicit in the
-        # issue — an enabled schedule nobody can see is the same invisible-
-        # background-mechanism problem #297 set out to fix.
-        "nextScheduledScan": _("Next scheduled scan: {when}"),
-        "nextScheduledPlaylistSync": _("Next scheduled playlist sync: {when}"),
-        "showLicense": _("Show license"),
-        "hideLicense": _("Hide license"),
-        "showNotices": _("Show third-party notices"),
-        "hideNotices": _("Hide third-party notices"),
-        "updateChecking": _("Checking…"),
-        "updateAvailable": _("Update available: {tag} — see the releases page."),
-        "libraryNoMatch": _("No artist or album matches “{q}”"),
-        "updateUpToDate": _("You are running the latest release ({tag})."),
-        "updateCheckFailed": _("Could not reach GitHub ({error}) — try again later."),
-        "aboutLoadFailed": _("Could not load the text ({error})."),
-        # #508: the "duel the bard" Easter egg — kept to two strings (win/
-        # lose) with a shared {winner, winner_count, loser, loser_count}
-        # param shape rather than separately templating what was picked,
-        # per the issue's own "keep the string count deliberately small".
-        "quizCorrect": _("Correct — {winner} has {winner_count} albums, {loser} has {loser_count} albums."),
-        "quizIncorrect": _("Not quite — {winner} actually has {winner_count} albums, {loser} has {loser_count} albums."),
-    }
-
 
 @app.route("/")
 def index():
@@ -1928,10 +918,26 @@ def api_lastfm_status():
             "SELECT lastfm_username, lastfm_api_key FROM users WHERE id = ?", (user_id,)
         ).fetchone()
         if not user["lastfm_username"]:
-            return jsonify({"configured": False, "ok": False})
-        api_key = user["lastfm_api_key"] or db.get_config(conn, "lastfm_api_key_default") or ""
+            return jsonify({"configured": False, "ok": False, "refused": None, "fallback": False,
+                            "server_key": bool(lastfm_keys.server_key(conn))})
         api_base = db.get_config(conn, "lastfm_api_base") or ""
-        return jsonify({"configured": True, "ok": lastfm.check_connection(user["lastfm_username"], api_key, api_base)})
+        choice = lastfm_keys.read_key(conn, user["lastfm_api_key"])
+        ok = lastfm.check_connection(user["lastfm_username"], choice.key, api_base)
+        if not ok and choice.whose == "own" and lastfm_keys.refused(choice):
+            # Refused just now: the server's key, if it has one that works,
+            # takes over at once rather than on the next page.
+            retry = lastfm_keys.read_key(conn, user["lastfm_api_key"])
+            if retry.fell_back:
+                ok = lastfm.check_connection(user["lastfm_username"], retry.key, api_base)
+                if ok or not lastfm_keys.refused(retry):
+                    choice = retry
+        # refused: whose key Last.fm refused ("own" or "server"), so the page
+        # can say whose to change; fallback: the person's own key was refused
+        # and the server's is used instead, which their Profile says.
+        # server_key: whether this server has a Last.fm key of its own to
+        # fall back to, so "clear your key" is only offered when it helps.
+        return jsonify({"configured": True, "ok": ok, "refused": lastfm_keys.refused(choice),
+                        "fallback": choice.fell_back, "server_key": bool(lastfm_keys.server_key(conn))})
 
 
 @app.route("/api/maloja/status")
@@ -1947,6 +953,23 @@ def api_maloja_status():
     return jsonify({"configured": True, "ok": maloja.check_connection(user["maloja_url"])})
 
 
+@app.route("/api/koito/status")
+def api_koito_status():
+    """The Profile's line about the caller's Koito: configured when it has a
+    URL; state "ok" when Koito answers a read there, "gated" when it asks for
+    a sign-in and no API key is set, "refused" when it turns the API key
+    away, "unreachable" otherwise. Trobar never signs in with a password."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        user = conn.execute(
+            "SELECT koito_url, koito_api_key_enc FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+    if not user["koito_url"]:
+        return jsonify({"configured": False, "state": "unreachable"})
+    api_key = credential_store.decrypt(user["koito_api_key_enc"], user_id, "koito_api_key") or ""
+    return jsonify({"configured": True, "state": koito.check(user["koito_url"], api_key)})
+
+
 @app.route("/api/listenbrainz/status")
 def api_listenbrainz_status():
     """ListenBrainz counterpart of /api/lastfm/status — same
@@ -1960,6 +983,59 @@ def api_listenbrainz_status():
             return jsonify({"configured": False, "ok": False})
         api_base = db.get_config(conn, "listenbrainz_api_base") or ""
         return jsonify({"configured": True, "ok": listenbrainz.check_connection(user["listenbrainz_username"], api_base)})
+
+
+def _history_answers() -> dict:
+    """The caller's four history services, each as its own status route
+    answers it, asked at once: the slowest decides the wait, not their sum.
+    The Status page and the notifications both read this, so they agree."""
+    checks = {"listenbrainz": api_listenbrainz_status, "lastfm": api_lastfm_status,
+              "maloja": api_maloja_status, "koito": api_koito_status}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        futures = {name: pool.submit(copy_current_request_context(view)) for name, view in checks.items()}
+        return {name: f.result().get_json() for name, f in futures.items()}
+
+
+notifications.history_answers = _history_answers
+
+
+@app.route("/api/status/mine")
+def api_status_mine():
+    """A member's Status page: their own devices' last syncs, and the
+    state of the accounts linked to their own profile. Never another
+    person's device or account, whoever asks (an admin's own devices
+    included, not every device an admin can see).
+
+    The history sources are checked exactly as their own status routes
+    check them, so this page and the header dots never disagree; the four
+    run at once, so the slowest decides the wait, not their sum."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        syncs = []
+        for d in conn.execute(
+            "SELECT id, name, device_type, icon FROM devices WHERE owner_user_id = ? ORDER BY name", (user_id,)
+        ):
+            status = device_store.sync_status(conn, d["id"])
+            syncs.append({"id": d["id"], "name": d["name"], "device_type": d["device_type"], "icon": d["icon"],
+                          "last_synced_at": status["last_synced_at"], "pending_count": status["pending_count"]})
+        profile = user_profile._profile_dict(conn, user_id)
+
+    accounts = []
+    if profile["tidal_connected"]:
+        accounts.append({"service": "tidal", "state": "reconnect" if profile["tidal_needs_reconnect"] else "ok"})
+    if profile["spotify_connected"] and profile["spotify_experimental_enabled"]:
+        accounts.append({"service": "spotify", "state": "ok"})
+
+    for name, a in _history_answers().items():
+        if not a.get("configured"):
+            continue
+        if name == "koito":
+            accounts.append({"service": name, "state": a["state"]})
+        elif name == "lastfm" and not a["ok"] and a.get("refused"):
+            accounts.append({"service": name, "state": "refused", "whose": a["refused"]})
+        else:
+            accounts.append({"service": name, "state": "ok" if a["ok"] else "unreachable"})
+    return jsonify({"syncs": syncs, "accounts": accounts})
 
 
 @app.route("/api/suggestions")
@@ -2168,6 +1244,7 @@ app.register_blueprint(app_api.bp)
 app.register_blueprint(playlists.bp)
 app.register_blueprint(selections.bp)
 app.register_blueprint(integrations.bp)
+app.register_blueprint(notifications.bp)
 app.register_blueprint(auth.bp)
 app.register_blueprint(tidal_share_routes.bp)
 
@@ -2181,6 +1258,26 @@ def _on_sigterm(_signum, _frame) -> NoReturn:
         logging.getLogger("main").warning(
             "a background job was still running at shutdown; it will be queued again at the next start")
     raise SystemExit(0)
+
+
+def _start_background_work() -> None:
+    """Starts the job worker and queues what the worker owes from before:
+    the Spotify playlists an older version kept after their account was
+    disconnected, and a Connect Plex PIN or a Jellyfin Quick Connect code
+    still waiting for approval when the server stopped."""
+    with db.connection() as conn:
+        # A link an older version left without the app's credentials starts
+        # its 5 days now, as a refused link (spotify_expiry.py). Nothing is
+        # restored here: that is the admin saving the credentials.
+        spotify_expiry.reconcile_app(conn, restore=False)
+        conn.commit()
+    if jobs.start_worker():
+        logging.getLogger("main").info("background job worker started")
+        with db.connection() as conn:
+            spotify_forget.queue_if_pending(conn)
+    with db.connection() as conn:
+        plex_link.resume(conn)
+        jellyfin_link.resume(conn)
 
 
 if __name__ == "__main__":
@@ -2222,8 +1319,7 @@ if __name__ == "__main__":
     # This also runs the boot-time reaper (see jobs.requeue_interrupted): work
     # that was mid-flight when the process last died gets requeued rather than
     # silently lost, which nothing did before this existed.
-    if jobs.start_worker():
-        logging.getLogger("main").info("background job worker started")
+    _start_background_work()
     signal.signal(signal.SIGTERM, _on_sigterm)
 
     if settings.DEV_SERVER:

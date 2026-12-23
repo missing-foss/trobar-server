@@ -48,6 +48,8 @@ fingerprint is the only form that actually rematches.
 """
 
 import logging
+import os
+import subprocess
 import threading
 
 import acoustid
@@ -57,6 +59,245 @@ import jobs
 import track_merge
 
 _log = logging.getLogger(__name__)
+
+# How long fpcalc may take to say why it failed: it reads at most the same
+# 120 s of audio as the fingerprint did.
+_REASON_TIMEOUT = 60
+
+
+def _fpcalc_fields(stdout: bytes) -> tuple[float | None, str | None]:
+    """DURATION and FINGERPRINT from fpcalc's default output, either None
+    when missing or unreadable."""
+    duration = fingerprint = None
+    for line in stdout.decode("ascii", "replace").splitlines():
+        key, _, value = line.strip().partition("=")
+        if key == "DURATION":
+            try:
+                duration = float(value)
+            except ValueError:
+                pass
+        elif key == "FINGERPRINT" and value:
+            fingerprint = value
+    return duration, fingerprint
+
+
+def _fpcalc_again(path: str) -> tuple[int | None, bytes, str | None]:
+    """fpcalc run once more on `path`, which already failed: its exit status
+    (None when it couldn't run or didn't finish), its stdout, and its reason,
+    the last ERROR line.
+
+    pyacoustid sends fpcalc's stderr to /dev/null and reports only the exit
+    status, which can't tell the causes apart: status 2 is a file fpcalc
+    can't open, one with no audio stream, or one too short to fingerprint;
+    status 3 is a decode error partway through. It also drops stdout, and
+    with status 3 that holds a fingerprint of the audio before the damage
+    (#847). So fpcalc is asked once more, with the same command, only for
+    a file that already failed."""
+    command = [os.environ.get(acoustid.FPCALC_ENVVAR, acoustid.FPCALC_COMMAND),
+               "-length", str(acoustid.MAX_AUDIO_LENGTH), path]
+    try:
+        proc = subprocess.run(command, capture_output=True, timeout=_REASON_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, b"", None
+    lines = [line.strip() for line in proc.stderr.decode("utf-8", "replace").splitlines()
+             if line.strip()]
+    errors = [line for line in lines if line.startswith("ERROR")]
+    said = errors or lines
+    return proc.returncode, proc.stdout, (said[-1] if said else None)
+
+
+def _fpcalc_reason(path: str) -> str | None:
+    """What fpcalc says when it fails on `path`: its last ERROR line. None
+    when it can't say."""
+    return _fpcalc_again(path)[2]
+
+
+# fpcalc's reason when the first audio frame won't decode: it stops at the
+# first error and has no audio yet. ffmpeg skips the bad frame and decodes
+# the rest, so such a file plays everywhere (#847: measured on a FLAC with
+# a bad first frame header; ffmpeg decoded all of it).
+_NO_AUDIO_YET = "ERROR: Not enough audio data"
+
+# The format fpcalc reads ffmpeg's decode in: plain PCM, as fpcalc itself
+# asks ffmpeg for internally.
+_PCM = ("s16le", "44100", "2")
+
+
+def _probe_duration(path: str) -> float | None:
+    """The file's duration from ffprobe, or None. fpcalc reading a pipe
+    can't know it and says 0."""
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", path],
+            capture_output=True, timeout=_REASON_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    try:
+        return float(proc.stdout.decode("ascii", "replace").strip())
+    except ValueError:
+        return None
+
+
+def _decoded_fingerprint(path: str) -> tuple[float | None, str] | None:
+    """`path` decoded by ffmpeg and fingerprinted by fpcalc from that audio:
+    (duration, fingerprint), or None when that gives no fingerprint either.
+
+    For a file whose first frame fpcalc can't decode (_NO_AUDIO_YET). The
+    same length is read as fpcalc reads from a file, so the result differs
+    from a clean copy's only where the bad frame was (measured: 0.6 % of the
+    bits)."""
+    length = str(acoustid.MAX_AUDIO_LENGTH)
+    fmt, rate, channels = _PCM
+    decode = ["ffmpeg", "-nostdin", "-v", "quiet", "-i", path, "-t", length,
+              "-f", fmt, "-ar", rate, "-ac", channels, "-"]
+    fpcalc = [os.environ.get(acoustid.FPCALC_ENVVAR, acoustid.FPCALC_COMMAND),
+              "-length", length, "-format", fmt, "-rate", rate, "-channels", channels, "-"]
+    try:
+        decoder = subprocess.Popen(decode, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    try:
+        try:
+            calc = subprocess.Popen(fpcalc, stdin=decoder.stdout, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+        except OSError:
+            return None
+        if decoder.stdout is not None:
+            decoder.stdout.close()  # fpcalc holds the read end now
+        try:
+            out, _ = calc.communicate(timeout=_REASON_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            calc.kill()
+            calc.communicate()
+            return None
+    finally:
+        decoder.kill()
+        decoder.wait()
+    if calc.returncode != 0:
+        return None
+    _duration, fingerprint = _fpcalc_fields(out)
+    if not fingerprint:
+        return None
+    return _probe_duration(path), fingerprint
+
+
+class _FpcalcFailed(acoustid.FingerprintGenerationError):
+    """fpcalc exited with a status and nothing got a fingerprint back:
+    pyacoustid's message, with fpcalc's reason (None when it can't say)."""
+
+    def __init__(self, message: str, reason: str | None):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _fingerprint_file(path: str, shown: str) -> tuple:
+    """(duration, fingerprint, damage) of `path` (logged as `shown`):
+    duration and fingerprint as acoustid.fingerprint_file gives them, with
+    the two ways back when fpcalc gives up on a file that plays (#847):
+
+    * status 3 with a FINGERPRINT line: the audio before the damage, which
+      pyacoustid throws away. Kept, and `damage` is fpcalc's reason, for
+      the health page; it is None otherwise.
+    * _NO_AUDIO_YET: decoded by ffmpeg and fingerprinted from that. The
+      whole file decodes, so that is not counted as damage.
+
+    Raises _FpcalcFailed, carrying fpcalc's reason, when neither gives one,
+    and anything else pyacoustid raises as it was.
+
+    force_fpcalc (#329): the decode MUST happen in a subprocess. pyacoustid's
+    in-process ctypes path hands a partial decode (ffmpeg timing out on a
+    malformed file) to native libchromaprint, whose assert() abort()s —
+    SIGABRT, killing the whole server, uncatchable from Python. One FLAC
+    crashed production six times on v2.4.0. With fpcalc the abort kills only
+    the child and surfaces here as an ordinary exception. The two ways back
+    keep to that: both run fpcalc as a child too."""
+    try:
+        duration, fingerprint = acoustid.fingerprint_file(path, force_fpcalc=True)
+        return duration, fingerprint, None
+    except acoustid.FingerprintGenerationError as exc:
+        if not str(exc).startswith("fpcalc exited"):
+            raise
+        status, stdout, reason = _fpcalc_again(path)
+        if status == 3:
+            duration, fingerprint = _fpcalc_fields(stdout)
+            if fingerprint:
+                _log.warning("fingerprinted %s from the audio before the damage: fpcalc %s",
+                             shown, reason or f"exited with status {status}")
+                return duration, fingerprint, _reason_text(reason) or f"status {status}"
+        if reason == _NO_AUDIO_YET:
+            decoded = _decoded_fingerprint(path)
+            if decoded:
+                _log.warning("fingerprinted %s from ffmpeg's decode: fpcalc %s", shown, reason)
+                return (*decoded, None)
+        raise _FpcalcFailed(str(exc), reason) from exc
+
+
+def _exit_reason(exc: Exception, path: str) -> str | None:
+    """fpcalc's own reason when it exited with a status, else None."""
+    if isinstance(exc, _FpcalcFailed):
+        return exc.reason
+    if isinstance(exc, acoustid.FingerprintGenerationError) and str(exc).startswith("fpcalc exited"):
+        return _fpcalc_reason(path)
+    return None
+
+
+def _reason_text(reason: str | None) -> str | None:
+    """fpcalc's reason as the health page shows it: without the "ERROR: "
+    every one of its lines starts with."""
+    if not reason:
+        return None
+    text = reason.strip()
+    return text[len("ERROR:"):].strip() if text.startswith("ERROR:") else text
+
+
+# What fpcalc's reason means, in the words the health page uses (#847):
+# a key per kind, the page's catalog has the sentence. First match wins.
+_REASON_KINDS = (
+    ("Not enough audio data", "no_audio"),
+    ("Empty fingerprint", "too_short"),
+    ("Could not find any audio stream", "not_audio"),
+    ("Could not open the input file", "cant_open"),
+    ("Error decoding the audio source", "damaged"),
+)
+
+
+def reason_kind(reason: str | None) -> str:
+    """The health page's key for a stored fpcalc reason; "other" for none or
+    one not listed, which the page shows with fpcalc's own words only."""
+    for words, kind in _REASON_KINDS:
+        if reason and words in reason:
+            return kind
+    return "other"
+
+
+def _failure_text(exc: Exception, path: str, reason: str | None = None) -> str:
+    """One line for the log: the error, and fpcalc's own reason when it
+    exited with a status (`reason`, when the caller has asked for it)."""
+    if reason is None:
+        reason = _exit_reason(exc, path)
+    return f"{exc}: {reason}" if reason else str(exc)
+
+
+# fpcalc's reasons that come from the file's content, as fpcalc 1.5.1 words
+# them: too short, no audio stream, or data it can't decode, at the start
+# or partway through. Trying such a file again gives the same answer until
+# its bytes change, so it waits for that (the scanner clears the mark when
+# the size or modification time changes). Every other failure is retried on
+# the next pass: a file missing or unreadable at that moment, a mount or
+# network error, a timeout, fpcalc itself missing, and any reason not
+# listed here.
+_CONTENT_REASONS = ("Empty fingerprint", "Could not find any audio stream",
+                    # Only once ffmpeg's decode gave nothing either (_fingerprint_file).
+                    "Not enough audio data")
+_CONTENT_CAUSES = ("(Invalid data found when processing input)", "(End of file)")
+
+
+def _content_failure(reason: str | None) -> bool:
+    """Whether fpcalc's reason says the failure comes from the file's content."""
+    if not reason:
+        return False
+    return any(r in reason for r in _CONTENT_REASONS) or reason.rstrip().endswith(_CONTENT_CAUSES)
 
 # Mirrors scanner._SCAN_LOCK / playlist_sync._SYNC_LOCK / fingerprint's own:
 # non-reentrant, so an overlapping trigger (several devices syncing at once,
@@ -112,9 +353,10 @@ def pending_count(conn, device_id: int) -> int:
     CONDITION rather than a number that can never reach zero. A permanently
     undecodable file would otherwise keep `pending` above zero forever and a
     client polling until `pending == 0` would poll forever. Those tracks are
-    still retried (see _pending_track_rows) — they're just not counted as
-    outstanding work, so a transient failure that later heals simply shows up
-    in `entries` on a subsequent call."""
+    still retried unless the failure came from the file's content (see
+    _pending_track_rows) — they're just not counted as outstanding work, so a
+    transient failure that later heals simply shows up in `entries` on a
+    subsequent call."""
     return conn.execute(
         "SELECT COUNT(*) FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
         "WHERE dts.device_id = ? AND dts.status IN ('pending', 'downloaded') "
@@ -135,7 +377,8 @@ def _pending_track_rows(device_id: int) -> list:
 
     Previously-failed tracks are still selected (a retry is what heals a
     transient read error, and there's no external cost to retrying) but sort
-    LAST. Without that, a device whose _BATCH_LIMIT-worth of files are
+    LAST, unless the failure came from the file's content
+    (fingerprint_failed_content): those wait until the file changes. Without that, a device whose _BATCH_LIMIT-worth of files are
     permanently undecodable — a half-finished copy is exactly this case, and
     the docstring below lists it as normal — would refill every batch with the
     same doomed rows and starve every fingerprintable track behind them
@@ -148,6 +391,7 @@ def _pending_track_rows(device_id: int) -> list:
             "JOIN tracks t ON t.id = dts.track_id "
             "WHERE dts.device_id = ? AND dts.status IN ('pending', 'downloaded') "
             "AND t.deleted_at IS NULL AND t.fingerprint IS NULL "
+            "AND t.fingerprint_failed_content = 0 "
             "ORDER BY (t.fingerprint_failed_at IS NOT NULL), t.id LIMIT ?",
             (device_id, _BATCH_LIMIT),
         ).fetchall()
@@ -218,32 +462,42 @@ def _compute_one(root, track_id: int, relative_path: str) -> bool:
     as scanner.py's commit per file and fingerprint._resolve_one's. Returns
     True iff a fingerprint was computed and persisted."""
     try:
-        duration, raw_fingerprint = acoustid.fingerprint_file(
-            # force_fpcalc (#329): the decode MUST happen in a subprocess.
-            # pyacoustid's in-process ctypes path hands a partial decode (ffmpeg
-            # timing out on a malformed file) to native libchromaprint, whose
-            # assert() abort()s — SIGABRT, killing the whole server, uncatchable
-            # from Python. One FLAC crashed production six times on v2.4.0. With
-            # fpcalc the abort kills only the child and surfaces here as an
-            # ordinary exception the handler below already records.
-            str(root / relative_path), force_fpcalc=True)
-    except Exception:
+        # Through fpcalc, in a subprocess (#329: see _fingerprint_file).
+        duration, raw_fingerprint, damage = _fingerprint_file(str(root / relative_path), relative_path)
+    except Exception as exc:
         # A missing/undecodable file is a normal thing to meet here (the
-        # library moved, a partial copy, an exotic codec). The track stays
-        # RETRYABLE — unlike fingerprint.py, which records the attempt to avoid
-        # re-hitting a rate-limited external API; there's no API and no cost
-        # here, and a retry is what heals a transient read error.
+        # library moved, a partial copy, an exotic codec). A failure that isn't
+        # about the file's content stays RETRYABLE — unlike fingerprint.py,
+        # which records the attempt to avoid re-hitting a rate-limited external
+        # API; there's no API and no cost here, and a retry is what heals a
+        # transient read error. One that is about the content would only fail
+        # again, so it waits for the file to change.
         #
         # But the failure is recorded (in fingerprint_failed_at, never in
         # fingerprint_checked_at — see db.py) so it can be deprioritised and
         # excluded from `pending`. Without that, a permanently-broken file both
         # keeps `pending` above zero forever and, in bulk, starves every
         # fingerprintable track behind it.
-        _log.warning("fingerprinting failed for %s", relative_path, exc_info=True)
+        # One line with fpcalc's reason: a traceback says nothing more for
+        # an ordinary bad file, and a library can hold hundreds of them.
+        reason = None
+        if isinstance(exc, acoustid.FingerprintGenerationError):
+            reason = _exit_reason(exc, str(root / relative_path))
+            _log.warning("fingerprinting failed for %s: %s", relative_path,
+                         _failure_text(exc, str(root / relative_path), reason))
+        else:
+            _log.warning("fingerprinting failed for %s", relative_path, exc_info=True)
+        # A failure from the file's content isn't tried again until the
+        # file changes (_content_failure); any other is, on the next pass.
+        # The reason and when the failures began are for the health page
+        # (#847); the first stays until the file reads or changes.
         with db.write() as conn:
             conn.execute(
-                "UPDATE tracks SET fingerprint_failed_at = datetime('now') WHERE id = ?",
-                (track_id,),
+                "UPDATE tracks SET fingerprint_failed_at = datetime('now'), "
+                "fingerprint_failed_first_at = COALESCE(fingerprint_failed_first_at, datetime('now')), "
+                "fingerprint_failed_reason = ?, "
+                "fingerprint_failed_content = ? WHERE id = ?",
+                (_reason_text(reason), 1 if _content_failure(reason) else 0, track_id),
             )
         return False
 
@@ -296,10 +550,16 @@ def _compute_one(root, track_id: int, relative_path: str) -> bool:
         # can land between this statement's MAX() read and its own UPDATE.
         conn.execute(
             "UPDATE tracks SET fingerprint = ?, duration = COALESCE(duration, ?), "
-            "fingerprint_failed_at = NULL, "
+            "fingerprint_failed_at = NULL, fingerprint_failed_first_at = NULL, "
+            "fingerprint_failed_reason = NULL, "
+            # #847: a fingerprint of only the audio before damage. The file
+            # reads, so the health page lists it apart from the failures.
+            "fingerprint_damage = ?, "
+            "fingerprint_damaged_at = CASE WHEN ? IS NULL THEN NULL "
+            "ELSE COALESCE(fingerprint_damaged_at, datetime('now')) END, "
             "fingerprint_seq = (SELECT COALESCE(MAX(fingerprint_seq), 0) + 1 FROM tracks) "
             "WHERE id = ? AND fingerprint IS NULL",
-            (fingerprint_text, _clean_duration(duration), track_id),
+            (fingerprint_text, _clean_duration(duration), damage, damage, track_id),
         )
         conn.commit()
     finally:
@@ -397,7 +657,7 @@ def _library_track_rows() -> list:
     try:
         return conn.execute(
             "SELECT id, relative_path FROM tracks WHERE deleted_at IS NULL "
-            "AND fingerprint IS NULL "
+            "AND fingerprint IS NULL AND fingerprint_failed_content = 0 "
             "ORDER BY (fingerprint_failed_at IS NOT NULL), id LIMIT ?",
             (_BATCH_LIMIT,),
         ).fetchall()
@@ -504,12 +764,16 @@ def _verify_track_fingerprint(root, track_id: int, relative_path: str, expected:
     A read failure counts as NOT verified — the same conservative posture as
     mirror.py's marker check."""
     try:
-        # force_fpcalc: subprocess isolation, see _compute_one (#329).
-        _duration, raw = acoustid.fingerprint_file(
-            str(root / relative_path), force_fpcalc=True)
-    except Exception:
-        _log.warning("re-verification could not fingerprint %s (track %s)",
-                     relative_path, track_id, exc_info=True)
+        # The same way the fingerprint was computed, so a damaged file that
+        # got one gets the same one again (#847).
+        _duration, raw, _damage = _fingerprint_file(str(root / relative_path), relative_path)
+    except Exception as exc:
+        if isinstance(exc, acoustid.FingerprintGenerationError):
+            _log.warning("re-verification could not fingerprint %s (track %s): %s",
+                         relative_path, track_id, _failure_text(exc, str(root / relative_path)))
+        else:
+            _log.warning("re-verification could not fingerprint %s (track %s)",
+                         relative_path, track_id, exc_info=True)
         return False
     actual = raw.decode("ascii") if isinstance(raw, bytes) else raw
     return actual == expected
@@ -553,6 +817,25 @@ def _rematch_one(conn, root, device_id: int, row, library_incomplete: bool) -> s
             "UPDATE device_provenance SET state = 'unmatched', matched_track_id = NULL "
             "WHERE device_id = ? AND path = ?", (device_id, row["path"]))
         return "unmatched"
+
+    # A track still waiting to be delivered isn't held because its identity
+    # came back: the device is given the fingerprints of its pending tracks
+    # too, and clients push every one they were given, after their downloads
+    # are over. So the push says which track it is, not that the file is
+    # there. Only a file the device itself listed at that path (an unknown
+    # track) says that; the row stays pending otherwise, for the next sync to
+    # download.
+    waiting = conn.execute(
+        "SELECT 1 FROM device_track_state WHERE device_id = ? AND track_id = ? AND status = 'pending'",
+        (device_id, candidate["id"])).fetchone()
+    listed = conn.execute(
+        "SELECT 1 FROM device_unknown_tracks WHERE device_id = ? AND path = ?",
+        (device_id, row["path"])).fetchone()
+    if waiting and not listed:
+        conn.execute(
+            "UPDATE device_provenance SET state = 'matched', matched_track_id = ? "
+            "WHERE device_id = ? AND path = ?", (candidate["id"], device_id, row["path"]))
+        return "matched"
 
     # Believed. Mark it held so it isn't re-downloaded — same upsert
     # record_device_manifest uses for its own path-based matches, recording

@@ -104,6 +104,27 @@ test.describe("Configuration sections", () => {
     }
   });
 
+  test("an AcoustID application key without a user key warns, until a user key is entered", async ({ page }) => {
+    // Not saved: the warning follows the fields as typed, like the other
+    // section warnings, and the server's settings stay as other specs expect.
+    await gotoConfig(page);
+    await page.evaluate(() => window.Alpine.$data(document.querySelector("[x-data]")).setAllSections('config', false));
+    await header(page, "playlists").click();
+    const pill = header(page, "playlists").getByText("AcoustID needs a user key");
+    const line = page.getByTestId("acoustid-user-key-warning");
+    await expect(pill).toHaveCount(0);
+    await expect(line).toBeHidden();
+    await page.getByLabel("AcoustID application key").fill("app-key-example");
+    await expect(line).toBeVisible();
+    await header(page, "playlists").click();
+    await expect(body(page, "playlists")).toBeHidden();
+    await expect(pill).toBeVisible();
+    await header(page, "playlists").click();
+    await page.getByLabel("AcoustID user key").fill("user-key-example");
+    await expect(line).toBeHidden();
+    await expect(pill).toHaveCount(0);
+  });
+
   test("a failed save opens the section holding the bad field and focuses it", async ({ page }) => {
     await gotoConfig(page);
     await page.evaluate(() => {
@@ -124,6 +145,11 @@ test.describe("Configuration sections", () => {
     await gotoConfig(page);
     await page.evaluate(() => window.Alpine.$data(document.querySelector("[x-data]")).setAllSections('config', false));
     await header(page, "playlists").click();
+    // The folder target shows only once it's set up, or added.
+    if (await page.locator('[data-mirror-target="folder"]').isHidden()) {
+      await page.locator("[data-mirror-add]").click();
+      await page.locator("[data-mirror-add-dialog]").getByRole("button", { name: /^A folder of \.m3u files/ }).click();
+    }
     await page.getByLabel("Location inside the music share").fill("../Music");
     await page.evaluate(() => window.Alpine.$data(document.querySelector("[x-data]")).setAllSections('config', false));
     await page.getByRole("button", { name: "Save", exact: true }).click();

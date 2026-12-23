@@ -248,6 +248,26 @@ class ClaimTests(_JobsTestBase):
         self.assertEqual(claimed["attempts"], 1)
         self.assertIsNotNone(self._row(first)["started_at"])
 
+    def test_progress_records_when_and_a_new_claim_clears_it(self):
+        job_id = self._enqueue("demo")
+        conn = db.get_conn()
+        try:
+            jobs.claim(conn)
+        finally:
+            conn.close()
+        self.assertIsNone(self._row(job_id)["progress_at"])
+        jobs.set_progress(job_id, 1, 5)
+        self.assertIsNotNone(self._row(job_id)["progress_at"])
+        # Retried: the earlier attempt's progress says nothing about this one.
+        self.conn.execute("UPDATE jobs SET state = 'queued' WHERE id = ?", (job_id,))
+        self.conn.commit()
+        conn = db.get_conn()
+        try:
+            jobs.claim(conn)
+        finally:
+            conn.close()
+        self.assertIsNone(self._row(job_id)["progress_at"])
+
     def test_claim_returns_none_on_an_empty_queue(self):
         conn = db.get_conn()
         try:

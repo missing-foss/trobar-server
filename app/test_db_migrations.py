@@ -50,6 +50,250 @@ class MigrationTests(unittest.TestCase):
             self.assertIsNotNone(conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE name = 'tracks'").fetchone())
 
+    def test_a_database_from_before_koito_gains_the_column(self):
+        """users.koito_url arrives by its own numbered step, so a database
+        that was one version behind gets it, its rows kept."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("INSERT INTO users (username, maloja_url) VALUES ('alice', 'http://maloja.invalid')")
+            conn.execute("ALTER TABLE users DROP COLUMN koito_api_key_enc")
+            conn.execute("ALTER TABLE users DROP COLUMN koito_url")
+            conn.commit()
+        # The version before its step, wherever later steps put it.
+        _set_user_version(db.MIGRATIONS.index(db._migrate_users_koito_url))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            row = conn.execute("SELECT username, maloja_url, koito_url FROM users").fetchone()
+        self.assertEqual(("alice", "http://maloja.invalid", None), tuple(row))
+
+    def test_a_database_from_before_the_last_finished_sync_gains_the_column(self):
+        """devices.last_sync_completed_at arrives by its own numbered step:
+        a database one version behind gets it, its devices kept."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("INSERT INTO users (username) VALUES ('alice')")
+            conn.execute("INSERT INTO devices (owner_user_id, name, api_token_hash) VALUES (1, 'Pixel', 'h')")
+            conn.execute("ALTER TABLE devices DROP COLUMN last_sync_completed_at")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_devices_last_sync_completed_at))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            row = conn.execute("SELECT name, last_sync_completed_at FROM devices").fetchone()
+        self.assertEqual(("Pixel", None), tuple(row))
+
+    def test_a_database_from_before_the_last_ack_gains_the_column_from_its_downloaded_rows(self):
+        """devices.last_ack_at arrives by its own numbered step, filled from
+        the newest 'downloaded' row: a later row in another status is the
+        server's own marking, not something the device confirmed."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("INSERT INTO users (username) VALUES ('alice')")
+            for name in ("Pixel", "Card", "Watch"):
+                conn.execute("INSERT INTO devices (owner_user_id, name, api_token_hash) VALUES (1, ?, ?)",
+                             (name, "h-" + name))
+            for n in range(1, 4):
+                conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                             "VALUES (?, 'A', 'B', ?, 1, 0)", (f"a/{n}.flac", str(n)))
+            conn.executemany(
+                "INSERT INTO device_track_state (device_id, track_id, status, updated_at) VALUES (?, ?, ?, ?)",
+                [(1, 1, "downloaded", "2026-12-01 10:00:00"),
+                 (1, 2, "downloaded", "2026-12-02 10:00:00"),
+                 (1, 3, "removed", "2026-12-03 10:00:00"),
+                 (2, 1, "pending", "2026-12-04 10:00:00")])
+            conn.execute("ALTER TABLE devices DROP COLUMN last_ack_at")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_devices_last_ack_at))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            rows = conn.execute("SELECT name, last_ack_at FROM devices ORDER BY id").fetchall()
+        self.assertEqual([("Pixel", "2026-12-02 10:00:00"), ("Card", None), ("Watch", None)],
+                         [tuple(r) for r in rows])
+
+    def test_a_database_from_before_the_album_artist_index_gains_it(self):
+        """idx_tracks_album_artist_album arrives by its own numbered step: a
+        database one version behind gets it, its tracks kept."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                         "VALUES ('a.flac', 'Alice', 'One', 'T', 1, 0)")
+            conn.execute("DROP INDEX idx_tracks_album_artist_album")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_tracks_album_artist_index))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+            count = conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+        self.assertIn("idx_tracks_album_artist_album", names)
+        self.assertEqual(1, count)
+
+    def test_a_database_from_before_the_koito_api_key_gains_the_column(self):
+        """users.koito_api_key_enc arrives by its own numbered step: a
+        database one version behind gets it, its rows kept."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("INSERT INTO users (username, koito_url) VALUES ('alice', 'http://koito.invalid')")
+            conn.execute("ALTER TABLE users DROP COLUMN koito_api_key_enc")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_users_koito_api_key))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            row = conn.execute("SELECT username, koito_url, koito_api_key_enc FROM users").fetchone()
+        self.assertEqual(("alice", "http://koito.invalid", None), tuple(row))
+
+    def test_a_database_from_before_the_artist_lookups_gains_the_table(self):
+        """musicbrainz_artist_lookups arrives by its own numbered step: a
+        database one version behind gets it, and can store a lookup."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("DROP TABLE musicbrainz_artist_lookups")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_musicbrainz_artist_lookups))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            conn.execute("INSERT INTO musicbrainz_artist_lookups (artist_key, mbid, looked_up_at)"
+                         " VALUES ('alice band', NULL, '2026-12-02T00:00:00+00:00')")
+            row = conn.execute("SELECT artist_key, mbid FROM musicbrainz_artist_lookups").fetchone()
+        self.assertEqual(("alice band", None), tuple(row))
+
+    def test_a_database_from_before_own_files_gains_the_column(self):
+        """device_track_state.own_file arrives by its own numbered step: a
+        database one version behind gets it, 0 on every row it had."""
+        db.init_db()
+        with db.connection() as conn:
+            user = conn.execute("INSERT INTO users (username) VALUES ('alice')").lastrowid
+            device = conn.execute("INSERT INTO devices (owner_user_id, name, api_token_hash) VALUES (?, 'p', 'h')",
+                                  (user,)).lastrowid
+            track = conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                                  "VALUES ('a.flac', 'A', 'B', 'C', 1, 0)").lastrowid
+            conn.execute("INSERT INTO device_track_state (device_id, track_id, status) VALUES (?, ?, 'downloaded')",
+                         (device, track))
+            conn.execute("ALTER TABLE device_track_state DROP COLUMN own_file")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_device_own_files))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            row = conn.execute("SELECT status, own_file FROM device_track_state").fetchone()
+        self.assertEqual(("downloaded", 0), tuple(row))
+
+    def test_device_plays_takes_plays_outside_the_library_and_keeps_its_id_counter(self):
+        """device_plays is rebuilt with a nullable track_id and a source: its
+        plays survive as they were, and the next id still comes after every
+        id play_sends may have marked, deleted plays' included."""
+        db.init_db()
+        with db.connection() as conn:
+            user = conn.execute("INSERT INTO users (username) VALUES ('alice')").lastrowid
+            conn.execute("DROP INDEX IF EXISTS idx_device_plays_unmatched")
+            conn.execute("DROP TABLE device_plays")
+            conn.execute("""
+                CREATE TABLE device_plays (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL,
+                    track_id INTEGER NOT NULL,
+                    artist TEXT, title TEXT, album TEXT,
+                    played_at TEXT NOT NULL,
+                    UNIQUE (user_id, track_id, played_at)
+                ) STRICT""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_device_plays_user_time ON device_plays(user_id, played_at)")
+            for i in (1, 2, 3):
+                conn.execute("INSERT INTO device_plays (user_id, track_id, artist, title, album, played_at) "
+                             "VALUES (?, ?, 'Air', 'T', 'A', '2026-01-0' || ?)", (user, i, i))
+            conn.execute("DELETE FROM device_plays WHERE id = 3")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_device_plays_by_metadata))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            rows = [tuple(r) for r in conn.execute("SELECT id, track_id, source FROM device_plays ORDER BY id")]
+            self.assertEqual(rows, [(1, 1, None), (2, 2, None)])
+            new = conn.execute("INSERT INTO device_plays (user_id, track_id, artist, title, played_at) "
+                               "VALUES (?, NULL, 'Bob Fenn', 'Paper Moons', '2026-01-05')", (user,)).lastrowid
+            self.assertEqual(new, 4)
+            with self.assertRaises(Exception):
+                conn.execute("INSERT INTO device_plays (user_id, track_id, artist, title, played_at) "
+                             "VALUES (?, NULL, 'bob fenn', 'paper moons', '2026-01-05')", (user,))
+
+    def test_a_database_from_before_failed_content_gains_the_column(self):
+        """tracks.fingerprint_failed_content arrives by its own numbered step:
+        a track that had already failed starts at 0, so it's tried once more."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime, "
+                         "fingerprint_failed_at) VALUES ('a.flac', 'A', 'B', 'C', 1, 0, '2026-01-01')")
+            conn.execute("ALTER TABLE tracks DROP COLUMN fingerprint_failed_content")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_tracks_fingerprint_failed_content))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            row = conn.execute("SELECT fingerprint_failed_at, fingerprint_failed_content FROM tracks").fetchone()
+        self.assertEqual(("2026-01-01", 0), tuple(row))
+
+    def test_a_database_from_before_failure_detail_gains_the_columns(self):
+        """#847: the reason, first-try and damage columns arrive by their own
+        numbered step. A failure already recorded starts with its last try as
+        its first, and is tried once more so it gets a reason."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime, "
+                         "fingerprint_failed_at, fingerprint_failed_content) "
+                         "VALUES ('a.flac', 'A', 'B', 'C', 1, 0, '2026-01-01 10:00:00', 1)")
+            conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime, fingerprint) "
+                         "VALUES ('b.flac', 'A', 'B', 'D', 1, 0, 'AQAA')")
+            for column in ("fingerprint_failed_reason", "fingerprint_failed_first_at",
+                           "fingerprint_damage", "fingerprint_damaged_at"):
+                conn.execute(f"ALTER TABLE tracks DROP COLUMN {column}")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_tracks_fingerprint_failure_detail))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            rows = [tuple(r) for r in conn.execute(
+                "SELECT relative_path, fingerprint_failed_at, fingerprint_failed_first_at, "
+                "fingerprint_failed_content, fingerprint_failed_reason, fingerprint_damage, "
+                "fingerprint_damaged_at FROM tracks ORDER BY relative_path")]
+        self.assertEqual(rows, [
+            ("a.flac", "2026-01-01 10:00:00", "2026-01-01 10:00:00", 0, None, None, None),
+            ("b.flac", None, None, 0, None, None, None)])
+
+    def test_a_database_from_before_the_unreadable_files_list_gains_its_table(self):
+        """#847: scan_unreadable_files arrives by its own numbered step."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("DROP TABLE scan_unreadable_files")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_scan_unreadable_files))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            columns = [r[1] for r in conn.execute("PRAGMA table_info(scan_unreadable_files)")]
+        self.assertEqual(columns, ["relative_path", "reason", "first_at", "last_at"])
+
+    def test_a_database_from_before_player_profiles_gains_the_columns(self):
+        """devices.player_profile and detected_profile arrive by their own
+        numbered step, NULL on a device that was there: nothing chosen,
+        nothing found."""
+        db.init_db()
+        with db.connection() as conn:
+            user = conn.execute("INSERT INTO users (username) VALUES ('alice')").lastrowid
+            conn.execute("INSERT INTO devices (owner_user_id, name, api_token_hash) VALUES (?, 'p', 'h')", (user,))
+            conn.execute("ALTER TABLE devices DROP COLUMN player_profile")
+            conn.execute("ALTER TABLE devices DROP COLUMN detected_profile")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_devices_player_profile))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            row = conn.execute("SELECT name, player_profile, detected_profile FROM devices").fetchone()
+        self.assertEqual(("p", None, None), tuple(row))
+
     def test_each_migration_runs_once(self):
         calls = []
         self._patch_migrations(lambda conn: calls.append(2), lambda conn: calls.append(3))
@@ -290,6 +534,28 @@ class SubsonicOwnersMigrationTests(unittest.TestCase):
         self.assertEqual(tuple(playlist), ("Road Trip", None, 0))
 
 
+class TracksArtistMbidsMigrationTests(unittest.TestCase):
+    """A real version-4 database gains the artists' MusicBrainz id columns,
+    empty, and its tracks keep everything they had."""
+
+    def test_a_version_4_database_gains_the_columns(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fixture = (Path(__file__).parent / "testdata" / "schema-v4.sql").read_text()
+        with mock.patch.object(db, "DATA_DIR", Path(tmp.name)), \
+                mock.patch.object(db, "DB_PATH", Path(tmp.name) / "old.db"):
+            with db.connection() as conn:
+                conn.executescript(fixture)
+                conn.execute("PRAGMA user_version = 4")
+                conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                             "VALUES ('A/B/01.flac', 'Les Ondes Calmes', 'First Light', 'One', 1, 0)")
+                conn.commit()
+            db.init_db()
+            with db.connection() as conn:
+                row = conn.execute("SELECT artist, title, artist_mbid, album_artist_mbid FROM tracks").fetchone()
+        self.assertEqual(tuple(row), ("Les Ondes Calmes", "One", None, None))
+
+
 class SetupCompletedForOldInstallsTests(unittest.TestCase):
     """An install older than the setup wizard, on a real version-4 database,
     and every install that must keep going through the wizard."""
@@ -382,3 +648,40 @@ class SetupCompletedForOldInstallsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SelectionLookupUsesAnIndexTests(unittest.TestCase):
+    """Finding an artist's or an album's tracks must not scan the library:
+    a device recompute runs one such lookup per selection, and scanning held
+    the write lock for 24 s on a 40,000-track library during a basket send.
+    Checked on the statements the resolver really runs, against a database
+    built by every migration."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name, value in (("DATA_DIR", Path(tmp.name)), ("DB_PATH", Path(tmp.name) / "t.db")):
+            patcher = mock.patch.object(db, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        db.init_db()
+
+    def _plans(self, sel_type, target, **kwargs):
+        import selection_store
+        statements: list[str] = []
+        with db.connection() as conn:
+            conn.set_trace_callback(statements.append)
+            selection_store._resolve_selection_track_ids(conn, sel_type, target, **kwargs)
+            conn.set_trace_callback(None)
+            self.assertEqual(1, len(statements))
+            return [r["detail"] for r in conn.execute("EXPLAIN QUERY PLAN " + statements[0])]
+
+    def test_an_artist_lookup_searches_indexes(self):
+        for include_deleted in (False, True):
+            plan = self._plans("artist", "Alice", include_deleted=include_deleted)
+            self.assertFalse([d for d in plan if d.startswith("SCAN")], plan)
+
+    def test_an_album_lookup_searches_indexes(self):
+        for include_deleted in (False, True):
+            plan = self._plans("album", "Alice||One", include_deleted=include_deleted)
+            self.assertFalse([d for d in plan if d.startswith("SCAN")], plan)

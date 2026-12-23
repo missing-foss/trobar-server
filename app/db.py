@@ -12,6 +12,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+import write_lock_guard
+
 _log = logging.getLogger(__name__)
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
@@ -687,7 +689,10 @@ def get_conn() -> sqlite3.Connection:
     # timeout: wait for a competing writer (e.g. a long-running library scan)
     # instead of raising "database is locked" immediately — multiple routes
     # (web UI, device API, scanner) all open their own short-lived connection.
-    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    # GuardedConnection times each write transaction's hold on the write lock
+    # and names its holder, so a long one is logged (and noticed) before a
+    # writer behind it fails: write_lock_guard.
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, factory=write_lock_guard.GuardedConnection)
     if new_db:
         try:
             os.chmod(DB_PATH, 0o600)
@@ -1005,9 +1010,10 @@ _MIGRATIONS = [
     # exactly "an AcoustID lookup was attempted" — overloading it would
     # resurrect the very ISRC-suppression bug that comment warns about.
     #
-    # NULL = never failed. It does NOT exclude a track from being retried
-    # (there's no external cost, and a retry is what heals a transient read
-    # error) — it only DEPRIORITISES it, which is what keeps a batch of
+    # NULL = never failed. On its own it does NOT exclude a track from being
+    # retried (there's no external cost, and a retry is what heals a transient
+    # read error; fingerprint_failed_content is what excludes a failure from
+    # the file's content) — it only DEPRIORITISES it, which is what keeps a batch of
     # permanently-broken files from starving every fingerprintable track behind
     # them, and lets `pending` actually reach zero so a client polling on it
     # terminates. Cleared on a later success.
@@ -1736,6 +1742,16 @@ def _migrate_users_thanks_and_tidal_scopes(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE users ADD COLUMN tidal_scopes TEXT")
 
 
+def _migrate_users_profile_sections(conn: sqlite3.Connection) -> None:
+    """users.profile_sections: which of Profile's collapsible sections this
+    user keeps open, as JSON {section: true|false}. Per user, so it follows
+    the person from one browser to the next. NULL until they first open or
+    close one: the page then opens the sections that carry a warning."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+    if "profile_sections" not in existing:
+        conn.execute("ALTER TABLE users ADD COLUMN profile_sections TEXT")
+
+
 def _migrate_tidal_shares(conn: sqlite3.Connection) -> None:
     """The tidal_shares table: a copy of one member's Tidal playlist kept
     in another member's own Tidal account (see tidal_shares.py). Ids in it
@@ -1816,6 +1832,50 @@ def _migrate_device_plays(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_device_plays_user_time ON device_plays(user_id, played_at)")
 
 
+def _migrate_device_plays_by_metadata(conn: sqlite3.Connection) -> None:
+    """device_plays takes plays of music outside the library: track_id becomes
+    nullable (a play the library has no track for keeps none), and `source`
+    names the app that played it, when a client says. A table rebuild, since
+    SQLite can't drop a NOT NULL in place.
+
+    Library plays keep their unique key (person, track, second). A play with
+    no track gets its own, on (person, second, artist, title), as a partial
+    index, so the rows copied here can't collide with it.
+
+    The id counter is carried over: play_sends marks how far each person's
+    plays have gone by play id, and a counter that restarted below a mark
+    would give new plays ids the mark has already passed."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(device_plays)")}
+    if "source" in columns:
+        return
+    seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'device_plays'").fetchone()
+    conn.execute("ALTER TABLE device_plays RENAME TO device_plays_old")
+    conn.execute("DROP INDEX IF EXISTS idx_device_plays_user_time")
+    conn.execute("""
+        CREATE TABLE device_plays (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL,
+            track_id INTEGER,
+            artist TEXT,
+            title TEXT,
+            album TEXT,
+            played_at TEXT NOT NULL,
+            source TEXT,
+            UNIQUE (user_id, track_id, played_at)
+        ) STRICT""")
+    conn.execute("INSERT INTO device_plays (id, user_id, device_id, track_id, artist, title, album, played_at) "
+                 "SELECT id, user_id, device_id, track_id, artist, title, album, played_at FROM device_plays_old")
+    conn.execute("DROP TABLE device_plays_old")
+    if seq is not None:
+        conn.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'device_plays'", (seq[0],))
+        if conn.execute("SELECT changes()").fetchone()[0] == 0:
+            conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('device_plays', ?)", (seq[0],))
+    conn.execute("CREATE INDEX idx_device_plays_user_time ON device_plays(user_id, played_at)")
+    conn.execute("CREATE UNIQUE INDEX idx_device_plays_unmatched ON device_plays"
+                 "(user_id, played_at, lower(artist), lower(title)) WHERE track_id IS NULL")
+
+
 def _migrate_scrobble_credentials(conn: sqlite3.Connection) -> None:
     """Credentials for sending plays, encrypted by credential_store.py."""
     existing = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
@@ -1866,6 +1926,104 @@ def _migrate_lastfm_session(conn: sqlite3.Connection) -> None:
     for column in ("lastfm_session_enc", "lastfm_session_name"):
         if column not in existing:
             conn.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+
+
+def _migrate_tracks_artist_mbids(conn: sqlite3.Connection) -> None:
+    """The track artist's and the album artist's MusicBrainz ids, read from
+    the file's tags by the scanner (scanner._artist_mbids): what ListenBrainz
+    finds similar artists by. NULL when the tag holds none, or several (a
+    track credited to more than one artist). Files scanned before these
+    existed are filled by artist_mbid_backfill.py's one-time pass."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(tracks)")}
+    if "artist_mbid" not in existing:
+        conn.execute("ALTER TABLE tracks ADD COLUMN artist_mbid TEXT")
+    if "album_artist_mbid" not in existing:
+        conn.execute("ALTER TABLE tracks ADD COLUMN album_artist_mbid TEXT")
+
+
+def _migrate_users_koito_url(conn: sqlite3.Connection) -> None:
+    """A person's Koito, read as a listening history source (koito.py)."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+    if "koito_url" not in existing:
+        conn.execute("ALTER TABLE users ADD COLUMN koito_url TEXT")
+
+
+def _migrate_users_koito_api_key(conn: sqlite3.Connection) -> None:
+    """A person's Koito API key, encrypted by credential_store.py: what reads a
+    Koito whose login gate is on."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+    if "koito_api_key_enc" not in existing:
+        conn.execute("ALTER TABLE users ADD COLUMN koito_api_key_enc TEXT")
+
+
+def _migrate_musicbrainz_artist_lookups(conn: sqlite3.Connection) -> None:
+    """What musicbrainz.org answered for an artist whose tags carry no
+    MusicBrainz id (artist_mbid_lookup.py): the id, or NULL for an artist
+    it doesn't know. Keyed by the normalized library name; one row per
+    artist ever asked, so no artist is asked twice."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS musicbrainz_artist_lookups ("
+        " artist_key TEXT PRIMARY KEY,"
+        " mbid TEXT,"
+        " looked_up_at TEXT NOT NULL)"
+    )
+
+
+def _migrate_jobs_progress_at(conn: sqlite3.Connection) -> None:
+    """When a running job last reported progress (jobs.set_progress), so one
+    that has stopped moving can be told from one that works: a job writes its
+    progress, but not when."""
+    if "progress_at" not in {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}:
+        conn.execute("ALTER TABLE jobs ADD COLUMN progress_at TEXT")
+
+
+def _migrate_users_link_rejected_at(conn: sqlite3.Connection) -> None:
+    """When a sync last found a person's Spotify or Tidal link refused and
+    cleared it: the link itself is gone then, so this is what lets the
+    notification say so until they connect again."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
+    for column in ("spotify_link_rejected_at", "tidal_link_rejected_at"):
+        if column not in have:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+
+
+def _migrate_users_spotify_linked_at(conn: sqlite3.Connection) -> None:
+    """When the person last connected Spotify. Spotify ends a connection 6
+    months after it was made, and the token carries no date, so this is
+    what lets Trobar warn before it ends. A link made before this column
+    has none: Profile asks for one reconnect."""
+    if "spotify_linked_at" not in {r[1] for r in conn.execute("PRAGMA table_info(users)")}:
+        conn.execute("ALTER TABLE users ADD COLUMN spotify_linked_at TEXT")
+
+
+def _migrate_devices_last_sync_completed_at(conn: sqlite3.Connection) -> None:
+    """When the device last reported a sync finished with no error
+    (POST /api/device/sync-completed). A sync with nothing to download
+    changes no track row, so the rows alone can't say it happened."""
+    if "last_sync_completed_at" not in {r[1] for r in conn.execute("PRAGMA table_info(devices)")}:
+        conn.execute("ALTER TABLE devices ADD COLUMN last_sync_completed_at TEXT")
+
+
+def _migrate_tracks_album_artist_index(conn: sqlite3.Connection) -> None:
+    """An index for the album artist. A selection's tracks are found by
+    `artist = ? OR album_artist = ?`; without it that OR scans every track,
+    once per selection, and recomputing a device on a large library held
+    the write lock for tens of seconds."""
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tracks_album_artist_album ON tracks(album_artist, album)")
+
+
+def _migrate_notification_dismissals(conn: sqlite3.Connection) -> None:
+    """A person's dismissed notifications (notifications.py): the occurrence
+    they dismissed, so the same problem coming back shows again."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS notification_dismissals ("
+        " user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+        " key TEXT NOT NULL,"
+        " instance TEXT NOT NULL,"
+        " dismissed_at TEXT NOT NULL,"
+        " PRIMARY KEY (user_id, key))"
+    )
 
 
 def _migrate_setup_completed_for_old_installs(conn: sqlite3.Connection) -> None:
@@ -1943,6 +2101,96 @@ def _migrate_mirror_overwrites(conn: sqlite3.Connection) -> None:
     if "overwritten" not in existing:
         conn.execute("ALTER TABLE mirror_runs ADD COLUMN overwritten TEXT NOT NULL DEFAULT '[]'")
 
+def _migrate_device_own_files(conn: sqlite3.Connection) -> None:
+    """device_track_state.own_file: 1 when the file a device holds for a
+    track is one its person put there, matched to the track by its tags
+    rather than downloaded by Trobar (device_store._match_by_tags). Such a
+    file is never named in a deletion: when no selection requires its
+    track any more, the server forgets the track instead
+    (selection_store.recompute_device_state), and the file stays."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(device_track_state)")}
+    if "own_file" not in existing:
+        conn.execute("ALTER TABLE device_track_state ADD COLUMN own_file INTEGER NOT NULL DEFAULT 0")
+
+def _migrate_tracks_fingerprint_failed_content(conn: sqlite3.Connection) -> None:
+    """tracks.fingerprint_failed_content: 1 when the last fingerprint attempt
+    failed because of the file's content (too short, no audio stream, data
+    that can't be decoded). Such a track isn't tried again until the file
+    changes; the scanner sets it back to 0 then. Other failures (a missing
+    or unreadable file, a mount error, a timeout) leave it 0 and are tried
+    again on the next pass. Existing failures start at 0: their cause wasn't
+    kept, so each is tried once more and then classified."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(tracks)")}
+    if "fingerprint_failed_content" not in existing:
+        conn.execute("ALTER TABLE tracks ADD COLUMN fingerprint_failed_content INTEGER NOT NULL DEFAULT 0")
+
+
+def _migrate_tracks_fingerprint_failure_detail(conn: sqlite3.Connection) -> None:
+    """What the health page says about a file the fingerprint pass couldn't
+    read (#847).
+
+    tracks.fingerprint_failed_reason: fpcalc's own reason for the last
+    failure ("Not enough audio data"), NULL when it gave none.
+    tracks.fingerprint_failed_first_at: when the current run of failures
+    began; fingerprint_failed_at stays the last try. Both go when the file
+    reads or changes.
+    tracks.fingerprint_damage: fpcalc's reason when the fingerprint kept is
+    only of the audio before damage (status 3 that printed one), with
+    tracks.fingerprint_damaged_at when that was first seen. The file reads,
+    so it is listed apart from the failures.
+
+    A failure recorded before this step has neither reason nor first try:
+    it starts with its last try as its first, and is tried once more, as
+    if its content had not been blamed yet, so it gets a reason."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(tracks)")}
+    for column in ("fingerprint_failed_reason", "fingerprint_failed_first_at",
+                   "fingerprint_damage", "fingerprint_damaged_at"):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE tracks ADD COLUMN {column} TEXT")
+    if "fingerprint_failed_first_at" not in existing:
+        conn.execute("UPDATE tracks SET fingerprint_failed_first_at = fingerprint_failed_at, "
+                     "fingerprint_failed_content = 0 WHERE fingerprint_failed_at IS NOT NULL")
+
+
+def _migrate_scan_unreadable_files(conn: sqlite3.Connection) -> None:
+    """Files the library scan found but couldn't read (#847): looking at one
+    failed (an I/O error on a share, say), so it is neither a track nor
+    removed. The health page lists each with the system's reason, when it
+    was first seen and when last. A scan that reads the file, or no longer
+    finds it, drops the row; one that couldn't list its folder leaves it."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS scan_unreadable_files ("
+        " relative_path TEXT PRIMARY KEY,"
+        " reason TEXT,"
+        " first_at TEXT NOT NULL,"
+        " last_at TEXT NOT NULL)"
+    )
+
+def _migrate_devices_player_profile(conn: sqlite3.Connection) -> None:
+    """devices.player_profile: the playlist format a device's player wants
+    (player_profiles.py). NULL = nobody has chosen, "standard" = chosen to
+    keep the standard `.m3u8` at the card's root, else a profile's key.
+    devices.detected_profile: the profile the client last suggested from
+    the folders at the top of the card, or NULL; a suggestion only, never
+    applied by itself."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
+    if "player_profile" not in existing:
+        conn.execute("ALTER TABLE devices ADD COLUMN player_profile TEXT")
+    if "detected_profile" not in existing:
+        conn.execute("ALTER TABLE devices ADD COLUMN detected_profile TEXT")
+
+
+def _migrate_tracks_disc_total(conn: sqlite3.Connection) -> None:
+    """tracks.disc_total: how many discs the album has, from the file's tags
+    (DISCTOTAL, or the "1/2" form of the disc number). 0 when the tags don't
+    say. NULL for a file scanned before this column existed, until
+    disc_total_backfill.py's one-time pass reads it: such a track keeps the
+    device name it had before (device_store._device_path)."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(tracks)")}
+    if "disc_total" not in existing:
+        conn.execute("ALTER TABLE tracks ADD COLUMN disc_total INTEGER")
+
+
 def _migrate_subsonic_owners(conn: sqlite3.Connection) -> None:
     """Navidrome playlist owners. A member gives their Navidrome username
     (users.subsonic_username; no password: the library account is a
@@ -1966,6 +2214,81 @@ def _migrate_subsonic_owners(conn: sqlite3.Connection) -> None:
     # private playlists someone receives.
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_subsonic_username "
                  "ON users (subsonic_username COLLATE NOCASE) WHERE subsonic_username IS NOT NULL")
+
+def _migrate_plex_members(conn: sqlite3.Connection) -> None:
+    """Members' own Plex accounts (plex_member.py). A member allows Trobar at
+    plex.tv from Profile; Trobar keeps that member's key to the library's
+    Plex server (encrypted, bound to the member) and reads their playlists
+    with it. One Plex account per member: it decides whose playlists
+    someone receives. The PIN in flight and the last outcome ("ended",
+    "no_server", "taken", "household") live on the same row."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS plex_members ("
+        " user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,"
+        " token TEXT, server_id TEXT, account_id TEXT, account_name TEXT, connected_at TEXT,"
+        " pending TEXT, outcome TEXT, outcome_at TEXT) STRICT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS plex_members_account "
+                 "ON plex_members (account_id) WHERE account_id IS NOT NULL")
+
+def _migrate_playlists_kept_copy(conn: sqlite3.Connection) -> None:
+    """Keep a copy (spotify_keep.py): the copy a member already kept of one
+    of their own Spotify playlists, so that Disconnect doesn't keep it a
+    second time. Trobar's own playlist id, never a Spotify value; cleared
+    when the copy is deleted, and gone with the Spotify playlist's row."""
+    playlists = {row[1] for row in conn.execute("PRAGMA table_info(playlists)")}
+    if "kept_copy_id" not in playlists:
+        conn.execute("ALTER TABLE playlists ADD COLUMN kept_copy_id INTEGER "
+                     "REFERENCES playlists(id) ON DELETE SET NULL")
+
+
+def _migrate_jellyfin_members(conn: sqlite3.Connection) -> None:
+    """Members confirming their own Jellyfin user from Profile
+    (jellyfin_member.py). Holds the Quick Connect code in flight (its secret
+    encrypted, bound to the member), the user they confirmed and when, and
+    the last refusal ("taken", "household"). The mapping itself stays
+    users.jellyfin_user_id."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS jellyfin_members ("
+        " user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,"
+        " confirmed_id TEXT, account_name TEXT, confirmed_at TEXT,"
+        " pending TEXT, outcome TEXT, outcome_at TEXT) STRICT")
+
+
+def _migrate_playlists_spotify_mirrors_stopped(conn: sqlite3.Connection) -> None:
+    """When a sync stopped the mirrors of a Spotify playlist its member's
+    account didn't make (spotify_mirror.py), for the bell's one-time notice.
+    NULL otherwise, and cleared when a mirror is switched on again."""
+    playlists = {row[1] for row in conn.execute("PRAGMA table_info(playlists)")}
+    if "spotify_mirrors_stopped_at" not in playlists:
+        conn.execute("ALTER TABLE playlists ADD COLUMN spotify_mirrors_stopped_at TEXT")
+
+
+def _migrate_devices_last_ack_at(conn: sqlite3.Connection) -> None:
+    """When the device last confirmed a track it copied or deleted
+    (POST /api/device/ack, device_store.ack). The card's last-sync time
+    counts only what the device confirmed: this and last_sync_completed_at.
+    A deletion's ack removes its track row, and the server's own marking
+    changes rows too, so the rows can't say it.
+
+    Filled once from the newest 'downloaded' row, so a device that synced
+    before this keeps a time on its card until it next syncs."""
+    if "last_ack_at" not in {r[1] for r in conn.execute("PRAGMA table_info(devices)")}:
+        conn.execute("ALTER TABLE devices ADD COLUMN last_ack_at TEXT")
+        conn.execute(
+            "UPDATE devices SET last_ack_at = (SELECT MAX(updated_at) FROM device_track_state s "
+            "WHERE s.device_id = devices.id AND s.status = 'downloaded')")
+
+
+def _migrate_users_spotify_links_removed(conn: sqlite3.Connection) -> None:
+    """When Trobar last removed a member's Spotify playlist links because
+    the install has a Spotify app (spotify_public_removal.py), and how many,
+    for the bell's one-time notice. NULL for a member who never lost one."""
+    users = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+    if "spotify_links_removed_at" not in users:
+        conn.execute("ALTER TABLE users ADD COLUMN spotify_links_removed_at TEXT")
+    if "spotify_links_removed" not in users:
+        conn.execute("ALTER TABLE users ADD COLUMN spotify_links_removed INTEGER")
+
 
 # The numbered schema migrations. PRAGMA user_version records how many have
 # run; each runs once, in order. Append, never edit or reorder one that has
@@ -1993,6 +2316,30 @@ MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migrate_ma_account_owners,
     _migrate_mirror_overwrites,
     _migrate_subsonic_owners,
+    _migrate_users_koito_url,
+    _migrate_tracks_artist_mbids,
+    _migrate_users_koito_api_key,
+    _migrate_device_own_files,
+    _migrate_tracks_fingerprint_failed_content,
+    _migrate_devices_player_profile,
+    _migrate_tracks_disc_total,
+    _migrate_users_profile_sections,
+    _migrate_device_plays_by_metadata,
+    _migrate_musicbrainz_artist_lookups,
+    _migrate_notification_dismissals,
+    _migrate_jobs_progress_at,
+    _migrate_users_link_rejected_at,
+    _migrate_devices_last_sync_completed_at,
+    _migrate_tracks_album_artist_index,
+    _migrate_plex_members,
+    _migrate_playlists_kept_copy,
+    _migrate_jellyfin_members,
+    _migrate_playlists_spotify_mirrors_stopped,
+    _migrate_devices_last_ack_at,
+    _migrate_users_spotify_links_removed,
+    _migrate_users_spotify_linked_at,
+    _migrate_tracks_fingerprint_failure_detail,
+    _migrate_scan_unreadable_files,
 )
 
 
@@ -2087,10 +2434,13 @@ def init_db() -> None:
         )
         _seed_spotify_experimental_default(conn)
         _seed_playlist_sync_interval_default(conn)
-        # Tidal refresh tokens stored in cleartext are encrypted. Every start:
-        # one the credential key couldn't seal is tried again.
-        import tidal_token  # here, not at the top: it imports credential_store, which imports db
+        # Tidal and Spotify refresh tokens stored in cleartext are encrypted.
+        # Every start: one the credential key couldn't seal is tried again.
+        # Imported here, not at the top: they import credential_store, which imports db.
+        import spotify_token
+        import tidal_token
         tidal_token.convert_cleartext(conn)
+        spotify_token.convert_cleartext(conn)
         conn.commit()
 
 
@@ -2317,16 +2667,18 @@ def get_mirror_music_assistant_config() -> tuple[str, str] | None:
 
 
 def get_mirror_plex_config() -> tuple[str, str] | None:
-    """The Plex mirror target: its own server URL and X-Plex-Token
-    (mirror_plex_url/mirror_plex_token), a distinct write destination from
-    the active-provider plex_url/plex_token even when both point at the
-    same server, as for the other server sinks. Plex playlists belong to
-    the token's account, so that is where the copies land. None when it
-    isn't configured."""
+    """The Plex mirror target: its own server URL and X-Plex-Token, a
+    distinct write destination from the library source's even when both
+    point at the same server, as for the other server sinks. The token is
+    the connected one, else the pasted mirror_plex_token (plex_link.py,
+    slot MIRROR). Plex playlists belong to the token's account, so that is
+    where the copies land. None when it isn't configured."""
+    import plex_link  # it imports db; only here, like matching above
+
     conn = get_conn()
     try:
         url = get_config(conn, "mirror_plex_url")
-        token = get_config(conn, "mirror_plex_token")
+        token = plex_link.token(conn, plex_link.MIRROR)
     finally:
         conn.close()
     if not url or not token:

@@ -26,6 +26,7 @@ from werkzeug.security import generate_password_hash
 
 import album_lookup
 import artist_images
+import artist_mbid_lookup
 import credential_store
 import db
 import source_health
@@ -34,18 +35,25 @@ import filesystem_client
 import jellyfin_client
 import jobs
 import lidarr_client
+import listenbrainz
 import lms_client
 import music_assistant_client
 import mirror
 import mirror_runs
 import play_forward
 import playlist_sync
+import provenance
 import provider_config
 import plex_client
+import jellyfin_link
+import plex_link
 import roon_client
 import scanner
 import settings
 import subsonic_client
+import spotify_forget
+import spotify_expiry
+import spotify_public_removal
 import transcode
 from web_common import (
     _PROVIDERS,
@@ -284,9 +292,24 @@ def _apply_folder_settings(conn, body: dict) -> None:
 _SWITCH_OK_STATES = ("paired", "reachable")
 
 
-def _switch_values(target: str, body: dict) -> dict:
+# The targets that can be connected without typing a credential, and how to
+# read whether they are: Connect Plex and Jellyfin's Quick Connect keep their
+# key on the server, so a switch names the connection instead of sending one.
+_SWITCH_LINKED = {
+    "plex": lambda conn: plex_link.linked_token(conn),
+    "jellyfin": lambda conn: jellyfin_link.linked_token(conn),
+}
+
+
+def _switch_values(conn, target: str, body: dict) -> dict | None:
     """The target's connection fields from the request, stripped (passwords
-    kept as typed), or a 400 naming what is missing or malformed."""
+    kept as typed), or a 400 naming what is missing or malformed. None when
+    the request says `linked`: the target is read through the connection the
+    server already holds for it, or refused (409) when it holds none."""
+    if body.get("linked") is True and target in _SWITCH_LINKED:
+        if not _SWITCH_LINKED[target](conn):
+            abort(409, description=_("Trobar is no longer connected to that server. Connect again."))
+        return None
     field_names, required = _SWITCH_FIELDS[target]
     values = {}
     for f in field_names:
@@ -302,9 +325,12 @@ def _switch_values(target: str, body: dict) -> dict:
     return values
 
 
-def _test_switch_target(target: str, values: dict) -> dict:
+def _test_switch_target(target: str, values: dict | None) -> dict:
     """The live check the flow's Connect step shows and the switch repeats,
-    against the values as typed and persisting nothing."""
+    against the values as typed and persisting nothing; without values,
+    against the target's own connection."""
+    if values is None:
+        return _PROVIDERS[target].status()
     if target == "filesystem":
         return {"state": "paired", "provider": "filesystem"}
     if target == "roon":
@@ -313,9 +339,13 @@ def _test_switch_target(target: str, values: dict) -> dict:
     return getattr(module, fn_name)(*[values[f] for f in field_names])
 
 
-def _connect_switch_target(target: str, values: dict) -> None:
+def _connect_switch_target(target: str, values: dict | None) -> None:
     """Stores the target's connection and connects, through each client's
-    own reconnect(), the same call PUT /api/admin/config makes."""
+    own reconnect(), the same call PUT /api/admin/config makes. Without
+    values the connection is already stored, and reconnect() would replace
+    it with a pasted credential."""
+    if values is None:
+        return
     if target == "roon":
         roon_client.reconnect(values["host"], int(values["port"]))
     elif target == "filesystem":
@@ -346,9 +376,8 @@ def _switch_provider_rows(conn, target: str, carry_pairs=()) -> int:
 
 def _plan_carry_over(conn, target: str, values: dict | None = None) -> dict:
     """playlist_sync.plan_carry_over against the target. With `values`, it
-    reads the target through those unsaved values (the preview, before
-    anything is stored); without, through its stored connection (the
-    switch, after storing it)."""
+    reads the target through those unsaved values (nothing is stored before
+    the switch); without, through its stored connection."""
     old = _active_provider_id(conn)
     client = _PROVIDERS[target]
     if values is None or target in ("roon", "filesystem"):
@@ -524,6 +553,33 @@ def api_admin_config():
         if request.method == "PUT":
             body = request.get_json(force=True)
 
+            # Emptying a Spotify credential ends every member's link and
+            # deletes their Spotify playlists, which can't be undone: it
+            # must be asked for, not inferred from a whole config sent back
+            # with its fields blank (a page whose load failed sends its
+            # defaults). Checked before anything is written.
+            if spotify_forget.would_disconnect(conn, body) and body.get("spotify_disconnect_everyone") is not True:
+                resp = jsonify({"error": _(
+                    "Emptying a Spotify credential disconnects every member linked to "
+                    "Spotify and deletes their Spotify playlists. Confirm it to go on."),
+                    "code": "spotify_disconnect_confirm"})
+                resp.status_code = 409
+                abort(resp)
+
+            # Setting both credentials gives the install a Spotify app, and
+            # its Spotify playlist links are then removed with their
+            # playlists, at once and for good (spotify_public_removal.py).
+            # Asked for with the numbers, the same way.
+            if spotify_public_removal.would_apply(conn, body) and body.get("spotify_remove_links") is not True:
+                found = spotify_public_removal.counts(conn)
+                if found["links"]:
+                    resp = jsonify({"error": _(
+                        "Saving both Spotify credentials removes every Spotify playlist link "
+                        "and the playlists made from them. Confirm it to go on."),
+                        "code": "spotify_links_confirm", **found})
+                    resp.status_code = 409
+                    abort(resp)
+
             # Once setup is complete, the library source changes only
             # through POST /api/admin/provider/switch, which tests the new
             # connection first and reports what it removes. A different
@@ -566,6 +622,13 @@ def api_admin_config():
                 if not _is_valid_url(jellyfin_url):
                     _config_field_error("jellyfin_url", _invalid_url_message("Jellyfin URL"))
                 jellyfin_client.reconnect(jellyfin_url, jellyfin_api_key, jellyfin_username)
+            elif jellyfin_url and jellyfin_link.is_linked(conn):
+                # Connected by Quick Connect: the page holds no key, so a new
+                # URL saves alone, and the connected token stays.
+                if not _is_valid_url(jellyfin_url):
+                    _config_field_error("jellyfin_url", _invalid_url_message("Jellyfin URL"))
+                db.set_config(conn, "jellyfin_url", jellyfin_url)
+                conn.commit()
 
             # #168: Emby — Jellyfin's upstream, same config shape (url +
             # api key + a username resolved to an internal userId).
@@ -585,6 +648,13 @@ def api_admin_config():
                 if not _is_valid_url(plex_url):
                     _config_field_error("plex_url", _invalid_url_message("Plex URL"))
                 plex_client.reconnect(plex_url, plex_token)
+            elif plex_url and plex_link.linked_token(conn):
+                # Connected: the page never holds the token, so a new URL
+                # saves alone, and the connected token stays.
+                if not _is_valid_url(plex_url):
+                    _config_field_error("plex_url", _invalid_url_message("Plex URL"))
+                db.set_config(conn, "plex_url", plex_url)
+                conn.commit()
 
             # #172: username/password optional — only sent as Basic Auth
             # when LMS's own "Authorize" setting is on (off by default).
@@ -639,6 +709,11 @@ def api_admin_config():
             if "acoustid_api_key" in body:
                 db.set_config(conn, "acoustid_api_key", (body.get("acoustid_api_key") or "").strip() or None)
                 conn.commit()
+            # The user key AcoustID requires on every lookup from 1 January
+            # 2027, sent next to the application key above.
+            if "acoustid_user_key" in body:
+                db.set_config(conn, "acoustid_user_key", (body.get("acoustid_user_key") or "").strip() or None)
+                conn.commit()
 
             # Point suggestions/listening-history reads at a self-hosted
             # alternative (Libre.fm, self-hosted ListenBrainz) instead of
@@ -686,7 +761,19 @@ def api_admin_config():
                 db.set_config(conn, "tidal_playlists_write", new_val)
                 conn.commit()
 
+            # May Trobar ask musicbrainz.org for the id of an artist whose
+            # tags carry none (similar artists). Off by default.
+            # May Trobar ask ListenBrainz for similar artists at all. Off by
+            # default.
+            for setting in (artist_mbid_lookup.SETTING, listenbrainz.SIMILAR_SETTING):
+                if setting in body:
+                    db.set_config(conn, setting, "1" if body.get(setting) else "0")
+                    conn.commit()
+
             if "spotify_client_id" in body or "spotify_client_secret" in body:
+                # Read before the write: only emptying a credential that is
+                # set now ends the links, the same rule the 409 above uses.
+                emptying = spotify_forget.empties_a_credential(conn, body)
                 old_id = db.get_config(conn, "spotify_client_id")
                 old_secret = db.get_config(conn, "spotify_client_secret")
                 new_id = (body.get("spotify_client_id", old_id) or "").strip() or None
@@ -695,7 +782,22 @@ def api_admin_config():
                     oauth._clients.pop("spotify", None)  # #10: pick up new creds without a restart
                 db.set_config(conn, "spotify_client_id", new_id)
                 db.set_config(conn, "spotify_client_secret", new_secret)
+                # Without the app's credentials no link can be used again,
+                # so clearing them disconnects every member, and their
+                # Spotify playlists are deleted as for a Disconnect.
+                ended = 0
+                if emptying:
+                    ended = spotify_forget.disconnect_everyone(conn)
+                # A link an older version left without credentials works
+                # again once they are back, or starts its 5 days.
+                spotify_expiry.reconcile_app(conn)
                 conn.commit()
+                if ended:
+                    spotify_forget.queue(conn)
+                else:
+                    # Credentials set now: an install with a Spotify app
+                    # keeps no Spotify playlist links.
+                    spotify_forget.queue_if_pending(conn)
 
             # #398: an explicit admin decision, independent of whether
             # credentials happen to be set -- toggling this off pauses the
@@ -884,16 +986,28 @@ def api_admin_config():
 
             # The Plex mirror target: its own URL and token, the same shape
             # as the Emby block above (a write destination distinct from
-            # plex_url/plex_token, cleared when both fields are blank).
+            # plex_url/plex_token, cleared when both fields are blank). Its
+            # token is connected (plex_link.MIRROR) or pasted, never both.
             mirror_plex_url = (body.get("mirror_plex_url") or "").strip()
             mirror_plex_token = (body.get("mirror_plex_token") or "").strip()
+            mirror_plex_linked = plex_link.linked_token(conn, plex_link.MIRROR)
             if mirror_plex_url and mirror_plex_token:
                 if not _is_valid_url(mirror_plex_url):
                     _config_field_error("mirror_plex_url", _invalid_url_message("Plex mirror-target URL"))
+                # A pasted token replaces a connected one.
+                plex_link.set_pasted(conn, mirror_plex_url, mirror_plex_token, plex_link.MIRROR)
+            elif mirror_plex_url and mirror_plex_linked:
+                # Connected: the page never holds the token, so a new URL
+                # saves alone, and the connected token stays.
+                if not _is_valid_url(mirror_plex_url):
+                    _config_field_error("mirror_plex_url", _invalid_url_message("Plex mirror-target URL"))
                 db.set_config(conn, "mirror_plex_url", mirror_plex_url)
-                db.set_config(conn, "mirror_plex_token", mirror_plex_token)
                 conn.commit()
             elif "mirror_plex_url" in body and not mirror_plex_url and not mirror_plex_token:
+                if mirror_plex_linked:
+                    # Clearing the URL would leave a connected key with no
+                    # server: Disconnect says what it does to the key.
+                    _config_field_error("mirror_plex_url", _("Disconnect Plex first, then clear the URL."))
                 db.set_config(conn, "mirror_plex_url", None)
                 db.set_config(conn, "mirror_plex_token", None)
                 conn.commit()
@@ -982,7 +1096,10 @@ def api_admin_config():
             "emby_api_key": db.get_config(conn, "emby_api_key") or "",
             "emby_username": db.get_config(conn, "emby_username") or "",
             "plex_url": plex_status["url"],
+            # Only a pasted token: a connected one never goes to the page.
             "plex_token": db.get_config(conn, "plex_token") or "",
+            "plex_link": plex_link.state(conn),
+            "jellyfin_link": jellyfin_link.state(conn),
             "lms_url": lms_status["url"],
             "lms_username": db.get_config(conn, "lms_username") or "",
             "lms_password": db.get_config(conn, "lms_password") or "",
@@ -1017,8 +1134,13 @@ def api_admin_config():
             "mirror_emby_api_key": db.get_config(conn, "mirror_emby_api_key") or "",
             "mirror_emby_username": db.get_config(conn, "mirror_emby_username") or "",
             "mirror_emby_state": emby_mirror_status["state"],
-            "mirror_plex_url": plex_mirror_status["url"],
+            # The URL as saved, also while no token goes with it (a
+            # connection that ended, a Connect still waiting): the card
+            # keeps it, as the library source's does.
+            "mirror_plex_url": db.get_config(conn, "mirror_plex_url") or "",
+            # Only a pasted token: a connected one never goes to the page.
             "mirror_plex_token": db.get_config(conn, "mirror_plex_token") or "",
+            "mirror_plex_link": plex_link.state(conn, plex_link.MIRROR),
             "mirror_plex_state": plex_mirror_status["state"],
             # #494: not a mirror target — echoed the same way regardless,
             # same reasoning (the admin config form can't stay pre-filled
@@ -1035,14 +1157,21 @@ def api_admin_config():
             "tidal_client_id": db.get_config(conn, "tidal_client_id") or "",
             "tidal_client_secret": db.get_config(conn, "tidal_client_secret") or "",
             "tidal_playlists_write": db.get_config(conn, "tidal_playlists_write") == "1",
+            "musicbrainz_artist_lookup": artist_mbid_lookup.enabled(conn),
+            "listenbrainz_similar_artists": listenbrainz.similar_enabled(conn),
             "spotify_client_id": db.get_config(conn, "spotify_client_id") or "",
             "spotify_client_secret": db.get_config(conn, "spotify_client_secret") or "",
             "experimental_spotify_enabled": db.get_config(conn, "experimental_spotify_enabled") == "1",
+            # What saving both credentials would remove; nothing once the
+            # install has a Spotify app, whose links are already going.
+            "spotify_links_to_remove": ({"links": 0, "playlists": 0} if spotify_public_removal.applies(conn)
+                                        else spotify_public_removal.counts(conn)),
             "lastfm_api_key_default": db.get_config(conn, "lastfm_api_key_default") or "",
             "lastfm_app_api_key": db.get_config(conn, "lastfm_app_api_key") or "",
             "lastfm_app_secret_set": bool(db.get_config(conn, play_forward.APP_SECRET_CONFIG)),
             "audiodb_api_key": db.get_config(conn, "audiodb_api_key") or "",
             "acoustid_api_key": db.get_config(conn, "acoustid_api_key") or "",
+            "acoustid_user_key": db.get_config(conn, "acoustid_user_key") or "",
             "lastfm_api_base": db.get_config(conn, "lastfm_api_base") or "",
             "listenbrainz_api_base": db.get_config(conn, "listenbrainz_api_base") or "",
             "transcode_concurrency": _config_int(conn, "transcode_concurrency", 1),
@@ -1071,6 +1200,114 @@ def api_admin_config():
                 "SELECT EXISTS(SELECT 1 FROM users WHERE is_admin = 1 AND password_hash IS NOT NULL) AS v"
             ).fetchone()["v"] == 1,
         })
+
+
+def _plex_slot(value) -> "plex_link.Slot":
+    """The connection a Connect Plex call is for: the library source
+    (the default) or the mirror target."""
+    found = next((slot for slot in plex_link.SLOTS if slot.name == (value or "source")), None)
+    if found is None:
+        abort(400)
+    return found
+
+
+@bp.route("/api/admin/plex/connect", methods=["POST"])
+def api_admin_plex_connect():
+    """Asks plex.tv for a PIN for the Plex URL typed on the page; answers
+    plex_link.state() with the address to allow Trobar at, or 502 when
+    plex.tv gave none."""
+    body = request.get_json(silent=True) or {}
+    plex_url = str(body.get("url") or "").strip()
+    slot = _plex_slot(body.get("slot"))
+    with db.connection() as conn:
+        require_admin(conn)
+        if not plex_url:
+            return jsonify({"error": _("Type the Plex URL first.")}), 400
+        if not _is_valid_url(plex_url):
+            return jsonify({"error": _invalid_url_message("Plex URL")}), 400
+        try:
+            found = plex_link.request_pin(conn, plex_url, slot)
+        except plex_link.LinkError as e:
+            _log.warning("Plex Connect failed: %s", e)
+            return jsonify({"error": _("plex.tv did not answer. Try again in a moment.")}), 502
+        return jsonify(found)
+
+
+@bp.route("/api/admin/plex/link", methods=["GET"])
+def api_admin_plex_link():
+    """The connection's state. While a PIN is pending, asks plex.tv first:
+    coming back from plex.tv shows the outcome at once."""
+    slot = _plex_slot(request.args.get("slot"))
+    with db.connection() as conn:
+        require_admin(conn)
+        plex_link.check_pending(conn, slot)
+        return jsonify(plex_link.state(conn, slot))
+
+
+@bp.route("/api/admin/plex/choose", methods=["POST"])
+def api_admin_plex_choose():
+    """The admin picked the server with the music, among those on offer."""
+    body = request.get_json(silent=True) or {}
+    slot = _plex_slot(body.get("slot"))
+    with db.connection() as conn:
+        require_admin(conn)
+        if not plex_link.choose(conn, str(body.get("server") or ""), slot):
+            return jsonify({"error": _("That choice has expired. Connect again."),
+                            **plex_link.state(conn, slot)}), 409
+        return jsonify(plex_link.state(conn, slot))
+
+
+@bp.route("/api/admin/plex/disconnect", methods=["POST"])
+def api_admin_plex_disconnect():
+    """Forgets the connected token, a pending PIN or a pick on offer."""
+    slot = _plex_slot((request.get_json(silent=True) or {}).get("slot"))
+    with db.connection() as conn:
+        require_admin(conn)
+        plex_link.disconnect(conn, slot)
+        return jsonify(plex_link.state(conn, slot))
+
+
+@bp.route("/api/admin/jellyfin/connect", methods=["POST"])
+def api_admin_jellyfin_connect():
+    """Asks the Jellyfin server at the URL typed on the page for a Quick
+    Connect code; answers jellyfin_link.state() with the code, 409 when Quick
+    Connect is off on the server, or 502 when it gave none."""
+    body = request.get_json(silent=True) or {}
+    jellyfin_url = str(body.get("url") or "").strip()
+    with db.connection() as conn:
+        require_admin(conn)
+        if not jellyfin_url:
+            return jsonify({"error": _("Type the Jellyfin URL first.")}), 400
+        if not _is_valid_url(jellyfin_url):
+            return jsonify({"error": _invalid_url_message("Jellyfin URL")}), 400
+        try:
+            found = jellyfin_link.request_code(conn, jellyfin_url)
+        except jellyfin_link.QuickConnectOff:
+            return jsonify({"error": "quick_connect_off", **jellyfin_link.state(conn)}), 409
+        except jellyfin_link.LinkError as e:
+            _log.warning("Jellyfin Quick Connect failed: %s", e)
+            return jsonify({"error": _("Jellyfin did not answer at this URL. Check it and try again.")}), 502
+        return jsonify(found)
+
+
+@bp.route("/api/admin/jellyfin/link", methods=["GET"])
+def api_admin_jellyfin_link():
+    """The connection's state. While a code is pending, asks the server
+    first, so an approval shows at once."""
+    with db.connection() as conn:
+        require_admin(conn)
+        jellyfin_link.check_pending(conn)
+        return jsonify(jellyfin_link.state(conn))
+
+
+@bp.route("/api/admin/jellyfin/disconnect", methods=["POST"])
+def api_admin_jellyfin_disconnect():
+    """Forgets the connected token or a pending code, and signs the token
+    out at the server."""
+    with db.connection() as conn:
+        require_admin(conn)
+        jellyfin_link.disconnect(conn)
+        return jsonify(jellyfin_link.state(conn))
 
 
 @bp.route("/api/admin/config/test-connection", methods=["POST"])
@@ -1120,7 +1357,8 @@ def api_admin_provider_switch_test():
         require_admin(conn)
         body = request.get_json(force=True) or {}
         target = _switch_target(conn, body, allow_active=True)
-    result = _test_switch_target(target, _switch_values(target, body))
+        values = _switch_values(conn, target, body)
+    result = _test_switch_target(target, values)
     return jsonify({**result, "ok": result.get("state") in _SWITCH_OK_STATES})
 
 
@@ -1129,13 +1367,13 @@ def api_admin_provider_switch_preview():
     """The flow's review step: what switching to the target would carry
     over, remove and keep, counted now. Takes the same body as the switch,
     since the carry-over is computed from the target's own playlists, read
-    with the connection as typed. Changes nothing. A POST so the
+    with the connection as typed, or the one it already has. Changes nothing. A POST so the
     credentials stay out of the URL."""
     with db.connection() as conn:
         require_admin(conn)
         body = request.get_json(force=True) or {}
         target = _switch_target(conn, body)
-        values = _switch_values(target, body)
+        values = _switch_values(conn, target, body)
         carry = _plan_carry_over(conn, target, values)
         return jsonify(playlist_sync.switch_preview(conn, _active_provider_id(conn), carry))
 
@@ -1156,7 +1394,7 @@ def api_admin_provider_switch():
         require_admin(conn)
         body = request.get_json(force=True) or {}
         target = _switch_target(conn, body)
-        values = _switch_values(target, body)
+        values = _switch_values(conn, target, body)
         if playlist_sync.sync_status()["running"]:
             abort(409, description=_(
                 "A playlist sync is running. Switch when it has finished."))
@@ -1251,19 +1489,61 @@ def api_admin_health():
         ]
 
         # #364 population A: the fingerprint pass gave up on this file
-        # (undecodable, vanished, a permissions problem) and _library_track_
-        # rows keeps re-selecting it every pass — genuinely actionable, so it
+        # (undecodable, vanished, a permissions problem). _library_track_rows
+        # re-selects it every pass, unless the failure came from its content,
+        # which waits for the file to change — genuinely actionable, so it
         # renders like every other problem category (chart included).
         fingerprint_failed_count = conn.execute(
             "SELECT COUNT(*) AS n FROM tracks WHERE deleted_at IS NULL "
             "AND fingerprint IS NULL AND fingerprint_failed_at IS NOT NULL"
         ).fetchone()["n"]
-        fingerprint_failed = [dict(r) for r in conn.execute(
-            "SELECT artist, album, title, relative_path FROM tracks "
-            "WHERE deleted_at IS NULL AND fingerprint IS NULL AND fingerprint_failed_at IS NOT NULL "
-            "ORDER BY relative_path LIMIT ?",
-            (_HEALTH_ITEM_LIMIT,),
-        )]
+        # #847: with fpcalc's reason (and its kind, for the page's words),
+        # when the failures began and the last try, whether a later try
+        # failed too, and whether the next one waits for the file to change.
+        fingerprint_failed = [
+            {**dict(r), "reason_kind": provenance.reason_kind(r["reason"]),
+             "tried_again": bool(r["tried_again"]), "waits_for_change": bool(r["waits_for_change"])}
+            for r in conn.execute(
+                "SELECT artist, album, title, relative_path, "
+                "fingerprint_failed_reason AS reason, "
+                "COALESCE(fingerprint_failed_first_at, fingerprint_failed_at) AS first_at, "
+                "fingerprint_failed_at AS last_at, "
+                "fingerprint_failed_at > COALESCE(fingerprint_failed_first_at, fingerprint_failed_at) "
+                "AS tried_again, fingerprint_failed_content AS waits_for_change FROM tracks "
+                "WHERE deleted_at IS NULL AND fingerprint IS NULL AND fingerprint_failed_at IS NOT NULL "
+                "ORDER BY relative_path LIMIT ?",
+                (_HEALTH_ITEM_LIMIT,),
+            )
+        ]
+        # #847: files the scan found but couldn't read. Not tracks, so from
+        # their own table; counted with the failures, tried at every scan.
+        unreadable_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM scan_unreadable_files").fetchone()["n"]
+        fingerprint_failed_count += unreadable_count
+        unreadable_files = [
+            {**dict(r), "tried_again": bool(r["tried_again"])}
+            for r in conn.execute(
+                "SELECT relative_path, reason, first_at, last_at, last_at > first_at AS tried_again "
+                "FROM scan_unreadable_files ORDER BY relative_path LIMIT ?",
+                (_HEALTH_ITEM_LIMIT,),
+            )
+        ]
+        # #847: damaged files that got a fingerprint from the audio before the
+        # damage. They read, so they are listed apart and not counted.
+        fingerprint_damaged_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM tracks WHERE deleted_at IS NULL "
+            "AND fingerprint IS NOT NULL AND fingerprint_damage IS NOT NULL"
+        ).fetchone()["n"]
+        fingerprint_damaged = [
+            {**dict(r), "reason_kind": provenance.reason_kind(r["reason"])}
+            for r in conn.execute(
+                "SELECT artist, album, title, relative_path, fingerprint_damage AS reason, "
+                "fingerprint_damaged_at AS first_at FROM tracks "
+                "WHERE deleted_at IS NULL AND fingerprint IS NOT NULL AND fingerprint_damage IS NOT NULL "
+                "ORDER BY relative_path LIMIT ?",
+                (_HEALTH_ITEM_LIMIT,),
+            )
+        ]
 
         # #364 population B: fingerprinted and looked up fine, but AcoustID/
         # MusicBrainz had no match — stamped once by fingerprint.py and never
@@ -1305,7 +1585,10 @@ def api_admin_health():
             "unmatched_playlist_tracks": {"count": unmatched_count, "items": unmatched},
             "unknown_tags": {"count": unknown_count, "items": unknown},
             "duplicates": {"count": dup_total, "items": duplicates},
-            "fingerprint_failed": {"count": fingerprint_failed_count, "items": fingerprint_failed},
+            "fingerprint_failed": {"count": fingerprint_failed_count, "items": fingerprint_failed,
+                                   "unreadable": {"count": unreadable_count, "items": unreadable_files},
+                                   "damaged": {"count": fingerprint_damaged_count,
+                                               "items": fingerprint_damaged}},
             "unidentified_fingerprints": {"count": unidentified_count, "items": unidentified},
             "item_limit": _HEALTH_ITEM_LIMIT,
             # #365: a genuine alert, not a count — rendered distinctly from
@@ -1340,8 +1623,8 @@ def api_admin_health():
 @bp.route("/api/admin/source-health")
 def api_admin_source_health():
     """Every playlist source the last sync tried and how it has fared
-    (source_health.py), alerting ones first: the Source health list in
-    Administration, and the header line admins see while any alerts."""
+    (source_health.py), alerting ones first: the Source health list on
+    Status."""
     with db.connection() as conn:
         require_admin(conn)
         return jsonify({"sources": source_health.rows(conn),

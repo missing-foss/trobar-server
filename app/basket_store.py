@@ -15,9 +15,10 @@ names for now.
 import json
 import logging
 import sqlite3
+from collections.abc import Set as AbstractSet
 
 from db import _new_id
-from selection_store import parse_target_id
+from selection_store import _resolve_selection_track_ids, parse_target_id
 
 _log = logging.getLogger(__name__)
 
@@ -57,6 +58,15 @@ def list_basket(conn: sqlite3.Connection, user_id: int) -> list[dict]:
         ):
             device_ids_by_item[link["basket_item_id"]].append(link["device_id"])
 
+    items = _titled(conn, [dict(r) for r in rows])
+    for item in items:
+        item["device_ids"] = device_ids_by_item[item["id"]]
+    return items
+
+
+def _titled(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
+    """Each row ({"type", "target", ...}) with its display title,
+    source_provider and missing flag, for the basket panel."""
     # #424: a target that isn't numeric (a malformed POST /api/basket, or a
     # hand-edited DB -- #352 validates the type, not the target's format)
     # used to raise here and 500 the whole endpoint, taking the panel and
@@ -89,7 +99,6 @@ def list_basket(conn: sqlite3.Connection, user_id: int) -> list[dict]:
     items = []
     for r in rows:
         item = dict(r)
-        item["device_ids"] = device_ids_by_item[r["id"]]
         item["source_provider"] = None
         item["missing"] = False
         if r["type"] == "artist":
@@ -114,6 +123,58 @@ def list_basket(conn: sqlite3.Connection, user_id: int) -> list[dict]:
             item["title"] = r["target"]
         items.append(item)
     return items
+
+
+#: The kinds a person sends from the basket; an auto-fit selection is not one.
+_SENT_TYPES = ("album", "artist", "playlist", "track")
+
+
+def sent_items(conn: sqlite3.Connection, user_id: int,
+               also: AbstractSet[tuple[int, int]] = frozenset()) -> list[dict]:
+    """What this user has sent to a device that isn't all on it yet: one
+    entry per selection and device, {"selection_id", "device_id", "type",
+    "target", "title", "source_provider", "pending", "total"}, where pending
+    counts the selection's tracks still waiting for that device and total
+    all of them. The basket shows these under "Sent".
+
+    An entry leaves once every one of its tracks is on the device. `also`
+    names (selection_id, device_id) pairs the page listed last time: those
+    come back even with nothing pending, so the page can say "on the device"
+    once before they leave. A selection since removed from the device, or
+    with no tracks, is never listed.
+
+    Only devices with something pending are looked at for new entries, so
+    a person with many selections and up-to-date devices costs one query."""
+    pending: dict[int, set[int]] = {}
+    for r in conn.execute("SELECT device_id, track_id FROM device_track_state WHERE status = 'pending'"):
+        pending.setdefault(r["device_id"], set()).add(r["track_id"])
+    rows = conn.execute(
+        f"SELECT s.id, s.type, s.target, sd.device_id FROM selections s "
+        f"JOIN selection_devices sd ON sd.selection_id = s.id "
+        f"WHERE s.created_by_user_id = ? AND s.type IN ({','.join('?' * len(_SENT_TYPES))}) "
+        f"ORDER BY s.id, sd.device_id",
+        (user_id, *_SENT_TYPES),
+    ).fetchall()
+    out = []
+    for r in rows:
+        key = (r["id"], r["device_id"])
+        waiting = pending.get(r["device_id"], set())
+        if not waiting and key not in also:
+            continue
+        tracks = _resolve_selection_track_ids(conn, r["type"], r["target"], r["id"])
+        to_go = len(tracks & waiting)
+        if not tracks or (to_go == 0 and key not in also):
+            continue
+        out.append({"selection_id": r["id"], "device_id": r["device_id"], "type": r["type"],
+                    "target": r["target"], "pending": to_go, "total": len(tracks)})
+    # Titles as list_basket gives them, from the same lookups.
+    by_item = {(e["type"], e["target"]): e for e in out}
+    titled = {(i["type"], i["target"]): i for i in _titled(conn, [
+        {"type": t, "target": g} for t, g in by_item])}
+    for e in out:
+        t = titled[(e["type"], e["target"])]
+        e["title"], e["source_provider"] = t["title"], t["source_provider"]
+    return out
 
 
 def add_basket_item(conn: sqlite3.Connection, user_id: int, item_type: str, target: str,

@@ -5,7 +5,7 @@
 // @ts-check
 const { test, expect } = require("@playwright/test");
 const { trackFetches, settled } = require("../support/settle");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // #42/#101/#109: automated accessibility checks. axe-core runs against the
 // real rendered DOM (this is an Alpine SPA, so static grep can't see these)

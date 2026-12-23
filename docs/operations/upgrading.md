@@ -7,8 +7,10 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 # Upgrading
 
 ```bash
-git pull && docker compose up -d --build
+docker compose pull && docker compose up -d
 ```
+
+Built from source instead: `git pull && docker compose up -d --build`.
 
 Schema migrations run **automatically at startup** — there are no manual
 migration steps in the normal case. Each runs once, and the database records
@@ -30,6 +32,48 @@ start.
 
 Sections below that need something from you say so up front; a section with no
 such flag needs nothing.
+
+## Disc 1 of a single-disc album loses its CD1- prefix; a one-time tag re-read (2.19.0)
+
+A track tagged as disc 1 used to be named `CD1-NN - Title` on a device, even on
+an album with only one disc. Trobar now reads each album's **disc total** from
+your files' tags (`DISCTOTAL`, or the `1/2` form of the disc number). Disc 1
+keeps its `CD1-` prefix only when the album has several discs; later discs
+keep theirs as before.
+
+Nothing is needed from you. After the upgrade, a background job named
+`disc_total_backfill` re-reads the tags of every file in the library once;
+follow it under **Status → Background tasks**. Until it reaches a track, that
+track keeps the name it had. Files a device already holds keep their names
+either way: only new deliveries use the new one.
+
+## Artists' MusicBrainz ids; a one-time tag re-read (2.19.0)
+
+Trobar now records each track's **artist and album artist MusicBrainz ids**,
+the ones a tagger such as MusicBrainz Picard writes into your files. Similar
+artists from ListenBrainz will find an artist by them. A track credited to
+several artists carries one id per artist, and is recorded without one.
+
+Nothing is needed from you. After the upgrade, a background job named
+`artist_mbid_backfill` re-reads the tags of every file in the library once, as
+`mbid_backfill` did in 2.17.0; follow it under **Status → Background
+tasks**. It only reads tags (no audio decoding, nothing sent anywhere), and runs
+in the same queue lane as a library scan, so the two never overlap.
+
+## Spotify refresh tokens are encrypted at rest (2.19.0)
+
+At its first start, Trobar encrypts each person's stored Spotify refresh token
+with the credential key, as 2.18.0 did for Tidal's. Everyone stays linked to
+Spotify. The rules are the ones in the Tidal section below:
+
+- **If the key file can't be used**, the tokens stay as they were, the log says
+  how many, and every later start tries again. Nobody is unlinked. Until the key
+  works, linking Spotify is refused.
+- **From now on the Spotify links need the key.** A database restored without
+  its key, or a lost key, means each person connects Spotify again on their
+  Profile.
+- **Going back** to an older release: it can't read the encrypted tokens, so
+  its Spotify syncs fail. Restore the backup taken before upgrading.
 
 ## Tidal refresh tokens are encrypted at rest (2.18.0)
 
@@ -69,7 +113,7 @@ docker compose down
 sudo chown -R 10001:10001 ./data          # bind mount (reference compose default)
 # named volume instead:
 #   docker run --rm -v <volume>:/data alpine chown -R 10001:10001 /data
-docker compose up -d --build
+docker compose up -d
 ```
 
 ## Client compatibility
@@ -92,7 +136,7 @@ means sideloading a newer `.prg` the same way as the initial install.
 Upgrading does not populate audio fingerprints on its own. The pass that computes
 them is queued when a **library scan completes**, so an existing install needs a
 scan before device recovery has anything to match against — check
-**Administration → Background jobs** for `provenance_library_fingerprints`.
+**Status → Background tasks** for `provenance_library_fingerprints`.
 
 Two things gate it, deliberately:
 
@@ -281,7 +325,7 @@ side still finds its file, as long as both sides carry the id.
 Nothing is needed from you. After the upgrade, a background job named
 `mbid_backfill` re-reads the tags of every file in the library once, to pick up
 ids from files scanned before this release; follow it under
-**Administration → Background jobs**. It only reads tags (no audio decoding,
+**Status → Background tasks**. It only reads tags (no audio decoding,
 nothing sent anywhere), and it runs in the same queue lane as a library scan,
 so the two never overlap. On a large library it takes a while, the first time
 only. Files without MusicBrainz tags are simply matched the way they were

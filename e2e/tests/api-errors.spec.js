@@ -20,11 +20,20 @@ async function home(page) {
   await settled(page);
 }
 
+// A toast lasts 6 s from the failure, and settling the rest of the page can
+// take longer than that on a loaded runner: look for it while it shows, then
+// let the page settle.
+async function homeShowing(page, text) {
+  await trackFetches(page);
+  await page.goto("/#/home");
+  await expect(page.getByText(text)).toBeVisible();
+  await settled(page);
+}
+
 test("a loader that fails shows the server's message, and the page still finishes loading", async ({ page }) => {
   await page.route("**/api/selections", (route) =>
     route.fulfill({ status: 500, json: { error: "E2E: the selections could not be read." } }));
-  await home(page);
-  await expect(page.getByText("E2E: the selections could not be read.")).toBeVisible();
+  await homeShowing(page, "E2E: the selections could not be read.");
   // init()'s last steps ran: a rejected loader used to stop it before it
   // recorded where the page is.
   expect(await page.evaluate(() => history.state && history.state.tab)).toBe("home");
@@ -32,15 +41,13 @@ test("a loader that fails shows the server's message, and the page still finishe
 
 test("no reply at all shows the can't-reach-the-server toast", async ({ page }) => {
   await page.route("**/api/selections", (route) => route.abort("failed"));
-  await home(page);
-  await expect(page.getByText("Can't reach the server. Check the connection and try again.")).toBeVisible();
+  await homeShowing(page, "Can't reach the server. Check the connection and try again.");
 });
 
 test("a reply that isn't JSON says so instead of breaking the page", async ({ page }) => {
   await page.route("**/api/selections", (route) =>
     route.fulfill({ status: 200, contentType: "text/html", body: "<html>a proxy's sign-in page</html>" }));
-  await home(page);
-  await expect(page.getByText("The server sent an unexpected response.")).toBeVisible();
+  await homeShowing(page, "The server sent an unexpected response.");
 });
 
 test("a 401 sends the page to the login page", async ({ page }) => {

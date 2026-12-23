@@ -173,6 +173,121 @@ class SharedHelperTests(_LibraryBase):
         self.assertEqual(suggestions.recently_released_widget(self.conn, "2010-01-01")[0]["released_at"], "2013-06-05")
 
 
+class CompilationTests(_LibraryBase):
+    """A box set with three performers and one album artist is one album in
+    every view, as the Library shows it, and a selection of it by album
+    artist is what makes it fully synced."""
+
+    def setUp(self):
+        super().setUp()
+        for i, performer in enumerate(("Nina Simone", "Chet Baker", "Bill Evans")):
+            self.conn.execute(
+                "INSERT INTO tracks (relative_path, artist, album, album_artist, title, size, mtime, "
+                "scanned_at, release_date) VALUES (?, ?, 'Jazz Box', 'Various Artists', ?, 1, 0, ?, '2026-09-01')",
+                (f"Various/Jazz Box/{i}.flac", performer, f"t{i}", f"2026-09-2{5 + i} 10:00:00"))
+        self.conn.commit()
+        self.managed = {self.phone, self.dap}
+
+    def _views(self):
+        return {
+            "recently_added": suggestions.recently_added(self.conn, self.managed, limit=10),
+            "recently_added_widget": suggestions.recently_added_widget(self.conn, "2000-01-01", self.managed),
+            "recently_released_widget": suggestions.recently_released_widget(self.conn, "2000-01-01", self.managed),
+        }
+
+    def test_each_view_lists_the_compilation_once_under_its_album_artist(self):
+        for name, rows in self._views().items():
+            with self.subTest(name):
+                box = [(r["artist"], r["library_artist"], r["library_album"]) for r in rows if r["album"] == "Jazz Box"]
+                self.assertEqual(box, [("Various Artists", "Various Artists", "Jazz Box")])
+
+    def test_the_compilation_takes_its_first_scan_and_its_release_date(self):
+        views = self._views()
+        self.assertEqual(views["recently_added"][0]["album"], "Jazz Box")
+        self.assertEqual(views["recently_added"][0]["added_at"], "2026-09-25 10:00:00")
+        self.assertEqual(views["recently_released_widget"][0]["released_at"], "2026-09-01")
+
+    def test_an_album_without_an_album_artist_keeps_its_track_artist(self):
+        for name, rows in self._views().items():
+            with self.subTest(name):
+                self.assertIn(("Boards of Canada", "Tomorrow's Harvest"), [(r["artist"], r["album"]) for r in rows])
+
+    def test_a_whole_album_selection_by_album_artist_makes_it_fully_synced(self):
+        self._cover("album", "Various Artists||Jazz Box", self.phone, self.dap)
+        for name, rows in self._views().items():
+            with self.subTest(name):
+                self.assertNotIn("Jazz Box", [r["album"] for r in rows])
+
+    def test_an_artist_selection_of_various_artists_makes_it_fully_synced(self):
+        self._cover("artist", "Various Artists", self.phone, self.dap)
+        for name, rows in self._views().items():
+            with self.subTest(name):
+                self.assertNotIn("Jazz Box", [r["album"] for r in rows])
+
+    def test_one_performers_selection_does_not_make_the_box_set_fully_synced(self):
+        self._cover("album", "Nina Simone||Jazz Box", self.phone, self.dap)
+        self._cover("artist", "Chet Baker", self.phone, self.dap)
+        for name, rows in self._views().items():
+            with self.subTest(name):
+                self.assertIn("Jazz Box", [r["album"] for r in rows])
+
+    def test_the_index_names_the_album_by_its_album_artist_and_by_each_performer(self):
+        index = suggestions.local_library_index(self.conn)
+        self.assertEqual(index[("various artists", "jazz box")], ("Various Artists", "Jazz Box"))
+        self.assertEqual(index[("nina simone", "jazz box")], ("Nina Simone", "Jazz Box"))
+
+
+class SelectionByTrackArtistTests(_LibraryBase):
+    """An album whose album artist is none of its track artists, selected the
+    way a selection named it before albums were grouped by album artist: by
+    its track artist. Coverage follows what the selection resolves to, so
+    every way of selecting all of it hides it, as before."""
+
+    def setUp(self):
+        super().setUp()
+        for i in range(3):
+            self.conn.execute(
+                "INSERT INTO tracks (relative_path, artist, album, album_artist, title, size, mtime, "
+                "scanned_at, release_date) VALUES (?, 'Miles Davis Quintet', 'Kind', 'Miles Davis', ?, 1, 0, ?, "
+                "'2026-09-01')", (f"MD/Kind/{i}.flac", f"k{i}", f"2026-09-2{5 + i} 10:00:00"))
+        self.conn.commit()
+        self.managed = {self.phone, self.dap}
+
+    def _shown(self):
+        return "Kind" in [r["album"] for r in suggestions.recently_added(self.conn, self.managed, limit=10)]
+
+    def test_with_no_selection_it_is_suggested(self):
+        self.assertTrue(self._shown())
+
+    def test_an_album_selection_by_its_album_artist_hides_it(self):
+        self._cover("album", "Miles Davis||Kind", self.phone, self.dap)
+        self.assertFalse(self._shown())
+
+    def test_an_album_selection_by_its_track_artist_hides_it(self):
+        self._cover("album", "Miles Davis Quintet||Kind", self.phone, self.dap)
+        self.assertFalse(self._shown())
+
+    def test_an_artist_selection_of_its_track_artist_hides_it(self):
+        self._cover("artist", "Miles Davis Quintet", self.phone, self.dap)
+        self.assertFalse(self._shown())
+
+    def test_an_artist_selection_of_its_album_artist_hides_it(self):
+        self._cover("artist", "Miles Davis", self.phone, self.dap)
+        self.assertFalse(self._shown())
+
+    def test_a_selection_of_part_of_the_album_does_not_hide_it(self):
+        self.conn.execute(
+            "INSERT INTO tracks (relative_path, artist, album, album_artist, title, size, mtime, scanned_at) "
+            "VALUES ('MD/Kind/guest.flac', 'John Coltrane', 'Kind', 'Miles Davis', 'g', 1, 0, '2026-09-25 10:00:00')")
+        self.conn.commit()
+        self._cover("album", "Miles Davis Quintet||Kind", self.phone, self.dap)
+        self.assertTrue(self._shown())  # the guest track is on no device yet
+
+    def test_each_device_counts_only_for_what_it_has(self):
+        self._cover("album", "Miles Davis Quintet||Kind", self.phone)
+        self.assertTrue(self._shown())  # the DAP lacks it
+
+
 # --- lastfm.py --------------------------------------------------------------
 
 class LastfmParsingTests(unittest.TestCase):
@@ -344,7 +459,7 @@ class ListenBrainzParsingAndFailureTests(unittest.TestCase):
             {"artist_name": "Plaid", "release_group_name": "Polymer", "listen_count": 12},
         ]
         with mock.patch("requests.get", return_value=_resp({"payload": {"release_groups": groups}})):
-            out = _answered(listenbrainz.most_played("alice"))
+            out = _answered(listenbrainz.most_played("alice", "all_time"))  # the statistics' shape
         self.assertEqual([(o["album"], o["playcount"]) for o in out], [("Syro", 40), ("Polymer", 12)])
         self.assertEqual(out[0]["image_url"], "https://coverartarchive.org/release/m/1-250.jpg")
         self.assertIsNone(out[1]["image_url"])
@@ -359,7 +474,8 @@ class ListenBrainzSuggestionTests(_LibraryBase):
             {"artist_name": "Not In", "release_group_name": "The Library", "listen_count": 99},
         ]
         with mock.patch("requests.get", return_value=_resp({"payload": {"release_groups": groups}})):
-            out = _answered(listenbrainz.suggestions(self.conn, "alice", user_device_ids={self.phone, self.dap}))
+            out = _answered(listenbrainz.suggestions(self.conn, "alice", "all_time",
+                                                     user_device_ids={self.phone, self.dap}))
         self.assertEqual([(o["library_artist"], o["library_album"], o["playcount"], o["source"]) for o in out],
                          [("Aphex Twin", "Syro", 5, "listenbrainz")])
 

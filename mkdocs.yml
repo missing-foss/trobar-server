@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 site_name: Trobar
-site_url: https://missing-foss.github.io/trobar-server/
+site_url: https://missing-foss.org/trobar-server/
 repo_url: https://github.com/missing-foss/trobar-server
 
 theme:
@@ -128,6 +128,7 @@ nav:
       - Android app: clients/android.md
       - Desktop app: clients/desktop.md
       - Garmin watch app: clients/garmin.md
+      - iPhones in the household: clients/iphone.md
   - Administration: administration.md
   - Operations:
       - Networking & Reverse Proxy: operations/networking.md

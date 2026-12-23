@@ -4,7 +4,7 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // Administration > Configuration > Library source: the card shows the active
 // provider only, and switching goes through the Change library source dialog.

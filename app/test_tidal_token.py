@@ -229,6 +229,24 @@ class SyncTests(_DataDir):
         self.assertEqual(tidal_token.unseal(_sealed(alice), alice), "alice-rt-2")
         self.assertTrue(_sealed(alice).startswith(credential_store.VERSION_PREFIX))
 
+    def test_a_damaged_key_keeps_the_persons_playlists(self):
+        # The skip under an unusable key also protects the person's playlists
+        # from stale cleanup: without it, a playlist nobody listed this run is
+        # deleted while the key is being fixed.
+        with db.connection() as conn:
+            alice = _user(conn, "alice", tidal_token.seal("alice-rt", 1))
+            playlist = conn.execute(
+                "INSERT INTO playlists (title, source_provider, source_playlist_id, owner_user_id, last_synced_at) "
+                "VALUES ('Alice Mix', 'tidal', 'a-1', ?, datetime('now'))", (alice,)).lastrowid
+            conn.commit()
+        self.break_the_key()
+        result, called = self._sync(lambda *a: self.fail("nothing is sent while the key can't be used"))
+        called.assert_not_called()
+        self.assertEqual([f["reason"] for f in result["source_failures"]], ["credential_key_unusable"])
+        with db.connection() as conn:
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM playlists WHERE id = ?", (playlist,)).fetchone(),
+                                 "the playlist is kept while the key is broken")
+
     def test_a_damaged_key_keeps_every_link_until_it_is_fixed(self):
         with db.connection() as conn:
             alice = _user(conn, "alice", tidal_token.seal("alice-rt", 1))

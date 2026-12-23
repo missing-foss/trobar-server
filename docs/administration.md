@@ -28,6 +28,31 @@ own pages: [Devices & Storage](using/devices.md),
 [Delegated Management](using/delegation.md), and the per-provider setup under
 [Providers](providers/index.md).
 
+## Status
+
+**Status** sits in the menu beside Profile and Administration, for every
+account. It loads when opened, checks again every 60 seconds while the page is
+open and visible, and again when the browser tab comes back into view.
+
+An admin sees the whole server:
+
+- **Health**: the library's health (when it was last scanned, playlist
+  tracks with no local match, tracks tagged Unknown Artist or Album, possible
+  duplicates, files that couldn't be read or fingerprinted, tracks the
+  fingerprint pass could not identify, and alerts about the data folder), with
+  the time of the last check and **Check now**; and
+  **Source health**, every playlist source and whether its syncs are failing.
+  An alerting source is also among the admins' notifications, under the bell
+  in the header.
+- **Background tasks**: queued, running, finished and failed background jobs,
+  with their progress and errors. The pill shows how many have failed.
+
+A member sees only their own: **Your syncs**, each of their devices with its
+last sync and the tracks waiting for the next one, and **Your accounts**, the
+services linked to their profile and whether Trobar can read them, with
+**Open in Profile** where one needs them. Nothing about other accounts or the
+server is shown to a member.
+
 ## Configuration
 
 The **Configuration** tab is grouped into collapsible sections. Each header
@@ -72,12 +97,21 @@ Per-provider details: [Providers](providers/index.md).
 #### Changing the library source
 
 Switching to a different provider goes through **Change library source…**,
-never through **Save**. It's a dialog in four steps, and nothing is written
-before the last one: **Cancel** at any step leaves everything as it was.
+never through **Save**. It's a dialog in four steps, and the library source
+changes only at the last one: **Cancel** at any step leaves the library as it
+was.
 
 1. **Choose** the new provider. The active one isn't offered.
 2. **Connect**: enter its connection details and **Test connection**. You
-   can't go on until the test passes. Filesystem needs nothing. Roon can only
+   can't go on until the test passes. For Plex and Jellyfin, type the server's
+   URL and press **Connect Plex…** or **Connect with Quick Connect…**, as on
+   the card ([Plex](providers/plex.md#connecting),
+   [Jellyfin](providers/jellyfin.md#quick-connect)); once you approve, the
+   test runs by itself. **Cancel** undoes a connection made here, and drops a
+   request you haven't approved yet. A token or API key stored earlier for
+   that provider is replaced as soon as you connect, and doesn't come back if
+   you cancel. Pasting a token or an API key
+   is still offered. Filesystem needs nothing. Roon can only
    be checked as reachable at this point: after the switch, approve Trobar in
    Roon (Settings → Extensions).
 3. **Review and confirm**: what the switch does, counted on your server at
@@ -128,6 +162,11 @@ Three keys live in different sections:
   server's address.
 - **Default Last.fm API key** (**Listening → Listening history**) — used for suggestions and listening stats for any
   user who hasn't set a personal key in their own profile.
+
+Since 1 December 2026, Last.fm answers a key only when its owner has a Last.fm
+Pro subscription, and that holds for both Last.fm keys here. See
+[Suggestions](using/suggestions.md#lastfm-keys-need-lastfm-pro) for what
+members see when Last.fm refuses one.
 - **TheAudioDB API key** (**Library → Artist images**) — when set, artist pictures are fetched
   from [TheAudioDB](https://www.theaudiodb.com) (whose API terms are written for
   exactly this use) instead of the active provider, with the provider and an
@@ -172,17 +211,26 @@ authenticate against:
   fourth, `playlists.write`, is optional: enable it there first, then tick
   **My Tidal app has playlists.write enabled**.
 - **[Spotify](providers/spotify.md)** — client ID/secret (**validation
-  pending**; Dev-Mode Premium + 5-user limits apply).
+  pending**; Personal tier: 5 users, and the app's owner needs Premium).
 
 Each household member then connects their own account from **Profile → Streaming
 accounts**.
 
 ### Playlists
 
-- **Playlist track matching**: an optional AcoustID API key. With it, each
-  track's fingerprint is also sent to acoustid.org, and MusicBrainz is asked,
-  to recover an ISRC for poorly tagged tracks, which playlist entries can then
-  match on. Without it nothing here goes to the internet.
+- **Playlist track matching**: an optional AcoustID application key, and the
+  AcoustID user key that goes with it. With them, each track's fingerprint is
+  also sent to acoustid.org, and MusicBrainz is asked, to recover an ISRC for
+  poorly tagged tracks, which playlist entries can then match on. Without an
+  application key nothing here goes to the internet.
+
+  From 1 January 2027 AcoustID refuses a lookup that carries no user key. The
+  user key is the one shown on your API key page once you sign in at
+  acoustid.org. While the application key is set without a user key, the
+  Playlists section shows a warning. If AcoustID refuses a key, the
+  fingerprint job fails with the reason in the job list, and the tracks it did
+  not get to stay unchecked: they are looked up after the next scan, once the
+  key is fixed.
 - **Playlist mirroring**: the targets a playlist can be mirrored to (an
   `.m3u` output folder, and Subsonic, Jellyfin, Emby and Plex servers; Music
   Assistant mirrors through its own card's connection). Each user
@@ -195,8 +243,10 @@ accounts**.
 
 #### Listening history sources
 
-Suggestions (top-played / recently-played) read from Last.fm, ListenBrainz
-and/or Maloja. Each person can also choose to send their devices' plays to their
+Suggestions (top-played / recently-played) read from Last.fm, ListenBrainz,
+Maloja and/or Koito; [which source does what](using/suggestions.md#which-listening-history-source-does-what)
+compares all four, Koito included, and
+[Moving off Last.fm](using/suggestions.md#moving-off-lastfm) covers leaving it. Each person can also choose to send their devices' plays to their
 own Maloja, ListenBrainz or Last.fm, off until they turn it on. Maloja is
 set per user, on their Profile (see [Suggestions](using/suggestions.md#maloja)),
 so any user can point the server at an address on your LAN; loopback,
@@ -216,6 +266,23 @@ them at a self-hosted alternative instead, live, no restart:
 Leave either blank to use the default (the real service, or the
 `LASTFM_API_BASE` / `LISTENBRAINZ_API_BASE` env var if set). See
 [Suggestions](using/suggestions.md).
+
+#### Similar artists
+
+An artist page lists similar artists that are in the library. Two switches,
+both off by default:
+
+- **Ask ListenBrainz for similar artists** — when someone opens an artist's
+  page, Trobar sends that artist's MusicBrainz id to ListenBrainz's labs
+  service and keeps the answer for five minutes. Off, similar artists come from
+  Last.fm only, where a working key exists. The labs service is
+  `https://labs.api.listenbrainz.org` (`LISTENBRAINZ_LABS_API_BASE` to change
+  it); the ListenBrainz API base URL above doesn't apply to it.
+- **Look up artists' MusicBrainz ids on musicbrainz.org** — only while the
+  first is on. For an artist whose tags carry no MusicBrainz id, Trobar
+  searches musicbrainz.org once, with the artist's name and one of its track
+  titles, at most one request a second, and remembers the answer, found or
+  not. Off, those artists show no similar artists from ListenBrainz.
 
 ### Devices
 

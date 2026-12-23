@@ -6,7 +6,11 @@
 #
 # Minimum setup:
 #   cp .env.example .env    # set MUSIC_VOLUME, ADMIN_USERNAME at least
-#   docker compose up -d --build
+#   docker compose pull && docker compose up -d
+#
+# That runs the published image. To build from this checkout instead, swap
+# `image:` for the commented `build: .` below and use
+# `docker compose up -d --build`.
 #
 # Run it behind your own TLS-terminating reverse proxy — do not expose
 # port 5000 to the internet directly (see the docs site — Operations →
@@ -14,7 +18,11 @@
 
 services:
   trobar:
-    build: .
+    # Signed, with a build provenance attestation: docs/project/releases.md
+    # says how to verify it. Pin a release (X.Y.Z or X.Y) rather than latest
+    # to upgrade only when you choose.
+    image: ghcr.io/missing-foss/trobar-server:latest
+    # build: .
     container_name: trobar
     restart: unless-stopped
     environment:

@@ -144,7 +144,7 @@ what an admin session already sees):
 | `artist_images` | string or `null` | `null` means off. Otherwise `"small"` or `"full"`. |
 | `unknown_track_count` | integer or `null` | `null` ≠ `0` — see below. |
 | `autofit` | object | Shape depends on `enabled` — see below. |
-| `sync_status` | object | `{"pending_count": integer, "last_synced_at": string or null}`. |
+| `sync_status` | object | `{"pending_count": integer, "last_synced_at": string or null}`. `pending_count` is the tracks still queued for download. `last_synced_at` is the last time the device itself confirmed something: a track it copied or deleted, or a sync that finished. A selection change on the server doesn't move it. |
 
 Timestamps are the server's own format — SQLite's `datetime('now')`, i.e.
 `YYYY-MM-DD HH:MM:SS`, always UTC but without a `T` separator or an
@@ -325,9 +325,8 @@ user), a member's linked Tidal or Spotify account, and each public link.
 Each finished sync records whether each source answered; a cancelled one
 records nothing. A source **alerts** once it has failed 3 runs in a row and
 has been failing for at least 12 hours, so one bad night alerts nobody, and
-its first success clears it. Admins see the alerting ones in the web UI's
-header, and every source in **Administration → Configuration → Library →
-Source health**. Instance-wide, like [Mirror health](#mirror-health):
+its first success clears it. Admins see the alerting ones among their
+notifications in the web UI, and every source in **Status → Health → Source health**. Instance-wide, like [Mirror health](#mirror-health):
 
 | Field | Type | Notes |
 |---|---|---|

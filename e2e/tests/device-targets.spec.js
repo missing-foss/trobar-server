@@ -10,12 +10,24 @@ const { trackFetches, settled } = require("../support/settle");
 // size minimum): the row's Edit, Re-pair, Delete and the rest were 20px. A
 // checkbox inside its <label> counts the label, which is what takes the click.
 // Adds one device, like accessibility.spec.js's devices scan; nothing here
-// counts devices.
+// counts devices. The device reports one file the library doesn't have, so
+// its card shows "1 on device, not in library": that button exists only in
+// this state, which this spec makes itself rather than relying on whatever
+// another spec running alongside has left on the server.
 
 test("every control in a device card is at least 24px tall", async ({ page }) => {
   await trackFetches(page);
   await page.goto("/#/home");
-  await page.request.post("/api/devices", { data: { name: "target-size-device" } });
+  const created = await page.request.post("/api/devices", { data: { name: "target-size-device" } });
+  expect(created.ok()).toBeTruthy();
+  const device = await created.json();
+  // A playlist made on the card whose only entry matches nothing: one
+  // unknown track for this device.
+  const uploaded = await page.request.post("/api/device/playlists", {
+    headers: { Authorization: `Bearer ${device.token}` },
+    data: { playlists: [{ path: "Playlists/Target size.m3u", entries: ["Side Loaded/Live/01 - Encore.mp3"] }] },
+  });
+  expect((await uploaded.json()).unknown).toBe(1);
   await page.evaluate(async () => {
     const d = window.Alpine.$data(document.querySelector("[x-data]"));
     d.goToTab("devices");
@@ -37,5 +49,9 @@ test("every control in a device card is at least 24px tall", async ({ page }) =>
       })
       .filter((x) => x.h < 24);
   });
+  // The state this spec is for: its own card shows the unknown-track button.
+  expect(await page.evaluate(() => [...document.querySelectorAll("main button")]
+    .some((e) => e.getClientRects().length > 0 && /not in library/.test(e.textContent)))).toBe(true);
   expect(small).toEqual([]);
+  expect((await page.request.delete(`/api/devices/${device.id}`)).ok()).toBeTruthy();
 });

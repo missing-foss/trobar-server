@@ -5,12 +5,12 @@
 // @ts-check
 const { test, expect } = require("@playwright/test");
 
-// Administration › Background jobs says so when the jobs API fails, whether
+// Status › Background tasks says so when the jobs API fails, whether
 // the first load fails or a later refresh does, and throws nothing doing it.
 
 async function openJobs(page) {
-  await page.goto("/#/admin");
-  await page.getByRole("button", { name: "Background jobs" }).click();
+  await page.goto("/#/status");
+  await page.getByRole("button", { name: /^Background tasks/ }).click();
 }
 
 test.describe("Background jobs panel errors", () => {

@@ -115,15 +115,17 @@ boundary**, not encryption:
 - **The exception:** the Maloja API key, ListenBrainz user token and Last.fm
   session used to send someone's plays, the install's Last.fm shared secret, and
   each person's Tidal refresh token (a credential to that person's own Tidal
-  account, which playlist sharing can write to) can write to accounts, so they
+  account, which playlist sharing can write to) can write to accounts, and each
+  person's Spotify refresh token reads that person's private playlists, so they
   are encrypted with AES-256-GCM. The key is a separate file, `credential_key` in `DATA_DIR`, or
   wherever `TROBAR_CREDENTIAL_KEY_FILE` points. That protects a leaked database
   or snapshot. It protects against someone who can read all of `DATA_DIR` only
   if the key is kept elsewhere. While a key file exists but can't be used
-  (damaged, or unreadable), linking Tidal is refused and stores nothing, as for
-  Last.fm. A token Tidal renews during a sync is stored unencrypted instead,
-  because Tidal has already replaced the old one and refusing would unlink the
-  person; the next start with a usable key encrypts it.
+  (damaged, or unreadable), linking Tidal or Spotify is refused and stores
+  nothing, as for Last.fm. A token Tidal or Spotify renews during a sync is
+  stored unencrypted instead, because the provider has already replaced the old
+  one and refusing would unlink the person; the next start with a usable key
+  encrypts it.
 - **You should:** treat `DATA_DIR` like a password store — keep it on a volume
   only the container's user can read, and **back it up encrypted**. Do not commit
  it or bake it into an image (the `Dockerfile` copies only `app/`, and

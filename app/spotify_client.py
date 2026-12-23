@@ -28,7 +28,8 @@ Endpoints (Spotify Web API v1, https://developer.spotify.com/documentation/web-a
 All list endpoints paginate by a `next` field carrying a full follow-up URL
 (offset/limit based), walked to the end here the same way tidal_client walks
 its cursor. Rate limits are 429 + Retry-After (seconds), handled by _auth_get's
-retry/backoff (mirrors #127).
+retry/backoff (mirrors #127), except a 429 saying the app's quota is spent,
+which is not retried.
 """
 
 import logging
@@ -74,8 +75,8 @@ def _auth_get(access_token: str, url: str) -> dict:
     so it can be fed straight back in.
 
     Retries on 429, 5xx, and connection errors with backoff (honoring
-    Retry-After) up to _RETRY_ATTEMPTS; other 4xx raise immediately (no point
-    retrying a 400/404). The final attempt's failure propagates to the caller."""
+    Retry-After) up to _RETRY_ATTEMPTS; other 4xx, and a 429 saying the quota
+    is spent, raise immediately (no point retrying them). The final attempt's failure propagates to the caller."""
     if url.startswith("/"):
         url = API_BASE + url
     headers = {"Authorization": f"Bearer {access_token}"}
@@ -88,6 +89,11 @@ def _auth_get(access_token: str, url: str) -> dict:
                 raise
             time.sleep(_retry_delay(attempt, None))
             continue
+        if resp.status_code == 429 and _quota_exceeded(resp):
+            # The app's quota is spent: retrying only spends calls that are
+            # refused too, so give up at once.
+            _log.warning("Spotify %s -> 429 QUOTA_EXCEEDED, not retried", url)
+            resp.raise_for_status()
         if resp.status_code == 429 or resp.status_code >= 500:
             if last:
                 resp.raise_for_status()  # give up — raises HTTPError
@@ -100,23 +106,52 @@ def _auth_get(access_token: str, url: str) -> dict:
     raise RuntimeError("unreachable")  # pragma: no cover
 
 
+QUOTA_EXCEEDED = "quota_exceeded"
+
+
+def _quota_exceeded(resp) -> bool:
+    """Whether a 429 says the app's quota is spent, rather than asking to slow
+    down: its JSON body carries "reason": "QUOTA_EXCEEDED". Spotify names
+    the field, not where it sits, so both the top level and the usual "error"
+    object are read. Any other body is an ordinary 429."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    error = body.get("error")
+    nested = error.get("reason") if isinstance(error, dict) else None
+    return "QUOTA_EXCEEDED" in (body.get("reason"), nested)
+
+
 def _error_reason(exc: Exception) -> str:
     """A distinguishable reason for the {"status": "error"} returns, so a
     caller/UI can tell a rate-limit from a not-found from a parse error."""
     if isinstance(exc, requests.HTTPError):
         status = getattr(exc.response, "status_code", None)
-        return "rate_limited" if status == 429 else f"http_{status}"
+        if status == 429:
+            return QUOTA_EXCEEDED if _quota_exceeded(exc.response) else "rate_limited"
+        return f"http_{status}"
     if isinstance(exc, requests.RequestException):
         return "network"
     return "parse_error"
 
 
 class SpotifyAuthError(Exception):
-    """Refresh token rejected (revoked at Spotify's end, expired, or the admin's
-    client_id/client_secret changed) — caller's cue to clear the stored
-    refresh_token and show the user "reconnect" rather than retry. Distinct from
-    SpotifyTransientError: this one means the credential itself is dead, that one
-    means "ask again later"."""
+    """Refresh token rejected (revoked at Spotify's end or expired: OAuth's
+    `invalid_grant`) — caller's cue to clear the stored refresh_token and show
+    the user "reconnect" rather than retry. Distinct from SpotifyTransientError:
+    this one means the credential itself is dead, that one means "ask again
+    later"."""
+
+
+class SpotifyAppAuthError(Exception):
+    """The token endpoint refused the app's own client_id/client_secret
+    (OAuth's `invalid_client`, or a 401), not the member's token: the admin's
+    credentials are wrong or were rotated at Spotify. Every member's token is
+    still good, and works again once the admin enters the right credentials, so
+    the caller keeps it."""
 
 
 class SpotifyTransientError(Exception):
@@ -125,10 +160,21 @@ class SpotifyTransientError(Exception):
     next sync."""
 
 
+def _oauth_error(resp) -> str | None:
+    """The `error` code of an OAuth error answer, or None if it has none."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    return error if isinstance(error, str) else None
+
+
 def refresh_access_token(client_id: str, client_secret: str, refresh_token: str) -> tuple[str, str]:
     """Returns (access_token, refresh_token) — the second may be a new value
     (Spotify's refresh grant can rotate it) or the same one handed in; callers
-    persist the returned value. Raises SpotifyAuthError on a rejected token,
+    persist the returned value. Raises SpotifyAppAuthError when the app's own
+    credentials are refused, SpotifyAuthError on a rejected token,
     SpotifyTransientError on anything else that went wrong making the call."""
     try:
         resp = requests.post(
@@ -138,6 +184,10 @@ def refresh_access_token(client_id: str, client_secret: str, refresh_token: str)
             timeout=_TIMEOUT,
         )
         if resp.status_code in (400, 401):
+            # RFC 6749 5.2: a failed client authentication is `invalid_client`,
+            # and may come as a 401; a dead token is `invalid_grant`.
+            if resp.status_code == 401 or _oauth_error(resp) == "invalid_client":
+                raise SpotifyAppAuthError(f"Spotify refused the app's credentials ({resp.status_code})")
             raise SpotifyAuthError(f"Spotify refresh token rejected ({resp.status_code})")
         resp.raise_for_status()
         body = resp.json()
@@ -166,11 +216,14 @@ def get_current_user(access_token: str) -> dict:
 
 
 def list_playlists(access_token: str) -> dict:
-    """{"status": "ok", "playlists": [{"id", "title"}, ...]} or an error dict —
-    the common shape every provider client returns (#75). Each row's `id` is
-    Spotify's stable playlist id (drives the composite key; two same-named
-    playlists coexist). Uses /me/playlists — the authed user's own + followed
-    playlists — walked to the end via the `next` URL."""
+    """{"status": "ok", "playlists": [{"id", "title", "owner"}, ...]} or an
+    error dict — the common shape every provider client returns (#75). Each
+    row's `id` is Spotify's stable playlist id (drives the composite key; two
+    same-named playlists coexist). Uses /me/playlists — the authed user's own
+    + followed playlists — walked to the end via the `next` URL. `owner` is
+    the Spotify user id of whoever made it (None if not given): a playlist
+    whose owner is the linked account is the member's own, which they may
+    keep a copy of (spotify_keep.py)."""
     try:
         playlists = []
         seen_ids: set[str] = set()
@@ -182,7 +235,10 @@ def list_playlists(access_token: str) -> dict:
                 if not pid or not name or pid in seen_ids:
                     continue
                 seen_ids.add(pid)
-                playlists.append({"id": pid, "title": name})
+                owner = item.get("owner")
+                owner_id = owner.get("id") if isinstance(owner, dict) else None
+                playlists.append({"id": pid, "title": name,
+                                  "owner": owner_id if isinstance(owner_id, str) and owner_id else None})
             nxt = body.get("next")
             if not nxt:
                 break

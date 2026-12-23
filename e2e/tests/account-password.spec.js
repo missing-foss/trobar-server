@@ -4,7 +4,8 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
+const { openProfileSections } = require("../support/profile");
+const AxeBuilder = require("../support/axe");
 
 // The password form on Profile → Account: the current password once the
 // account has one, a confirmation checked in the page, and the server's
@@ -15,6 +16,7 @@ const AxeBuilder = require("@axe-core/playwright").default;
 async function gotoAccount(page, hasPassword) {
   await page.goto("/#/profile");
   await page.waitForFunction(() => window.Alpine && !!window.Alpine.$data(document.querySelector("[x-data]")));
+  await openProfileSections(page);
   await page.evaluate((has) => {
     const d = window.Alpine.$data(document.querySelector("[x-data]"));
     d.goToTab("profile");

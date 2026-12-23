@@ -39,6 +39,26 @@ Automatic playlist sync**: an interval of 0 turns the schedule off, and
 unticking **Sync playlists after each library scan** (ticked by default)
 turns off the sync after a scan.
 
+## A playlist's page
+
+A playlist's name in the list opens its page; **Back to playlists** returns.
+The page shows:
+
+- **Where it comes from:** its source, its owner when that isn't you, and,
+  for a playlist another service keeps (Tidal, Plex and the like), that it
+  is read-only here because its content follows that service. Below, how
+  many of its tracks are in the library.
+- **Its actions:** the same as its Actions menu in the list, with the same
+  rules. **Edit** and **Download…** go back to the list and open there.
+- **Its tracks**, in order, with artist, album and length. A track that
+  isn't in the library is greyed and says **not in the library**.
+- **Where it syncs:** each device it is selected for that you can see, with
+  **on the device** or how many tracks are still to go. **Remove from this
+  device** is on the devices where the selection is yours; Trobar asks
+  first, saying how many tracks it deletes at the device's next sync. A
+  device where someone else selected it names them instead. **Add to a
+  device…** opens the usual device picker.
+
 ## Sorting the list
 
 **Sort**, in the Playlists toolbar, orders the list four ways:
@@ -49,9 +69,12 @@ turns off the sync after a scan.
   first. That is when Trobar first saw a playlist, not when it last changed at
   its source, which Trobar doesn't record. A playlist deleted at its source and
   imported again counts as new.
-- **Name (A–Z)**: alphabetical, ignoring case.
+- **Name**: alphabetical, A to Z, ignoring case.
 
-Playlists that tie are listed by name. Each browser remembers its own choice.
+The arrow beside **Sort** shows the direction: **↓** descending, **↑**
+ascending. Click it to reverse the order. Choosing a sort starts in the
+direction above. Playlists that tie are listed by name, A to Z, in either
+direction. Each browser remembers its own choice and direction.
 The phone app offers the same four orders.
 
 ## How they sync
@@ -71,6 +94,35 @@ in its unresolved tracks.
 `.m3u8` is UTF-8; Poweramp and most player apps read it directly. A few very old
 DAP firmwares only read legacy `.m3u` — see
 [Troubleshooting → Playlists on old players](../troubleshooting.md#playlists-on-old-players).
+
+### Players that want their own playlist format
+
+Some players list only playlists written in their own place and format. A
+Hidizs player, for one, reads `.m3u` files from a `playlist_data` folder on
+the card and doesn't show `.m3u8` files at the card root. For such a device,
+set its playlists to the player's format: on the **Devices** tab, **Edit** the
+device and choose **Playlists: Hidizs (playlist_data folder)**. Its card
+shows a **Hidizs playlists** badge from then on.
+
+- **The suggestion.** When the desktop app syncs a card that has a
+  `playlist_data` folder, the device's card on the Devices tab says **This
+  card is in a Hidizs player** and offers **Write playlists for the Hidizs**
+  or **Keep the standard format**. Nothing changes until you choose.
+- **Only the desktop app writes it.** The Android app, and desktop apps from
+  before this setting, keep writing the standard `.m3u8` at the root.
+- **Your own files are safe.** The player's format has no room for Trobar's
+  marker line, so the desktop app keeps a record on the card (in `.trobar/`)
+  of the playlist files it wrote. It replaces or removes such a file only
+  while it is still exactly what Trobar wrote. One you edit on the player
+  becomes yours: it isn't overwritten or removed. While that playlist is
+  still sent to the device, Trobar doesn't take your edited copy in; once it
+  is no longer sent, the file comes back like any playlist made on a device
+  (below). A file of yours that Trobar didn't write is never touched, even
+  under the same name.
+- **Going back.** Choose **Playlists: standard (.m3u8 at the card root)**:
+  on the next sync the desktop app removes the files it wrote in
+  `playlist_data` (those you haven't edited) and writes the `.m3u8` files
+  again.
 
 ## Playlists made on a device
 
@@ -111,19 +163,68 @@ backup and so it's visible everywhere.
 
 ## Rule playlists
 
-A rule playlist is filled from your library by a rule, not from a provider.
-**New rule playlist…** on the Playlists tab opens a dialog where you combine
-conditions on year, file type, lossless, when a track was added, artist, album
+A rule playlist is filled by a rule, not from a provider: from your library,
+or from your listening history (below). **New rule playlist…** on the
+Playlists tab opens a dialog. With **Fill from** set to **My library**, you
+combine conditions on year, file type, lossless, when a track was added, artist, album
 and length, with one level of "any of" or "all of" groups. Pick an order and,
 if you want one, a limit. The dialog shows how many tracks the rule would hold
 as you edit it.
 
-The playlist fills when you save it, and again on every playlist sync. Its
+The playlist fills when you save it, and again on every playlist sync (a
+history rule at most once a day). Its
 owner or an admin changes it with **Edit rule…** in its Actions menu; its
 tracks can't be edited by hand, because the next sync would undo that. Like a
 playlist made in Trobar, it starts private to you, and devices and mirrors treat
 it like any other playlist. The Shuffled order stays the same from one sync to
 the next.
+
+### From your listening history
+
+With **Fill from** set to **My listening history**, the playlist holds the
+tracks of your library that you played, counted by the listening history
+accounts on your **Profile**: Last.fm, ListenBrainz, Maloja or Koito (see
+[Suggestions](suggestions.md#reading-and-sending-listening-history)). Pick one
+of three rules and a period of 30 days, 90 days, 6 months or a year:
+
+- **Most played:** the tracks you played most in that period, most played
+  first.
+- **Forgotten favourites:** tracks you played before that period and not
+  once during it, the ones you played most first. With ListenBrainz,
+  "during" reads every listen of the period, and "before" is your all-time
+  top 1,000 as ListenBrainz last computed it, which can be some weeks old:
+  a track you first played since then isn't in it. With Last.fm, "before"
+  counts your 1,000 most played tracks, and "during" reads every play of the
+  period, so a track you played even once in it is never called forgotten.
+  When Last.fm or ListenBrainz has more plays in the period than Trobar
+  reads, about 200,000, the dialog says so and a saved playlist keeps its
+  tracks.
+- **Played lately, not yet on a device:** the tracks you played most in that
+  period, left out when something else already puts them on the device you
+  pick, one of your own: an album, an artist or another playlist selected
+  for it. Select this playlist for the same device and what you have been
+  playing elsewhere arrives on it. A track this playlist put there stays
+  while it is in the period. Once it isn't, it leaves the playlist, and the
+  device too unless something else still puts it there. Without a device of
+  your own the choice is greyed out; if the device is removed, the playlist
+  keeps its tracks and editing it asks for another.
+
+The history is always the playlist owner's, whoever edits the rule. When you
+have more than one account, a track counts once, with the highest of its
+counts, never their sum. Tracks that aren't in your library are left out, and
+the limit keeps the most played. Maloja and Koito count exactly the days of
+the period, and so does ListenBrainz, counted from your listens of those
+days. For **Most played** and **Played lately**, Last.fm answers with its own
+month, three months, six months or year, and counts only your 1,000 most
+played tracks of it; with ListenBrainz, the 1,000 most played of the period
+count too.
+
+Without any listening history account, the dialog points you to your Profile
+and the playlist can't be saved. It fills when you save it and is refilled at
+most once a day after that. If a service doesn't answer, the playlist keeps
+the tracks it had until the next refill that works. If Last.fm refuses the
+API key, the dialog says whose key it was, greys out the rules and can't
+save until that is fixed; a saved playlist keeps its tracks.
 
 ## Ownership & sharing
 
@@ -131,7 +232,11 @@ A playlist has an owner — and a sharing toggle — when it arrives through
 something personal to one household member: **your own personally-linked
 streaming account** (Tidal or Spotify), or a Trobar user an admin has mapped
 to their own account on the active provider (Roon profile, or a Jellyfin/Emby
-login — Administration > Configuration). Everything else — the household's
+login — Administration > Configuration), or your own account on the
+household's [Jellyfin](../providers/jellyfin.md#members-own-playlists),
+[Plex](../providers/plex.md#members-own-playlists) or
+[Navidrome](../providers/subsonic.md#members-own-playlists-navidrome), given on
+Profile. Everything else — the household's
 single configured provider account's own listing, and anything discovered
 from the filesystem — has no owner and is always visible to the whole
 household; there's no toggle to show for it.
@@ -205,6 +310,14 @@ each updated on every playlist sync: as more of the
 playlist's tracks show up in your library, the mirror grows to include them,
 always listing exactly the currently-resolved subset in the original order.
 Enabling one has no effect on the others — mirror to any combination.
+
+One exception: a playlist from a linked **Spotify** account can be mirrored
+only if that account made it. Spotify's terms allow copying only your own
+playlists to another service, so a playlist you follow there, or one
+someone else made and shares with you, can't be mirrored, and the picker
+says so. A mirror of such a playlist that was already on is switched off at
+the next playlist sync and its copies are deleted; the bell tells the
+playlist's owner once.
 
 A single **"Mirror…"** button on the playlist row opens a picker listing
 only the sinks an admin has actually configured — nothing to pick from an

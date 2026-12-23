@@ -83,7 +83,7 @@ class ListenBrainzMostPlayedTests(unittest.TestCase):
             {"artist_name": "Boards of Canada", "release_group_name": "Geogaddi", "listen_count": 50},
         ]}}
         with mock.patch("requests.get", return_value=_mock_response(body)):
-            result = _answered(listenbrainz.most_played("alice"))
+            result = _answered(listenbrainz.most_played("alice", "all_time"))
         self.assertEqual(result, [
             {"artist": "Boards of Canada", "album": "Geogaddi", "playcount": 50, "image_url": None},
         ])
@@ -94,7 +94,7 @@ class ListenBrainzMostPlayedTests(unittest.TestCase):
             {"artist_name": "Real Artist", "release_group_name": "Real Album", "listen_count": 10},
         ]}}
         with mock.patch("requests.get", return_value=_mock_response(body)):
-            result = _answered(listenbrainz.most_played("alice"))
+            result = _answered(listenbrainz.most_played("alice", "all_time"))
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["album"], "Real Album")
 

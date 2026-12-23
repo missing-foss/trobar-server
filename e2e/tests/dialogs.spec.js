@@ -5,7 +5,7 @@
 // @ts-check
 const { test, expect } = require("@playwright/test");
 const { trackFetches, settled } = require("../support/settle");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // The modals share one behaviour, x-dialog in index.html: each is a named
 // dialog, takes focus when it opens, keeps Tab inside, closes on Escape and

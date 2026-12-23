@@ -6,9 +6,10 @@
 const { test, expect } = require("@playwright/test");
 const { trackFetches, settled } = require("../support/settle");
 
-// The header's count of Tidal playlist invitations waiting for the signed-in
-// user: on the avatar button, and on the avatar menu's Profile item, which
-// then opens the Profile at "Tidal playlists shared with you". The e2e server
+// The count of Tidal playlist invitations waiting for the signed-in user, on
+// the avatar menu's Profile item, which then opens the Profile at "Tidal
+// playlists shared with you". The avatar itself carries no count: the bell
+// counts invitations with the other notifications. The e2e server
 // has no Tidal, so /api/tidal-shares is answered here; left alone, the real
 // server says 404 (sharing off), which every install starts with.
 
@@ -42,10 +43,21 @@ async function open(page, hash = "/#/home") {
   await settled(page);
 }
 
-const badge = (page) => page.locator("[data-invite-badge]");
 const avatar = (page) => page.locator("[data-avatar-button]");
+const menuCount = (page) => page.locator("[data-invite-menu-count]");
 
-test("sharing off: no badge, and the 404 raises no error", async ({ page }) => {
+/** The menu's count, read by opening the menu and closing it again. */
+async function countInMenu(page) {
+  await avatar(page).click();
+  const visible = await menuCount(page).isVisible();
+  const text = visible ? await menuCount(page).textContent() : null;
+  await page.keyboard.press("Escape");
+  await avatar(page).click();  // closes it, whatever Escape did
+  await expect(page.locator("[data-menu-status]")).toBeHidden();
+  return text;
+}
+
+test("sharing off: no count, and the 404 raises no error", async ({ page }) => {
   const errors = [];
   page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
   page.on("pageerror", (e) => errors.push(String(e)));
@@ -53,7 +65,7 @@ test("sharing off: no badge, and the 404 raises no error", async ({ page }) => {
   await page.exposeFunction("recordToast", (t) => toasts.push(t));
   await page.addInitScript(() => window.addEventListener("trobar-toast", (e) => window.recordToast(e.detail)));
   await open(page);
-  await expect(badge(page)).toBeHidden();
+  expect(await countInMenu(page)).toBeNull();
   await expect(avatar(page)).toHaveAttribute("aria-label", "Profile");
   expect(toasts).toEqual([]);
   // Chromium itself logs any 404 response as "Failed to load resource";
@@ -69,50 +81,37 @@ test("a pending invitation shows its count, and only invitations to me count", a
     outgoing: [share({ id: 5, owner: me, recipient: { id: 2, username: "lea" } })],
   });
   await open(page);
-  await expect(badge(page)).toHaveText("2");
-  await expect(avatar(page)).toHaveAttribute("aria-label", "Profile, 2 invitations");
+  // The avatar has no count of its own, nor says one.
+  await expect(avatar(page).locator("span")).toHaveCount(0);
+  await expect(avatar(page)).toHaveAttribute("aria-label", "Profile");
   await avatar(page).click();
-  await expect(page.locator("[data-invite-menu-count]")).toHaveText("2");
+  await expect(menuCount(page)).toHaveText("2");
 });
 
-test("accepting clears the badge without a reload", async ({ page }) => {
+test("accepting clears the count without a reload", async ({ page }) => {
   await fakeShares(page, { incoming: [share({ id: 1 })], outgoing: [] });
   await open(page);
-  await expect(badge(page)).toHaveText("1");
-  await expect(avatar(page)).toHaveAttribute("aria-label", "Profile, 1 invitation");
   // The menu's Profile item opens the Profile at the invitations.
   await avatar(page).click();
+  await expect(menuCount(page)).toHaveText("1");
   await page.getByRole("button", { name: /^Profile/ }).filter({ has: page.locator("[data-invite-menu-count]") }).click();
   const incoming = page.locator("[data-tidal-shares-incoming]");
   await expect(incoming).toBeInViewport();
   await incoming.getByRole("button", { name: "Accept" }).click();
-  await expect(badge(page)).toBeHidden();
-  await expect(avatar(page)).toHaveAttribute("aria-label", "Profile");
-});
-
-test("the badge fits the narrow header", async ({ page }) => {
-  await page.setViewportSize({ width: 360, height: 740 });
-  await fakeShares(page, { incoming: [share({ id: 1 })], outgoing: [] });
-  await open(page);
-  await expect(badge(page)).toBeVisible();
-  const b = await badge(page).boundingBox();
-  const a = await avatar(page).boundingBox();
-  expect(b && a).toBeTruthy();
-  // On the avatar's corner and inside the viewport.
-  expect(b.x + b.width).toBeLessThanOrEqual(360);
-  expect(Math.abs((b.x + b.width) - (a.x + a.width))).toBeLessThan(12);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  await expect(incoming.getByRole("button", { name: "Accept" })).toHaveCount(0);
+  expect(await countInMenu(page)).toBeNull();
 });
 
 test("coming back to the tab re-reads the invitations", async ({ page }) => {
   const state = { incoming: [], outgoing: [] };
   await fakeShares(page, state);
   await open(page);
-  await expect(badge(page)).toBeHidden();
+  expect(await countInMenu(page)).toBeNull();
   state.incoming.push(share({ id: 7 }));
   // Headless pages report "visible"; the listener only needs the event.
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await expect(badge(page)).toHaveText("1");
+  await settled(page);
+  expect(await countInMenu(page)).toBe("1");
 });
 
 /** Requests for the share list, made after this is called. */
@@ -144,6 +143,7 @@ test("the 20 s tick re-reads the invitations once sharing is on", async ({ page 
   const atLoad = seen.n;
   state.incoming.push(share({ id: 8 }));
   await page.clock.runFor(21_000);
-  await expect(badge(page)).toHaveText("1");
+  await settled(page);
+  expect(await countInMenu(page)).toBe("1");
   expect(seen.n).toBeGreaterThan(atLoad);
 });

@@ -28,6 +28,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import credential_store
 import db
 import jobs
 import playlist_sync
@@ -46,6 +47,9 @@ def _make_conn() -> sqlite3.Connection:
     db._run_migrations(conn)
     db._run_migration_step(conn, db._migrate_playlists_composite_key)  # #75 composite unique indexes
     db._run_migration_step(conn, db._migrate_subsonic_owners)  # Navidrome owners
+    db._run_migration_step(conn, db._migrate_device_own_files)
+    db._run_migration_step(conn, db._migrate_devices_player_profile)
+    db._run_migration_step(conn, db._migrate_tracks_disc_total)
     return conn
 
 
@@ -1584,6 +1588,8 @@ class TidalPerOwnerCleanupTests(unittest.TestCase):
         conn = db.get_conn()
         try:
             self.assertIsNone(conn.execute("SELECT tidal_scopes FROM users WHERE id = ?", (alice,)).fetchone()[0])
+            self.assertIsNotNone(conn.execute("SELECT tidal_link_rejected_at FROM users WHERE id = ?",
+                                              (alice,)).fetchone()[0], "the refusal is remembered")
         finally:
             conn.close()
 
@@ -2110,6 +2116,89 @@ class SpotifyPerOwnerCleanupTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def _link_alice_and_bob(self):
+        conn = db.get_conn()
+        alice = _make_user(conn, "alice")
+        bob = _make_user(conn, "bob")
+        for uid, name in ((alice, "alice"), (bob, "bob")):
+            conn.execute("UPDATE users SET spotify_refresh_token=?, spotify_user_id=? WHERE id=?",
+                         (f"{name}-rt", f"{name}-sp", uid))
+        rows = {name: self._seed_row(conn, f"{name} kept", f"{name}-kept", uid)
+                for uid, name in ((alice, "alice"), (bob, "bob"))}
+        conn.commit()
+        conn.close()
+        return alice, bob, rows
+
+    def _run_spotify(self, listing, tracks):
+        """One sync with Spotify answering `listing(access_token)` and
+        `tracks(source_playlist_id)`; returns the result and the three mocks."""
+        from unittest import mock
+
+        with mock.patch.object(spotify_client, "refresh_access_token",
+                               side_effect=lambda cid, csec, rt: (rt + "-at", rt)) as refresh, \
+                mock.patch.object(spotify_client, "list_playlists", side_effect=listing) as listed, \
+                mock.patch.object(spotify_client, "get_playlist_tracks",
+                                  side_effect=lambda title, pid=None, **k: tracks(pid)) as fetched:
+            result = playlist_sync.sync_playlists(_FullStubProvider([], []), "subsonic")
+        return result, refresh, listed, fetched
+
+    def _rows_left(self, rows):
+        conn = db.get_conn()
+        try:
+            return {name: conn.execute("SELECT 1 FROM playlists WHERE id=?", (rid,)).fetchone() is not None
+                    for name, rid in rows.items()}
+        finally:
+            conn.close()
+
+    def test_a_spent_quota_on_a_listing_asks_spotify_nothing_more(self):
+        alice, bob, rows = self._link_alice_and_bob()
+        quota = {"status": "error", "reason": spotify_client.QUOTA_EXCEEDED}
+        result, refresh, listed, fetched = self._run_spotify(lambda at: quota, lambda pid: None)
+        # The first member's listing hears the quota is spent: the second is
+        # not even refreshed, as the quota is the app's, not the member's.
+        self.assertEqual(refresh.call_count, 1)
+        self.assertEqual(listed.call_count, 1)
+        fetched.assert_not_called()
+        self.assertEqual(sorted((f["user_id"], f["reason"]) for f in result["source_failures"]),
+                         [(alice, "quota_exceeded"), (bob, "quota_exceeded")])
+        self.assertEqual(self._rows_left(rows), {"alice": True, "bob": True})
+
+    def test_a_quota_spent_mid_listing_stops_the_rest_and_keeps_the_rows(self):
+        alice, bob, rows = self._link_alice_and_bob()
+        # A row for a playlist listed after the one that spends the quota: it
+        # is never fetched, and must still count as listed, so it stays.
+        conn = db.get_conn()
+        rows["three"] = self._seed_row(conn, "Three", "p3", alice)
+        conn.commit()
+        conn.close()
+        listing = {"status": "ok", "playlists": [
+            {"id": "alice-kept", "title": "alice kept"}, {"id": "p2", "title": "Two"},
+            {"id": "p3", "title": "Three"}]}
+        answers = {"alice-kept": {"status": "ok", "tracks": []},
+                   "p2": {"status": "error", "reason": spotify_client.QUOTA_EXCEEDED}}
+        result, refresh, listed, fetched = self._run_spotify(
+            lambda at: listing, lambda pid: answers.get(pid, {"status": "ok", "tracks": []}))
+        self.assertEqual([c.args[1] for c in fetched.call_args_list], ["alice-kept", "p2"])
+        self.assertEqual(refresh.call_count, 1)   # bob is not asked about
+        self.assertEqual(listed.call_count, 1)
+        reasons: dict[int, str] = {}
+        for f in result["source_failures"]:
+            reasons.setdefault(f["user_id"], f["reason"])
+        self.assertEqual(reasons, {alice: "quota_exceeded", bob: "quota_exceeded"})
+        self.assertEqual(self._rows_left(rows), {"alice": True, "bob": True, "three": True})
+
+    def test_an_ordinary_rate_limit_still_lets_the_next_member_sync(self):
+        alice, bob, rows = self._link_alice_and_bob()
+        result, refresh, listed, fetched = self._run_spotify(
+            lambda at: ({"status": "error", "reason": "rate_limited"} if at == "alice-rt-at"
+                        else {"status": "ok", "playlists": []}),
+            lambda pid: None)
+        self.assertEqual(refresh.call_count, 2)
+        self.assertEqual([(f["user_id"], f["reason"]) for f in result["source_failures"]],
+                         [(alice, "rate_limited")])
+        # bob listed nothing, so his kept row went; alice's failed and stayed.
+        self.assertEqual(self._rows_left(rows), {"alice": True, "bob": False})
+
     def test_auth_revocation_clears_the_link_and_protects_rows(self):
         from unittest import mock
 
@@ -2133,6 +2222,8 @@ class SpotifyPerOwnerCleanupTests(unittest.TestCase):
             self.assertIsNotNone(conn.execute("SELECT 1 FROM playlists WHERE id=?", (alice_old,)).fetchone())
             self.assertIsNone(conn.execute(
                 "SELECT spotify_refresh_token FROM users WHERE id=?", (alice,)).fetchone()[0])
+            self.assertIsNotNone(conn.execute(
+                "SELECT spotify_link_rejected_at FROM users WHERE id=?", (alice,)).fetchone()[0])
         finally:
             conn.close()
 
@@ -2420,6 +2511,228 @@ class PerUserProviderMappingTests(unittest.TestCase):
         with mock.patch.object(playlist_sync.jellyfin_client, "list_playlists", side_effect=_list_playlists):
             result = playlist_sync.sync_playlists(playlist_sync.jellyfin_client, "jellyfin")  # must not raise
         self.assertEqual(result["status"], "ok")
+
+    def _two_syncs(self, client, provider_id: str, column: str) -> tuple[list, list]:
+        """Alice and Bob are mapped members with one playlist each. In the
+        second sync Alice's own listing fails and Bob's no longer lists his
+        playlist. Returns the rows for each title after each sync."""
+        self._make_user("alice", **{column: "m-alice"})
+        self._make_user("bob", **{column: "m-bob"})
+        second = {"on": False}
+
+        def _list_playlists(user_id=None):
+            if user_id == "m-alice":
+                if second["on"]:
+                    return {"status": "error", "reason": "unreachable"}
+                return {"status": "ok", "playlists": [{"id": "pa", "title": "Alice Mix"}]}
+            if user_id == "m-bob":
+                if second["on"]:
+                    return {"status": "ok", "playlists": []}
+                return {"status": "ok", "playlists": [{"id": "pb", "title": "Bob Mix"}]}
+            return {"status": "ok", "playlists": []}  # the household listing
+
+        def _get_tracks(title, source_playlist_id=None, user_id=None):
+            return {"status": "ok", "playlist": title, "tracks": []}
+
+        def _rows():
+            return [self.conn.execute("SELECT id FROM playlists WHERE title = ?", (t,)).fetchall()
+                    for t in ("Alice Mix", "Bob Mix")]
+
+        with mock.patch.object(client, "list_playlists", side_effect=_list_playlists), \
+             mock.patch.object(client, "get_playlist_tracks", side_effect=_get_tracks):
+            playlist_sync.sync_playlists(client, provider_id)
+            after_first = _rows()
+            second["on"] = True
+            playlist_sync.sync_playlists(client, provider_id)
+            after_second = _rows()
+        return after_first, after_second
+
+    def _assert_failed_member_keeps_rows(self, client, provider_id: str, column: str):
+        (alice1, bob1), (alice2, bob2) = self._two_syncs(client, provider_id, column)
+        self.assertEqual(len(alice1), 1)
+        self.assertEqual(len(bob1), 1)
+        # A member whose own listing failed keeps their playlist, as the
+        # same row, so any device selection holding it is untouched.
+        self.assertEqual([r["id"] for r in alice2], [alice1[0]["id"]])
+        # A member whose listing worked and no longer has the playlist
+        # still loses it in the same sync.
+        self.assertEqual(bob2, [])
+
+    def test_a_jellyfin_member_whose_listing_fails_keeps_their_playlists(self):
+        self._assert_failed_member_keeps_rows(playlist_sync.jellyfin_client, "jellyfin", "jellyfin_user_id")
+
+    def test_an_emby_member_whose_listing_fails_keeps_their_playlists(self):
+        self._assert_failed_member_keeps_rows(playlist_sync.emby_client, "emby", "emby_user_id")
+
+    def test_connected_by_quick_connect_members_are_not_listed_and_keep_their_playlists(self):
+        """The source reads as one Jellyfin user (jellyfin_link.py): members'
+        own listings wait for an API key, their rows stay, and nothing is
+        reported as failing."""
+        client = playlist_sync.jellyfin_client
+        self._make_user("alice", jellyfin_user_id="m-alice")
+        asked = []
+
+        def _list_playlists(user_id=None):
+            asked.append(user_id)
+            if user_id == "m-alice":
+                return {"status": "ok", "playlists": [{"id": "pa", "title": "Alice Mix"}]}
+            return {"status": "ok", "playlists": []}
+
+        def _get_tracks(title, source_playlist_id=None, user_id=None):
+            return {"status": "ok", "playlist": title, "tracks": []}
+
+        linked = {"on": False}
+        with mock.patch.object(client, "list_playlists", side_effect=_list_playlists), \
+             mock.patch.object(client, "get_playlist_tracks", side_effect=_get_tracks), \
+             mock.patch.object(playlist_sync.jellyfin_link, "is_linked", side_effect=lambda conn: linked["on"]), \
+             mock.patch.object(playlist_sync.source_health, "record") as record:
+            playlist_sync.sync_playlists(client, "jellyfin")
+            before = self.conn.execute("SELECT id FROM playlists WHERE title = 'Alice Mix'").fetchall()
+            linked["on"] = True
+            asked.clear()
+            record.reset_mock()
+            playlist_sync.sync_playlists(client, "jellyfin")
+        after = self.conn.execute("SELECT id FROM playlists WHERE title = 'Alice Mix'").fetchall()
+        self.assertEqual(len(before), 1)
+        self.assertEqual([r["id"] for r in after], [before[0]["id"]])
+        self.assertEqual(asked, [None])
+        self.assertTrue(record.called)
+        outcomes = [o for call in record.call_args_list for o in call.args[-1]]
+        self.assertFalse([o for o in outcomes if not o.get("ok")], outcomes)
+
+
+class PlexMemberSyncTests(unittest.TestCase):
+    """Members' own Plex accounts (plex_member.py): each connected member's
+    playlists, read with their own key, are theirs; the household pass
+    keeps what the library's account lists; a member whose playlists
+    weren't read keeps them."""
+
+    conn: sqlite3.Connection
+    setUp = PerUserProviderMappingTests.setUp
+    tearDown = PerUserProviderMappingTests.tearDown
+
+    def _member(self, username, token="key", server="machine-living"):
+        user_id = self.conn.execute("INSERT INTO users (username) VALUES (?)", (username,)).lastrowid or 0
+        self.conn.execute(
+            "INSERT INTO plex_members (user_id, token, server_id, account_id) VALUES (?, ?, ?, ?)",
+            (user_id, credential_store.encrypt(token, user_id, "plex_member_token") if token else None, server,
+             f"uuid-{username}" if token else None))
+        self.conn.commit()
+        return user_id
+
+    def _sync(self, listings, here="machine-living", failing_tracks=()):
+        """listings: {member user id or None (household): listing};
+        failing_tracks: (member or None, playlist id) whose tracks error."""
+        calls: list[tuple] = []
+
+        def _list(member=None):
+            calls.append(("list", member))
+            return listings.get(member, {"status": "ok", "playlists": []})
+
+        def _tracks(title, source_playlist_id=None, member=None):
+            calls.append(("tracks", member, source_playlist_id))
+            if (member, source_playlist_id) in failing_tracks:
+                return {"status": "error", "reason": "timeout"}
+            return {"status": "ok", "playlist": title, "tracks": []}
+
+        db.set_config(self.conn, "provider", "plex")
+        db.set_config(self.conn, "plex_url", "http://plex.invalid:32400")
+        self.conn.commit()
+        with mock.patch.object(playlist_sync.plex_client, "list_playlists", side_effect=_list), \
+                mock.patch.object(playlist_sync.plex_client, "get_playlist_tracks", side_effect=_tracks), \
+                mock.patch.object(playlist_sync.plex_link, "server_at", return_value=here):
+            result = playlist_sync.sync_playlists(playlist_sync.plex_client, "plex")
+        self.assertEqual(result["status"], "ok")
+        return calls
+
+    def _owner(self, src_id):
+        row = self.conn.execute("SELECT owner_user_id, shared FROM playlists WHERE source_provider = 'plex' "
+                                "AND source_playlist_id = ?", (src_id,)).fetchone()
+        return row
+
+    @staticmethod
+    def _ok(*items):
+        return {"status": "ok", "playlists": [{"id": i, "title": f"List {i}"} for i in items]}
+
+    def test_a_members_own_playlist_is_theirs_and_private(self):
+        bob = self._member("bob")
+        calls = self._sync({None: self._ok("1"), bob: self._ok("7")})
+        self.assertIsNone(self._owner("1")["owner_user_id"])
+        self.assertEqual(self._owner("7")["owner_user_id"], bob)
+        self.assertEqual(self._owner("7")["shared"], 0)
+        self.assertIn(("tracks", bob, "7"), calls)
+
+    def test_one_the_household_account_also_lists_stays_the_households(self):
+        bob = self._member("bob")
+        calls = self._sync({None: self._ok("1"), bob: self._ok("1")})
+        self.assertIsNone(self._owner("1")["owner_user_id"])
+        self.assertNotIn(("tracks", bob, "1"), calls)
+
+    def test_a_household_playlist_whose_tracks_fail_stays_the_households(self):
+        # The member holds the library's own account, so both list "1".
+        bob = self._member("bob")
+        carol = self.conn.execute("INSERT INTO users (username) VALUES ('carol')").lastrowid
+        self._sync({None: self._ok("1"), bob: self._ok("1")})
+        pid = self.conn.execute("SELECT id FROM playlists WHERE source_playlist_id = '1'").fetchone()[0]
+        sel = self.conn.execute("INSERT INTO selections (type, target, created_by_user_id) VALUES ('playlist', ?, ?)",
+                                (str(pid), carol)).lastrowid
+        self.conn.commit()
+        calls = self._sync({None: self._ok("1"), bob: self._ok("1")}, failing_tracks={(None, "1")})
+        self.assertIn(("tracks", None, "1"), calls)
+        self.assertNotIn(("tracks", bob, "1"), calls)
+        self.assertIsNone(self._owner("1")["owner_user_id"])
+        self.assertIsNotNone(self.conn.execute("SELECT 1 FROM selections WHERE id = ?", (sel,)).fetchone())
+
+    def test_no_member_is_read_when_the_households_listing_fails(self):
+        bob = self._member("bob")
+        self._sync({None: self._ok("1"), bob: self._ok("7")})
+        calls = self._sync({None: {"status": "error", "reason": "timeout"}, bob: self._ok("1", "7")})
+        self.assertNotIn(("list", bob), calls)
+        self.assertIsNone(self._owner("1")["owner_user_id"])
+        self.assertEqual(self._owner("7")["owner_user_id"], bob)
+
+    def test_a_member_whose_listing_fails_keeps_their_playlists(self):
+        bob = self._member("bob")
+        self._sync({bob: self._ok("7")})
+        self._sync({bob: {"status": "error", "reason": "not_paired"}})
+        self.assertEqual(self._owner("7")["owner_user_id"], bob)
+
+    def test_an_ended_connection_keeps_the_playlists(self):
+        bob = self._member("bob")
+        self._sync({bob: self._ok("7")})
+        self.conn.execute("UPDATE plex_members SET token = NULL, outcome = 'ended' WHERE user_id = ?", (bob,))
+        self.conn.commit()
+        calls = self._sync({})
+        self.assertEqual(self._owner("7")["owner_user_id"], bob)
+        self.assertNotIn(("list", bob), calls)
+
+    def test_a_key_for_another_server_reads_nothing_and_keeps_the_playlists(self):
+        bob = self._member("bob")
+        self._sync({bob: self._ok("7")})
+        calls = self._sync({bob: self._ok("7")}, here="machine-elsewhere")
+        self.assertNotIn(("list", bob), calls)
+        self.assertEqual(self._owner("7")["owner_user_id"], bob)
+
+    def test_when_the_server_does_not_answer_no_member_is_read(self):
+        bob = self._member("bob")
+        calls = self._sync({bob: self._ok("7")}, here=None)
+        self.assertNotIn(("list", bob), calls)
+
+    def test_after_a_disconnect_the_playlists_leave_at_the_next_sync(self):
+        bob = self._member("bob")
+        self._sync({bob: self._ok("7")})
+        self.conn.execute("DELETE FROM plex_members WHERE user_id = ?", (bob,))
+        self.conn.commit()
+        self._sync({})
+        self.assertIsNone(self._owner("7"))
+
+    def test_members_are_not_read_for_another_provider(self):
+        self._member("bob")
+        with mock.patch.object(playlist_sync.roon_client, "list_playlists",
+                               return_value={"status": "ok", "playlists": []}), \
+                mock.patch.object(playlist_sync.plex_client, "list_playlists") as plex_list:
+            playlist_sync.sync_playlists(playlist_sync.roon_client, "roon")
+        plex_list.assert_not_called()
 
 
 class CancelSyncTests(unittest.TestCase):

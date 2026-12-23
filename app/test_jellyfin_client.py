@@ -346,6 +346,22 @@ class ActiveGetArtistImageTests(_ActiveJellyfinClientTestBase):
         # MediaBrowser scheme every other call here sends.
         self.assertEqual(get.call_args.kwargs["headers"], {"Authorization": 'MediaBrowser Token="key1"'})
 
+    def test_a_user_who_may_not_list_the_libraries_finds_music_among_their_views(self):
+        # Quick Connect reads as a user who is not an administrator:
+        # /Library/VirtualFolders answers 403, /Users/{id}/Views names the
+        # same library.
+        def server(method, url, **kwargs):
+            if url.endswith("/Library/VirtualFolders"):
+                return _resp(status_code=403)
+            if url.endswith("/Users/u1/Views"):
+                return _resp(body={"Items": [{"CollectionType": "movies", "Id": "lib0"},
+                                             {"CollectionType": "music", "Id": "lib1"}]})
+            self.assertEqual(kwargs["params"]["ParentId"], "lib1")
+            return _resp(body={"Items": [{"Name": "Artist A", "Id": "a1"}]})
+        with mock.patch("requests.request", side_effect=server):
+            self.assertEqual(jellyfin_client._get_artist_image_key_map(), {"Artist A": "a1"})
+        self.assertEqual(jellyfin_client._music_library_id, "lib1")
+
 
 class MirrorStatusTests(_JellyfinClientTestBase):
     def test_disconnected_when_unconfigured(self):

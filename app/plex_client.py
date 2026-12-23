@@ -51,6 +51,8 @@ import requests
 
 import db
 import matching
+import plex_link
+import plex_member
 import provider_config
 from mirror import MIRROR_SUFFIX
 
@@ -66,26 +68,59 @@ def _current_config() -> tuple[str, str]:
         return unsaved
     conn = db.get_conn()
     try:
-        url = db.get_config(conn, "plex_url") or ""
-        token = db.get_config(conn, "plex_token") or ""
-        return url, token
+        # The connected server's token, else a pasted one (plex_link.py).
+        return db.get_config(conn, "plex_url") or "", plex_link.token(conn)
     finally:
         conn.close()
 
 
-def _get(endpoint: str, token: str, url: str, params: dict | None = None):
+def _member_config(member: int) -> tuple[str, str]:
+    """The library's URL with a member's own key (plex_member.py)."""
+    conn = db.get_conn()
+    try:
+        return plex_member.source_url(conn), plex_member.token(conn, member) or ""
+    finally:
+        conn.close()
+
+
+def _member_refused(member: int, token: str) -> None:
+    conn = db.get_conn()
+    try:
+        if plex_member.token_refused(conn, member, token):
+            _log.warning("Plex refused a member's key: their connection has ended")
+    finally:
+        conn.close()
+
+
+def _get(endpoint: str, token: str, url: str, params: dict | None = None, member: int | None = None):
     """Low-level authenticated GET. Returns the parsed JSON body, or None if
     not configured or the request itself failed (network error, non-2xx,
-    unparseable body)."""
+    unparseable body). `member` says the token is that member's own key."""
     if not url or not token:
         return None
     headers = {"Accept": "application/json", "X-Plex-Token": token}
     try:
         resp = requests.get(f"{url.rstrip('/')}{endpoint}", headers=headers, params=params, timeout=10)
+        if resp.status_code == 401:
+            if member is None:
+                _refused(token)
+            else:
+                _member_refused(member, token)
         resp.raise_for_status()
         return resp.json() if resp.content else {}
     except (requests.RequestException, ValueError):
         return None
+
+
+def _refused(token: str, slot: "plex_link.Slot" = plex_link.SOURCE) -> None:
+    """A 401: when it was the connected token, refused by its own server,
+    the connection has ended (plex_link.token_refused)."""
+    conn = db.get_conn()
+    try:
+        if plex_link.token_refused(conn, token, slot):
+            _log.warning("Plex refused the connected token (%s): the connection has ended", slot.name)
+    finally:
+        conn.close()
 
 
 def ensure_started() -> None:
@@ -134,23 +169,25 @@ def reconnect(url: str, token: str) -> dict:
     Plex account."""
     conn = db.get_conn()
     try:
-        db.set_config(conn, "plex_url", url)
-        db.set_config(conn, "plex_token", token)
-        conn.commit()
+        # A pasted token replaces a connected one.
+        plex_link.set_pasted(conn, url, token)
     finally:
         conn.close()
     return status()
 
 
-def list_playlists() -> dict:
+def list_playlists(member: int | None = None) -> dict:
     """Returns {"status": "ok", "playlists": [{"id", "title"}, ...]} — the
     common shape every provider client returns (#75). `playlistType=audio`
     filters out Plex's video/photo playlists at the source. Plex exposes a
     real, stable `ratingKey`, so `id` is set (stringified) and drives the
     sync's composite key — two same-named Plex playlists coexist as
-    separate rows instead of collapsing."""
-    url, token = _current_config()
-    resp = _get("/playlists", token, url, {"playlistType": _MUSIC_PLAYLIST_TYPE})
+    separate rows instead of collapsing.
+
+    With `member`, the playlists of that member's own Plex account, read
+    with their key (plex_member.py)."""
+    url, token = _current_config() if member is None else _member_config(member)
+    resp = _get("/playlists", token, url, {"playlistType": _MUSIC_PLAYLIST_TYPE}, member=member)
     if resp is None:
         return {"status": "error", "reason": "not_paired"}
     items = resp.get("MediaContainer", {}).get("Metadata") or []
@@ -162,7 +199,7 @@ def list_playlists() -> dict:
     copies: set[str] = set()
     held = _mirror_ids()
     if held:  # only then is it worth asking which server this is
-        identity = _get("/identity", token, url)
+        identity = _get("/identity", token, url, member=member)
         machine = (identity or {}).get("MediaContainer", {}).get("machineIdentifier")
         copies = {key for key, held_on in held.items() if machine and held_on == machine}
     return {"status": "ok", "playlists": [
@@ -198,7 +235,8 @@ def _first_file(entry: dict) -> str | None:
     return parts[0].get("file")
 
 
-def get_playlist_tracks(playlist_title: str, source_playlist_id: str | None = None) -> dict:
+def get_playlist_tracks(playlist_title: str, source_playlist_id: str | None = None,
+                        member: int | None = None) -> dict:
     """Tracks of one playlist, in order. Each item is {"position", "title",
     "artist", "path", "album"} — path/album are what let matching.py skip
     straight to an exact-path match instead of its Roon-Browse-API-specific
@@ -207,12 +245,13 @@ def get_playlist_tracks(playlist_title: str, source_playlist_id: str | None = No
     Fetched by `source_playlist_id` directly (the ratingKey from
     list_playlists) — fetching by title would be ambiguous now that
     same-named playlists can coexist. Falls back to a title match only if
-    no id is given (the sync always passes it)."""
-    url, token = _current_config()
+    no id is given (the sync always passes it). `member` as in
+    list_playlists."""
+    url, token = _current_config() if member is None else _member_config(member)
     if source_playlist_id is not None:
         rating_key: str | None = source_playlist_id
     else:
-        listed = list_playlists()
+        listed = list_playlists(member)
         if listed["status"] != "ok":
             return {"status": "error", "reason": "not_paired"}
         match = next((p for p in listed["playlists"] if p["title"] == playlist_title), None)
@@ -220,7 +259,7 @@ def get_playlist_tracks(playlist_title: str, source_playlist_id: str | None = No
             return {"status": "not_found", "failed_segment": playlist_title}
         rating_key = match["id"]
 
-    resp = _get(f"/playlists/{rating_key}/items", token, url)
+    resp = _get(f"/playlists/{rating_key}/items", token, url, member=member)
     if resp is None:
         return {"status": "error", "reason": "playlist items fetch failed"}
     entries = resp.get("MediaContainer", {}).get("Metadata") or []
@@ -310,6 +349,8 @@ def _mirror_request(method: str, endpoint: str, params: dict | None = None):
                                 params=params, timeout=15)
     except requests.RequestException:
         return None
+    if resp.status_code == 401:
+        _refused(token, plex_link.MIRROR)
     try:
         body = resp.json() if resp.content and "json" in resp.headers.get("Content-Type", "") else None
     except ValueError:

@@ -289,3 +289,43 @@ def tearDownModule():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# The shape measured on Maloja 3.2.6's charts/tracks.
+TRACK_CHART = [
+    {"scrobbles": 42, "rank": 1, "track_id": 3,
+     "track": {"artists": ["Glass Meridian", "Nebula Drift"], "title": "Two Suns",
+               "album": {"artists": ["Glass Meridian", "Nebula Drift"], "albumtitle": "Shared Orbit"}, "length": None}},
+    {"scrobbles": 7, "rank": 2, "track_id": 14,
+     "track": {"artists": ["Aphelion", "Paper Cartographer"], "title": "Contour", "album": None, "length": None}},
+    {"scrobbles": 3, "rank": 3, "track_id": 20, "track": {"artists": [], "title": "No Credit"}},
+    {"scrobbles": 9, "rank": 4, "track_id": 21, "track": {"artists": ["Aphelion"], "title": ""}},
+]
+
+
+class TrackChartTests(unittest.TestCase):
+    def setUp(self):
+        history_cache.clear()
+
+    def test_a_window_is_asked_for_with_from_and_to_by_day(self):
+        with mock.patch.object(url_guard.GuardedSession, "get", return_value=_resp({"status": "ok", "list": TRACK_CHART})) as get:
+            self.assertEqual(TRACK_CHART, maloja.track_charts("http://m", date(2025, 10, 11), date(2026, 5, 19)))
+        self.assertTrue(get.call_args.args[0].endswith("/apis/mlj_1/charts/tracks"))
+        self.assertEqual({"from": "2025/10/11", "to": "2026/05/19"}, get.call_args.kwargs["params"])
+
+    def test_up_to_today_sends_no_to(self):
+        with mock.patch.object(url_guard.GuardedSession, "get", return_value=_resp({"status": "ok", "list": []})) as get:
+            maloja.track_charts("http://m", date(2026, 10, 16))
+        self.assertEqual({"from": "2026/10/16"}, get.call_args.kwargs["params"])
+
+    def test_no_url_is_empty_and_a_failure_is_none(self):
+        self.assertEqual([], maloja.track_charts("", date(2026, 1, 1)))
+        with mock.patch.object(url_guard.GuardedSession, "get", return_value=_resp(status=500)):
+            self.assertIsNone(maloja.track_charts("http://m", date(2026, 1, 2)))
+
+    def test_plays_keep_the_split_credits_and_drop_entries_without_a_title_or_an_artist(self):
+        self.assertEqual([
+            {"artists": ["Glass Meridian", "Nebula Drift"], "title": "Two Suns", "plays": 42},
+            {"artists": ["Aphelion", "Paper Cartographer"], "title": "Contour", "plays": 7},
+        ], maloja.track_plays(TRACK_CHART))
+

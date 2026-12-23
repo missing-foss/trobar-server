@@ -110,7 +110,7 @@ answer inverts what you would expect:
 | Service | Public playlist by link, no account? |
 |---|---|
 | YouTube Music | **Works** — via the unofficial endpoints above. |
-| Spotify | **Works, up to 100 tracks** — not through its API, whose Get Playlist endpoint returns the track list only to a playlist's owner or collaborators, but through its embed player page. See [Spotify links](spotify-links.md). |
+| Spotify | **Works, up to 100 tracks, on a server with no Spotify app** — not through its API, whose Get Playlist endpoint returns the track list only to a playlist's owner or collaborators, but through its embed player page. See [Spotify links](spotify-links.md). |
 | Tidal | **Not today.** Playlist endpoints need a user token whether or not the playlist is public. TIDAL has said it is considering opening public-playlist endpoints to the client-credentials flow; if that ships, it becomes the first *sanctioned* backend for this feature. |
 
 So neither service where this works does it through a sanctioned API, and

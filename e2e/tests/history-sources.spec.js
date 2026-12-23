@@ -4,7 +4,7 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // A listening-history source that didn't answer is said so, with Retry,
 // instead of an empty grid that reads as "nothing played". The feeds are
@@ -122,5 +122,58 @@ test.describe("A history source that didn't answer", () => {
     const dots = checks.lastfm;
     await page.getByRole("button", { name: "Retry" }).click();
     await expect.poll(() => checks.lastfm).toBeGreaterThan(dots);
+  });
+});
+
+// Koito feeds the same lists as the other sources: it is named when it
+// doesn't answer, in the filter, and its recently played albums say so.
+test.describe("Koito as a history source", () => {
+  /** @param {import('@playwright/test').Page} page */
+  async function koitoOnly(page) {
+    await page.waitForFunction(() => window.Alpine && !!window.Alpine.$data(document.querySelector("[x-data]")));
+    await page.evaluate(() => {
+      const d = window.Alpine.$data(document.querySelector("[x-data]"));
+      Object.assign(d.profile, { lastfm_username: "", listenbrainz_username: "", maloja_url: "",
+        koito_url: "http://koito.example.invalid:4110", device_plays_enabled: false });
+    });
+  }
+
+  test("Koito alone: named in the filter, its recent albums as recently played", async ({ page }) => {
+    await stubFeeds(page, { lastfm: "unconfigured", listenbrainz: "unconfigured", maloja: "unconfigured", koito: "ok" },
+      [{ ...ALBUM, source: "koito-recent", playcount: undefined }]);
+    await page.goto("/#/lastfm");
+    await koitoOnly(page);
+    await page.evaluate(async () => {
+      const d = window.Alpine.$data(document.querySelector("[x-data]"));
+      d.goToTab("lastfm");
+      await d.loadSuggestions();
+    });
+    await expect(section(page).getByRole("button", { name: "Koito", exact: true })).toBeVisible();
+    const card = section(page).locator("[data-album-open]").filter({ hasText: "Latitude" });
+    await expect(card.getByText("Recently played")).toBeVisible();
+  });
+
+  test("Koito down: said by name", async ({ page }) => {
+    await stubFeeds(page, { lastfm: "ok", listenbrainz: "unconfigured", maloja: "unconfigured", koito: "error" },
+      [ALBUM]);
+    await gotoSuggestions(page);
+    await expect(section(page).getByText("Koito didn't answer, so its most-played albums are missing below."))
+      .toBeVisible();
+  });
+
+  test("the home Most played widget asks with Koito as the only source", async ({ page }) => {
+    const asked = await stubFeeds(page, { koito: "ok" }, [{ ...ALBUM, source: "koito" }]);
+    await page.goto("/#/home");
+    await koitoOnly(page);
+    // The page's own load may already have asked, for the session's user:
+    // only what is asked from here on counts.
+    await page.waitForLoadState("networkidle");
+    const before = asked.length;
+    await page.evaluate(async () => {
+      const d = window.Alpine.$data(document.querySelector("[x-data]"));
+      d.profile.dashboard_widgets = { disabled: [] };
+      await d.loadMostPlayed();
+    });
+    expect(asked.slice(before).filter((u) => u.includes("/api/suggestions/most-played"))).toHaveLength(1);
   });
 });

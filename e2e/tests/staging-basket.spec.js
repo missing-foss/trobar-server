@@ -178,11 +178,11 @@ test.describe("cross-surface staging basket (#303/#501)", () => {
     await gotoHome(page);
     await page.locator('[title="Basket"]').click();
 
-    // Each section's header is a <span>device name</span> next to its own
-    // <button>Send</button>, siblings in the same row — the precise way to
-    // scope to "device A's own Send", not just any Send button on the page.
-    const sendForA = page.locator(
-      `xpath=//span[normalize-space(text())="${deviceA.name}"]/following-sibling::button[normalize-space(text())="Send"]`);
+    // Each section starts with its device's name, then its "Waiting to
+    // send" row with that section's own Send: the precise way to scope to
+    // "device A's own Send", not just any Send button on the page.
+    const sendForA = page.locator("[data-basket-device]", { hasText: deviceA.name })
+      .locator("xpath=following-sibling::div[@data-basket-waiting]").getByRole("button", { name: "Send" });
     await Promise.all([
       page.waitForResponse((r) => r.url().includes("/api/basket/fan-out") && r.request().method() === "POST"),
       sendForA.click(),

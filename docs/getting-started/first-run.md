@@ -60,8 +60,11 @@ survive.
 An optional app-wide default Last.fm API key, used as a fallback for any user
 who hasn't connected their own account. Leave it blank to skip — every user
 can still connect their own Last.fm or ListenBrainz account later from their
-profile (ListenBrainz needs no key at all), and this can be set later too. See
-[Suggestions](../using/suggestions.md).
+profile (ListenBrainz needs no key at all), and this can be set later too.
+Since 1 December 2026, Last.fm answers a key only when its owner has a
+Last.fm Pro subscription. See
+[which source does what](../using/suggestions.md#which-listening-history-source-does-what)
+and [Moving off Last.fm](../using/suggestions.md#moving-off-lastfm).
 
 Clicking **Finish** completes setup and starts the first library scan in the
 background, then takes you straight to the library — there's no separate

@@ -26,6 +26,7 @@ class MergeTests(unittest.TestCase):
         self.conn.executescript(db.SCHEMA)
         db._run_migrations(self.conn)
         db._migrate_device_plays(self.conn)
+        db._migrate_device_own_files(self.conn)
         self.user = sync_state._new_id(self.conn.execute("INSERT INTO users (username) VALUES ('o')"))
         self.device, _ = sync_state.create_device(self.conn, self.user, "phone")
 
@@ -69,6 +70,15 @@ class MergeTests(unittest.TestCase):
     def test_a_moved_file_with_the_same_device_path_stays_on_the_device(self):
         old, new = self._vanished_and_new()
         sync_state.create_selection(self.conn, "track", str(new), self.user, [self.device])
+        self.assertEqual(track_merge.merge_moved_tracks(self.conn), 1)
+        self.assertEqual(self._states(), {new: "downloaded"}, "no delete, no download")
+
+    def test_a_gone_copy_whose_file_came_back_under_another_path_stays_on_the_device(self):
+        old, new = self._vanished_and_new()
+        sync_state.create_selection(self.conn, "track", str(new), self.user, [self.device])
+        # After the selection's own recompute, which would otherwise settle it.
+        self.conn.execute("UPDATE device_track_state SET status = 'gone' WHERE track_id = ?", (old,))
+        self.assertEqual("gone", self._states()[old])
         self.assertEqual(track_merge.merge_moved_tracks(self.conn), 1)
         self.assertEqual(self._states(), {new: "downloaded"}, "no delete, no download")
 

@@ -58,6 +58,8 @@ import auth             # noqa: E402
 import credential_store  # noqa: E402
 import play_forward     # noqa: E402
 import tidal_client     # noqa: E402
+import spotify_forget   # noqa: E402
+import spotify_token    # noqa: E402
 import tidal_token      # noqa: E402
 import device_api       # noqa: E402
 import devices          # noqa: E402
@@ -66,14 +68,20 @@ import matching  # noqa: E402
 import history_cache    # noqa: E402
 import integrations     # noqa: E402
 import jobs             # noqa: E402
+import lastfm           # noqa: E402
 import library_quiz     # noqa: E402
 import ops               # noqa: E402
 import lidarr_requests  # noqa: E402
 import main             # noqa: E402
+import maloja           # noqa: E402
 import mirror_sinks     # noqa: E402
 import playlist_sync    # noqa: E402
 import playlists        # noqa: E402
+import jellyfin_link    # noqa: E402
+import plex_link        # noqa: E402
+import provider_config  # noqa: E402
 import scanner          # noqa: E402
+import selection_store  # noqa: E402
 import settings         # noqa: E402
 from authlib.integrations.base_client.errors import MismatchingStateError, OAuthError  # noqa: E402
 import source_health    # noqa: E402
@@ -148,6 +156,266 @@ class _RouteTestBase(unittest.TestCase):
         return sync_state._new_id(cur)
 
 
+class StatusMineTests(_RouteTestBase):
+    """GET /api/status/mine: a member's own devices' syncs and own accounts,
+    never anyone else's."""
+
+    def _device(self, owner, name):
+        device_id, _ = sync_state.create_device(self.conn, owner, name, "phone")
+        return device_id
+
+    def _track(self, n):
+        return sync_state._new_id(self.conn.execute(
+            "INSERT INTO tracks (relative_path, artist, album, title, size, mtime) VALUES (?, 'A', 'B', ?, 1, 0)",
+            (f"t{n}.flac", f"T{n}")))
+
+    def _get(self, user):
+        _login(self.client, user)
+        with mock.patch.object(main.listenbrainz, "check_connection", return_value=True), \
+             mock.patch.object(main.maloja, "check_connection", return_value=False), \
+             mock.patch.object(main.koito, "check", return_value="gated"), \
+             mock.patch.object(main.lastfm, "check_connection", return_value=True):
+            resp = self.client.get("/api/status/mine")
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_json()
+
+    def test_only_the_callers_own_devices_with_last_sync_and_waiting_tracks(self):
+        phone = self._device(self.owner, "Alice's phone")
+        self._device(self.other, "Bob's card")
+        self._device(self.admin, "Admin's player")
+        done, waiting1, waiting2 = self._track(1), self._track(2), self._track(3)
+        self.conn.executemany(
+            "INSERT INTO device_track_state (device_id, track_id, status, updated_at) VALUES (?, ?, ?, ?)",
+            [(phone, done, "downloaded", "2026-12-01 10:00:00"), (phone, waiting1, "pending", "2026-12-02 10:00:00"),
+             (phone, waiting2, "pending", "2026-12-02 10:00:00")])
+        # The last sync is what the device confirmed, not a row's own time.
+        self.conn.execute("UPDATE devices SET last_ack_at = '2026-12-01 10:00:00' WHERE id = ?", (phone,))
+        self.conn.commit()
+        syncs = self._get(self.owner)["syncs"]
+        self.assertEqual([(s["name"], s["last_synced_at"], s["pending_count"]) for s in syncs],
+                         [("Alice's phone", "2026-12-01 10:00:00", 2)])
+
+    def test_an_admin_gets_their_own_devices_only_too(self):
+        self._device(self.owner, "Alice's phone")
+        self._device(self.admin, "Admin's player")
+        self.assertEqual([s["name"] for s in self._get(self.admin)["syncs"]], ["Admin's player"])
+
+    def test_only_configured_history_sources_each_with_its_state(self):
+        self.conn.execute(
+            "UPDATE users SET listenbrainz_username = 'alice', maloja_url = 'http://maloja.invalid',"
+            " koito_url = 'http://koito.invalid' WHERE id = ?", (self.owner,))
+        self.conn.execute("UPDATE users SET maloja_url = 'http://other.invalid' WHERE id = ?", (self.other,))
+        self.conn.commit()
+        self.assertEqual(self._get(self.owner)["accounts"], [
+            {"service": "listenbrainz", "state": "ok"},
+            {"service": "maloja", "state": "unreachable"},
+            {"service": "koito", "state": "gated"},
+        ])
+        self.assertEqual(self._get(self.admin)["accounts"], [])
+
+    def test_a_refused_lastfm_key_says_whose(self):
+        self.conn.execute("UPDATE users SET lastfm_username = 'alice', lastfm_api_key = 'own-key' WHERE id = ?",
+                          (self.owner,))
+        self.conn.commit()
+        _login(self.client, self.owner)
+        with mock.patch.object(main.lastfm, "check_connection", return_value=False), \
+             mock.patch.object(main.lastfm_keys, "refused", return_value="own"):
+            accounts = self.client.get("/api/status/mine").get_json()["accounts"]
+        self.assertEqual(accounts, [{"service": "lastfm", "state": "refused", "whose": "own"}])
+
+    def test_a_tidal_link_without_the_write_scope_needs_a_reconnect_once_sharing_is_on(self):
+        self.conn.execute("UPDATE users SET tidal_refresh_token = 'r', tidal_scopes = 'r_usr' WHERE id = ?",
+                          (self.owner,))
+        self.conn.commit()
+        self.assertEqual(self._get(self.owner)["accounts"], [{"service": "tidal", "state": "ok"}])  # the control
+        db.set_config(self.conn, "tidal_playlists_write", "1")
+        self.conn.commit()
+        self.assertEqual(self._get(self.owner)["accounts"], [{"service": "tidal", "state": "reconnect"}])
+
+    def test_spotify_is_listed_only_while_its_experimental_switch_is_on(self):
+        self.conn.execute("UPDATE users SET spotify_refresh_token = 'r' WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        self.assertEqual(self._get(self.owner)["accounts"], [])
+        db.set_config(self.conn, "experimental_spotify_enabled", "1")
+        self.conn.commit()
+        self.assertEqual(self._get(self.owner)["accounts"], [{"service": "spotify", "state": "ok"}])  # the control
+
+    def test_needs_a_session(self):
+        self.assertEqual(self.client.get("/api/status/mine").status_code, 401)
+
+
+class PlaylistDevicesTests(_RouteTestBase):
+    """GET /api/provider/playlists/<id>/devices: where a playlist syncs, for
+    its page."""
+
+    def setUp(self):
+        super().setUp()
+        self.phone, _ = sync_state.create_device(self.conn, self.owner, "Phone")
+        self.card, _ = sync_state.create_device(self.conn, self.owner, "Card")
+        self.bobs, _ = sync_state.create_device(self.conn, self.other, "Bob's own")
+        self.playlist = self._make_playlist("Summer", owner_user_id=self.owner, shared=1)
+        self.tracks = []
+        for n in range(3):
+            t = self.conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                                  "VALUES (?, 'A', 'B', ?, 1, 0)", (f"s{n}.flac", f"S{n}")).lastrowid
+            self.tracks.append(t)
+            self.conn.execute("INSERT INTO playlist_tracks (playlist_id, position, artist, title, matched_track_id) "
+                              "VALUES (?, ?, 'A', ?, ?)", (self.playlist, n, f"S{n}", t))
+        # One entry not in the library: never counted.
+        self.conn.execute("INSERT INTO playlist_tracks (playlist_id, position, artist, title) VALUES (?, 9, 'Z', 'Gone')",
+                          (self.playlist,))
+        self.conn.commit()
+        _login(self.client, self.owner)
+
+    def _select(self, user, device):
+        sync_state.create_selection(self.conn, "playlist", str(self.playlist), user, [device])
+        sync_state.recompute_device_state(self.conn, device)
+
+    def _devices(self):
+        resp = self.client.get(f"/api/provider/playlists/{self.playlist}/devices")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()
+
+    def test_nowhere_is_an_empty_list(self):
+        self.assertEqual(self._devices(), [])
+
+    def test_each_device_with_its_tracks_what_waits_and_whose_it_is(self):
+        self._select(self.owner, self.phone)
+        self._select(self.other, self.card)
+        self.conn.execute("UPDATE device_track_state SET status = 'downloaded' WHERE device_id = ? AND track_id = ?",
+                          (self.phone, self.tracks[0]))
+        self.conn.commit()
+        got = {d["name"]: (d["tracks"], d["pending"], d["mine"], d["selected_by"]) for d in self._devices()}
+        self.assertEqual(got, {"Phone": (3, 2, True, []), "Card": (3, 3, False, ["bob"])})
+
+    def test_a_track_excluded_on_the_device_is_not_counted(self):
+        self._select(self.owner, self.phone)
+        self.conn.execute("UPDATE device_track_state SET status = 'excluded' WHERE device_id = ? AND track_id = ?",
+                          (self.phone, self.tracks[1]))
+        self.conn.commit()
+        [d] = self._devices()
+        self.assertEqual((d["tracks"], d["pending"]), (2, 2))
+
+    def test_both_on_one_device_is_mine_and_names_the_other(self):
+        self._select(self.owner, self.phone)
+        self._select(self.other, self.phone)
+        [d] = self._devices()
+        self.assertEqual((d["mine"], d["selected_by"]), (True, ["bob"]))
+
+    def test_only_devices_the_caller_can_see(self):
+        self._select(self.other, self.bobs)
+        self.assertEqual(self._devices(), [])
+        _login(self.client, self.admin)
+        self.assertEqual([d["name"] for d in self._devices()], ["Bob's own"])
+
+    def test_another_persons_private_playlist_is_not_shown(self):
+        private = self._make_playlist("Bob's secret", owner_user_id=self.other, shared=0)
+        self.assertIn(self.client.get(f"/api/provider/playlists/{private}/devices").status_code, (403, 404))
+class DeviceContentsTests(_RouteTestBase):
+    """GET /api/devices/<id>/contents: what the device gets, item by item,
+    for the Synchro tab's By device view."""
+
+    def setUp(self):
+        super().setUp()
+        self.device, _ = sync_state.create_device(self.conn, self.owner, "owner-dev")
+        self.elsewhere, _ = sync_state.create_device(self.conn, self.owner, "owner-other-dev")
+        self.tracks = [self.conn.execute(
+            "INSERT INTO tracks (relative_path, artist, album, title, size, mtime) VALUES (?, 'A', 'B', ?, 100, 0)",
+            (f"t{n}.flac", f"T{n}")).lastrowid for n in range(3)]
+        self.conn.commit()
+        _login(self.client, self.owner)
+
+    def _contents(self, device=None):
+        resp = self.client.get(f"/api/devices/{device or self.device}/contents")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()
+
+    def _select(self, sel_type, target, user, devices=None):
+        sid = sync_state.create_selection(self.conn, sel_type, target, user, devices or [self.device])
+        for d in devices or [self.device]:
+            sync_state.recompute_device_state(self.conn, d)
+        return sid
+
+    def test_an_item_counts_its_tracks_what_waits_and_its_size(self):
+        sid = self._select("album", "A||B", self.owner)
+        self.assertEqual(self._contents(), {"items": [{
+            "selection_id": sid, "type": "album", "target": "A||B", "title": "B", "artist": "A",
+            "tracks": 3, "pending": 3, "bytes": 300, "created_by_username": "owner", "mine": True}],
+            "waiting": []})
+        self.conn.execute("UPDATE device_track_state SET status = 'downloaded' WHERE device_id = ? AND track_id = ?",
+                          (self.device, self.tracks[0]))
+        self.conn.commit()
+        self.assertEqual(self._contents()["items"][0]["pending"], 2)
+        # Another item waiting on the same device doesn't count toward this one.
+        other = self.conn.execute(
+            "INSERT INTO tracks (relative_path, artist, album, title, size, mtime) VALUES ('z.flac', 'Z', 'Y', 'X', 7, 0)").lastrowid
+        self.conn.commit()
+        self._select("track", str(other), self.owner)
+        self.assertEqual({i["type"]: i["pending"] for i in self._contents()["items"]}, {"album": 2, "track": 1})
+
+    def test_only_this_devices_items_and_never_auto_fill(self):
+        self._select("artist", "A", self.owner, [self.elsewhere])
+        self._select("autofit", "7day", self.owner)
+        self.assertEqual(self._contents()["items"], [])
+        self.assertEqual([i["type"] for i in self._contents(self.elsewhere)["items"]], ["artist"])
+
+    def test_someone_elses_selection_shows_whose_and_is_not_mine(self):
+        self._select("artist", "A", self.other)
+        [item] = self._contents()["items"]
+        self.assertEqual((item["created_by_username"], item["mine"], item["title"]), ("bob", False, "A"))
+
+    def test_another_persons_private_playlist_stays_hidden_as_in_the_selections_table(self):
+        hidden = self._make_playlist("Bob's own", owner_user_id=self.other, shared=0)
+        shown = self._make_playlist("Shared one", owner_user_id=self.other, shared=1)
+        self._select("playlist", str(hidden), self.other)
+        self._select("playlist", str(shown), self.other)
+        self.assertEqual([i["title"] for i in self._contents()["items"]], ["Shared one"])
+
+    def test_a_track_and_a_gone_playlist_are_titled_from_their_rows(self):
+        self._select("track", str(self.tracks[1]), self.owner)
+        self._select("playlist", "999999", self.owner)
+        got = {i["type"]: (i["title"], i["artist"]) for i in self._contents()["items"]}
+        self.assertEqual(got, {"track": ("T1", "A"), "playlist": (None, None)})
+
+    def test_a_track_excluded_on_the_device_is_left_out_of_tracks_and_bytes(self):
+        self._select("album", "A||B", self.owner)
+        self.conn.execute("UPDATE device_track_state SET status = 'excluded' WHERE device_id = ? AND track_id = ?",
+                          (self.device, self.tracks[2]))
+        self.conn.commit()
+        [item] = self._contents()["items"]
+        self.assertEqual((item["tracks"], item["pending"], item["bytes"]), (2, 2, 200))
+
+    def test_a_transcoding_device_counts_the_transcoded_size(self):
+        # A 100 s lossless track of 50 MB becomes 100 s of MP3 320 on the card.
+        big = self.conn.execute(
+            "INSERT INTO tracks (relative_path, artist, album, title, size, mtime, duration, lossless) "
+            "VALUES ('big.flac', 'L', 'M', 'N', 50000000, 0, 100, 1)").lastrowid
+        self.conn.execute("UPDATE devices SET transcode_format = 'mp3_320' WHERE id = ?", (self.device,))
+        self.conn.commit()
+        self._select("track", str(big), self.owner)
+        [item] = self._contents()["items"]
+        self.assertEqual(item["bytes"], 100 * 40_000 + 256 * 1024)
+
+    def test_a_staged_track_whose_target_is_not_a_plain_number_does_not_break_the_list(self):
+        # "²" passes str.isdigit() but not int().
+        resp = self.client.post("/api/basket", json={"type": "track", "target": "\u00b2", "device_ids": [self.device]})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        [w] = self._contents()["waiting"]
+        self.assertEqual((w["type"], w["target"], w["title"]), ("track", "\u00b2", None))
+
+    def test_what_waits_in_the_callers_basket_for_this_device(self):
+        self.client.post("/api/basket", json={"type": "album", "target": "A||B", "device_ids": [self.device]})
+        self.client.post("/api/basket", json={"type": "artist", "target": "Z", "device_ids": [self.elsewhere]})
+        [w] = self._contents()["waiting"]
+        self.assertEqual((w["type"], w["title"], w["artist"]), ("album", "B", "A"))
+        self.assertEqual(self._contents()["items"], [])  # staged is not sent
+
+    def test_someone_without_access_gets_403(self):
+        _login(self.client, self.other)
+        self.assertEqual(self.client.get(f"/api/devices/{self.device}/contents").status_code, 403)
+        self.assertEqual(self.client.get("/api/devices/999999/contents").status_code, 404)
+
+
 class RulePlaylistRouteTests(_RouteTestBase):
     """The rule playlist routes: live count, create, read, edit, and who may."""
 
@@ -194,6 +462,121 @@ class RulePlaylistRouteTests(_RouteTestBase):
             resp = self.client.post("/api/provider/playlists/rule/count",
                                     json={"rule": {"match": "all", "conditions": [condition]}})
             self.assertEqual(resp.status_code, 400, condition)
+
+    HISTORY = {"history": {"family": "most_played", "days": 30}}
+
+    def test_a_history_rule_counts_from_the_callers_own_history(self):
+        self.conn.execute("UPDATE users SET maloja_url = 'http://maloja.invalid' WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        chart = [{"scrobbles": 4, "track": {"artists": ["Air"], "title": "a/1.flac"}}]
+        with mock.patch.object(maloja, "track_charts", return_value=chart) as charts:
+            resp = self.client.post("/api/provider/playlists/rule/count", json={"rule": self.HISTORY})
+        self.assertEqual(resp.get_json(), {"matches": 1, "tracks": 1})
+        self.assertEqual(charts.call_args.args[0], "http://maloja.invalid")
+
+    def test_a_history_source_that_does_not_answer_is_a_503_and_writes_nothing(self):
+        self.conn.execute("UPDATE users SET maloja_url = 'http://maloja.invalid' WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        with mock.patch.object(maloja, "track_charts", return_value=None):
+            for resp in (self.client.post("/api/provider/playlists/rule/count", json={"rule": self.HISTORY}),
+                         self._create(rule=self.HISTORY)):
+                self.assertEqual(resp.status_code, 503)
+                self.assertIn("Maloja did not answer", resp.get_data(as_text=True))
+        pid = self._create().get_json()["id"]
+        with mock.patch.object(maloja, "track_charts", return_value=None):
+            resp = self.client.put(f"/api/provider/playlists/{pid}/rule", json={"title": "x", "rule": self.HISTORY})
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM playlists").fetchone()[0], 1)
+        self.assertEqual(self._entries(pid), 2)
+
+    def test_too_many_lastfm_plays_is_a_503_with_its_own_code(self):
+        self.conn.execute("UPDATE users SET lastfm_username = 'alice-fm', lastfm_api_key = 'k' WHERE id = ?",
+                          (self.owner,))
+        self.conn.commit()
+        forgotten = {"history": {"family": "forgotten", "days": 365}}
+        with mock.patch.object(lastfm, "weekly_track_chart", return_value=[]), \
+                mock.patch.object(lastfm, "recent_plays", side_effect=lastfm.TooManyScrobbles("201 pages")):
+            for resp in (self.client.post("/api/provider/playlists/rule/count", json={"rule": forgotten}),
+                         self._create(rule=forgotten)):
+                self.assertEqual(resp.status_code, 503)
+                self.assertEqual(resp.get_json()["code"], "history_too_much")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM playlists").fetchone()[0], 0)
+        # Any other unavailable source has no code.
+        with mock.patch.object(lastfm, "weekly_track_chart", return_value=None), \
+                mock.patch.object(lastfm, "recent_plays", return_value=[]):
+            resp = self.client.post("/api/provider/playlists/rule/count", json={"rule": forgotten})
+        self.assertEqual((resp.status_code, resp.get_json().get("code")), (503, None))
+
+    def test_a_refused_lastfm_key_is_a_503_naming_whose_key_and_writes_nothing(self):
+        lastfm._refused.clear()
+        self.addCleanup(lastfm._refused.clear)
+        db.set_config(self.conn, "lastfm_api_key_default", "the-default")
+
+        def refuse(username, key, *args, **kwargs):
+            lastfm._note_answer(key, {"error": 26, "message": "Suspended API key"})
+            return None
+
+        for own_key, whose in (("alices-key", "own"), (None, "server")):
+            with self.subTest(whose):
+                lastfm._refused.clear()
+                self.conn.execute("UPDATE users SET lastfm_username = 'alice-fm', lastfm_api_key = ? WHERE id = ?",
+                                  (own_key, self.owner))
+                self.conn.commit()
+                with mock.patch.object(lastfm, "top_tracks", side_effect=refuse):
+                    for resp in (self.client.post("/api/provider/playlists/rule/count", json={"rule": self.HISTORY}),
+                                 self._create(rule=self.HISTORY)):
+                        self.assertEqual(resp.status_code, 503)
+                        self.assertEqual((resp.get_json()["code"], resp.get_json()["whose"]), ("lastfm_refused", whose))
+                self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM playlists").fetchone()[0], 0)
+
+    def test_a_history_rule_with_no_account_is_a_503_that_says_so(self):
+        resp = self.client.post("/api/provider/playlists/rule/count", json={"rule": self.HISTORY})
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn("no history source", resp.get_data(as_text=True))
+
+    def _not_on_device(self):
+        """The owner's Maloja, a device of theirs, and a rule naming it."""
+        self.conn.execute("UPDATE users SET maloja_url = 'http://maloja.invalid' WHERE id = ?", (self.owner,))
+        device = self.conn.execute("INSERT INTO devices (owner_user_id, name, api_token_hash) "
+                                   "VALUES (?, 'Pocket', 'x')", (self.owner,)).lastrowid
+        self.conn.commit()
+        return device, {"history": {"family": "not_on_device", "days": 30, "device": device}}
+
+    def test_an_edited_rules_count_leaves_out_its_own_deliveries(self):
+        device, rule = self._not_on_device()
+        chart = [{"scrobbles": 4, "track": {"artists": ["Air"], "title": "a/1.flac"}}]
+        with mock.patch.object(maloja, "track_charts", return_value=chart):
+            pid = self._create(rule=rule).get_json()["id"]
+            selection_store.create_selection(self.conn, "playlist", str(pid), self.owner, [device])
+            url = "/api/provider/playlists/rule/count"
+            # Unsaved, the playlist's own selection reads as "already there".
+            self.assertEqual(self.client.post(url, json={"rule": rule}).get_json(), {"matches": 0, "tracks": 0})
+            self.assertEqual(self.client.post(url, json={"rule": rule, "playlist_id": pid}).get_json(),
+                             {"matches": 1, "tracks": 1})
+
+    def test_an_edited_rules_count_reads_its_owners_history(self):
+        device, rule = self._not_on_device()
+        chart = [{"scrobbles": 4, "track": {"artists": ["Air"], "title": "a/1.flac"}}]
+        with mock.patch.object(maloja, "track_charts", return_value=chart):
+            pid = self._create(rule=rule).get_json()["id"]
+            _login(self.client, self.admin)  # the admin edits the owner's rule
+            resp = self.client.post("/api/provider/playlists/rule/count", json={"rule": rule, "playlist_id": pid})
+        self.assertEqual(resp.get_json(), {"matches": 1, "tracks": 1})
+
+    def test_a_count_for_someone_elses_playlist_is_refused(self):
+        _, rule = self._not_on_device()
+        with mock.patch.object(maloja, "track_charts", return_value=[]):
+            pid = self._create(rule=rule).get_json()["id"]
+        _login(self.client, self.other)
+        url = "/api/provider/playlists/rule/count"
+        self.assertEqual(self.client.post(url, json={"rule": rule, "playlist_id": pid}).status_code, 403)
+        for bad in ("1", True, 1.5):
+            self.assertEqual(self.client.post(url, json={"rule": rule, "playlist_id": bad}).status_code, 400, bad)
+
+    def test_get_says_whose_rule_it_is(self):
+        playlist_id = self._create().get_json()["id"]
+        self.assertEqual(self.client.get(f"/api/provider/playlists/{playlist_id}/rule").get_json()["owner_user_id"],
+                         self.owner)
 
     def test_two_rule_playlists_can_share_a_name(self):
         self.assertEqual(self._create().status_code, 201)
@@ -865,6 +1248,61 @@ class PlaylistMirrorToggleTests(_RouteTestBase):
         self.assertFalse(resp.get_json()["mirror_enabled"])
         self.assertFalse(path.exists())
 
+    def _spotify(self, title, maker):
+        """A Spotify playlist of the owner's linked account ("owner-sp"),
+        made by Spotify user `maker` (None: the listing gave no owner)."""
+        self.conn.execute("UPDATE users SET spotify_refresh_token = 'rt', spotify_user_id = 'owner-sp' "
+                          "WHERE id = ?", (self.owner,))
+        pid = self._make_playlist(title, owner_user_id=self.owner, shared=1)
+        self.conn.execute("UPDATE playlists SET source_provider = 'spotify', source_playlist_id = ?, "
+                          "source_owner = ? WHERE id = ?", (f"sp-{title}", maker, pid))
+        self.conn.commit()
+        return pid
+
+    def test_a_followed_spotify_playlist_cannot_be_mirrored(self):
+        for title, maker in (("Followed", "someone-else"), ("Unknown maker", None)):
+            with self.subTest(maker=maker):
+                pid = self._spotify(title, maker)
+                resp = self._toggle(self.owner, pid, True)
+                self.assertEqual(resp.status_code, 409)
+                self.assertIn("Only playlists you made on Spotify", resp.get_json()["error"])
+                self.assertEqual(self.conn.execute(
+                    "SELECT mirror_enabled FROM playlists WHERE id = ?", (pid,)).fetchone()[0], 0)
+                self.assertEqual(list(self._mirror_dir.iterdir()), [])
+
+    def test_a_followed_spotify_playlist_still_mirrored_can_be_switched_off(self):
+        pid = self._spotify("Followed", "someone-else")
+        self.conn.execute("UPDATE playlists SET mirror_enabled = 1 WHERE id = ?", (pid,))
+        self.conn.commit()
+        with mock.patch.object(main.mirror, "delete_mirror") as delete:
+            resp = self._toggle(self.owner, pid, False)
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.get_json()["mirror_enabled"])
+        delete.assert_called_once()
+
+    def test_an_own_spotify_playlist_can_be_mirrored_and_forgets_an_earlier_stop(self):
+        pid = self._spotify("Mine", "owner-sp")
+        self.conn.execute("UPDATE playlists SET spotify_mirrors_stopped_at = datetime('now') WHERE id = ?", (pid,))
+        self.conn.commit()
+        resp = self._toggle(self.owner, pid, True)
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["mirror_enabled"])
+        self.assertIsNone(self.conn.execute(
+            "SELECT spotify_mirrors_stopped_at FROM playlists WHERE id = ?", (pid,)).fetchone()[0])
+
+    def test_the_listing_says_which_spotify_playlists_cannot_be_mirrored(self):
+        own = self._spotify("Mine", "owner-sp")
+        followed = self._spotify("Followed", "someone-else")
+        unknown = self._spotify("Unknown maker", None)
+        for viewer in (self.owner, self.other):
+            with self.subTest(viewer=viewer):
+                _login(self.client, viewer)
+                rows = {r["id"]: r for r in self.client.get("/api/provider/playlists").get_json()}
+                self.assertIs(rows[own]["spotify_followed"], False)
+                self.assertIs(rows[followed]["spotify_followed"], True)
+                self.assertIs(rows[unknown]["spotify_followed"], True)
+                self.assertIs(rows[self.owned]["spotify_followed"], False)
+
     def test_missing_enabled_key_gets_400(self):
         _login(self.client, self.owner)
         resp = self.client.post(f"/api/provider/playlists/{self.owned}/mirror", json={})
@@ -921,6 +1359,55 @@ class PlaylistMirrorToggleTests(_RouteTestBase):
         data = resp.get_json()
         self.assertEqual(data["mirror_last_error_code"], "not_writable")
         self.assertIsNotNone(data["mirror_last_error"])
+
+
+class PlaylistSpotifyLinkTests(_RouteTestBase):
+    """A playlist from Spotify carries its page there (spotify_url), as
+    Spotify's Developer Policy asks; nothing else does, and an id that
+    isn't a Spotify playlist id gets no link."""
+
+    SPOTIFY_ID = "37i9dQZF1DXcBWIGoYBM5M"
+
+    def _from(self, provider, source_id):
+        pid = self._make_playlist(f"{provider} {source_id}", owner_user_id=self.owner, shared=1)
+        self.conn.execute("UPDATE playlists SET source_provider = ?, source_playlist_id = ? WHERE id = ?",
+                          (provider, source_id, pid))
+        self.conn.commit()
+        return pid
+
+    def _listed(self):
+        _login(self.client, self.owner)
+        return {r["id"]: r for r in self.client.get("/api/provider/playlists").get_json()}
+
+    def test_a_linked_account_playlist_and_a_public_link_carry_their_spotify_page(self):
+        linked = self._from("spotify", self.SPOTIFY_ID)
+        public = self._from("spotify_public", "0" * 21 + "z")
+        rows = self._listed()
+        self.assertEqual(rows[linked]["spotify_url"], "https://open.spotify.com/playlist/" + self.SPOTIFY_ID)
+        self.assertEqual(rows[public]["spotify_url"], "https://open.spotify.com/playlist/" + "0" * 21 + "z")
+        self.assertNotIn("source_playlist_id", rows[linked])
+
+    def test_other_sources_and_odd_ids_carry_no_link(self):
+        cases = {
+            "another provider": ("tidal", self.SPOTIFY_ID),
+            "no id": ("spotify", None),
+            "too short": ("spotify", self.SPOTIFY_ID[:-1]),
+            "too long": ("spotify", self.SPOTIFY_ID + "a"),
+            "a path in the id": ("spotify", "../../evil/" + self.SPOTIFY_ID[:11]),
+            "a URL as the id": ("spotify_public", "https://example.invalid/x"),
+        }
+        ids = {name: self._from(*case) for name, case in cases.items()}
+        rows = self._listed()
+        for name, pid in ids.items():
+            with self.subTest(name):
+                self.assertIsNone(rows[pid]["spotify_url"])
+
+    def test_the_app_api_lists_the_link_too(self):
+        linked = self._from("spotify", self.SPOTIFY_ID)
+        _, token = sync_state.create_device(self.conn, self.owner, "Owner's phone", "phone")
+        rows = {r["id"]: r for r in self.client.get(
+            "/api/app/playlists", headers={"Authorization": f"Bearer {token}"}).get_json()}
+        self.assertEqual(rows[linked]["spotify_url"], "https://open.spotify.com/playlist/" + self.SPOTIFY_ID)
 
 
 class PlaylistLidarrRequestsToggleTests(_RouteTestBase):
@@ -1638,6 +2125,72 @@ class AdminHealthRouteTests(_RouteTestBase):
         self.assertEqual(data["fingerprint_failed"]["count"], 1)
         self.assertEqual(data["fingerprint_failed"]["items"][0]["relative_path"], "bad.flac")
 
+    def test_fingerprint_failed_items_say_why_since_when_and_what_next(self):
+        # #847: fpcalc's reason and its kind, the first and last try,
+        # whether a later try failed too, and whether the next waits for
+        # the file to change.
+        self._add_track("a.flac", fingerprint_failed_at="2026-01-03 00:00:00",
+                        fingerprint_failed_first_at="2026-01-01 00:00:00",
+                        fingerprint_failed_reason="Not enough audio data", fingerprint_failed_content=1)
+        self._add_track("b.flac", fingerprint_failed_at="2026-01-02 00:00:00",
+                        fingerprint_failed_first_at="2026-01-02 00:00:00",
+                        fingerprint_failed_reason="Could not open the input file (Permission denied)")
+        self._add_track("c.flac", fingerprint_failed_at="2026-01-02 00:00:00")
+
+        _login(self.client, self.admin)
+        items = self.client.get("/api/admin/health").get_json()["fingerprint_failed"]["items"]
+        picked = [{k: it[k] for k in ("relative_path", "reason", "reason_kind", "first_at", "last_at",
+                                      "tried_again", "waits_for_change")} for it in items]
+        self.assertEqual(picked, [
+            {"relative_path": "a.flac", "reason": "Not enough audio data", "reason_kind": "no_audio",
+             "first_at": "2026-01-01 00:00:00", "last_at": "2026-01-03 00:00:00",
+             "tried_again": True, "waits_for_change": True},
+            {"relative_path": "b.flac", "reason": "Could not open the input file (Permission denied)",
+             "reason_kind": "cant_open", "first_at": "2026-01-02 00:00:00",
+             "last_at": "2026-01-02 00:00:00", "tried_again": False, "waits_for_change": False},
+            # Recorded before the reason was kept: its last try stands in.
+            {"relative_path": "c.flac", "reason": None, "reason_kind": "other",
+             "first_at": "2026-01-02 00:00:00", "last_at": "2026-01-02 00:00:00",
+             "tried_again": False, "waits_for_change": False},
+        ])
+
+    def test_damaged_files_that_got_a_fingerprint_are_listed_apart_and_not_counted(self):
+        self._add_track("damaged.flac", fingerprint="FP", fingerprint_damage="Error decoding the audio "
+                        "source (Invalid data found when processing input)",
+                        fingerprint_damaged_at="2026-01-01 00:00:00")
+        self._add_track("clean.flac", fingerprint="FP")
+        self._add_track("gone.flac", fingerprint="FP", fingerprint_damage="Error decoding the audio source",
+                        fingerprint_damaged_at="2026-01-01 00:00:00", deleted_at="2026-01-02 00:00:00")
+
+        _login(self.client, self.admin)
+        failed = self.client.get("/api/admin/health").get_json()["fingerprint_failed"]
+        self.assertEqual(failed["count"], 0)
+        self.assertEqual(failed["items"], [])
+        self.assertEqual(failed["damaged"]["count"], 1)
+        self.assertEqual([{k: it[k] for k in ("relative_path", "reason_kind", "first_at")}
+                          for it in failed["damaged"]["items"]],
+                         [{"relative_path": "damaged.flac", "reason_kind": "damaged",
+                           "first_at": "2026-01-01 00:00:00"}])
+
+    def test_files_the_scan_could_not_read_are_listed_and_counted(self):
+        # #847: not tracks, so from their own table, counted with the failures.
+        self._add_track("bad.flac", fingerprint_failed_at="2026-01-02 00:00:00")
+        self.conn.executemany(
+            "INSERT INTO scan_unreadable_files (relative_path, reason, first_at, last_at) VALUES (?, ?, ?, ?)",
+            [("b/again.flac", "Input/output error", "2026-01-01 00:00:00", "2026-01-03 00:00:00"),
+             ("a/once.flac", None, "2026-01-02 00:00:00", "2026-01-02 00:00:00")])
+        self.conn.commit()
+
+        _login(self.client, self.admin)
+        failed = self.client.get("/api/admin/health").get_json()["fingerprint_failed"]
+        self.assertEqual((failed["count"], len(failed["items"])), (3, 1))
+        self.assertEqual(failed["unreadable"], {"count": 2, "items": [
+            {"relative_path": "a/once.flac", "reason": None, "first_at": "2026-01-02 00:00:00",
+             "last_at": "2026-01-02 00:00:00", "tried_again": False},
+            {"relative_path": "b/again.flac", "reason": "Input/output error",
+             "first_at": "2026-01-01 00:00:00", "last_at": "2026-01-03 00:00:00", "tried_again": True},
+        ]})
+
     def test_unidentified_fingerprints_population(self):
         # #364 population B: fingerprinted and checked, but no ISRC — stamped
         # once by fingerprint.py and never retried. Deliberately not counted
@@ -1765,6 +2318,336 @@ class AdminHealthRouteTests(_RouteTestBase):
             with self.subTest(result=result):
                 self.conn.execute("DELETE FROM jobs")
                 self.assertIsNone(self._last_scan_from_folder(result))
+
+
+class AdminPlexConnectTests(_RouteTestBase):
+    """Connect Plex: the routes over plex_link.py. plex.tv and the Plex
+    server are mocked."""
+
+    def setUp(self):
+        super().setUp()
+        _login(self.client, self.admin)
+        patcher = mock.patch.object(plex_link, "watch")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _answer(body):
+        r = mock.Mock()
+        r.status_code = 200
+        r.json.return_value = body
+        return r
+
+    def _plextv(self, method, url, headers=None, params=None, timeout=None):
+        if url == plex_link._PINS_URL:
+            return self._answer({"id": 7, "code": "pincode", "authToken": None, "expiresAt": "2099-01-01T00:00:00Z"})
+        if url.startswith(plex_link._PINS_URL + "/"):
+            return self._answer({"id": 7, "code": "pincode", "authToken": "account-token",
+                                 "expiresAt": "2099-01-01T00:00:00Z"})
+        if url == plex_link._RESOURCES_URL:
+            return self._answer([{"name": "Living room", "provides": "server", "clientIdentifier": "m1",
+                                  "accessToken": "server-token", "owned": True}])
+        return self._answer({"username": "alice"})
+
+    def _connect(self):
+        with mock.patch("plex_link.requests.request", side_effect=self._plextv):
+            resp = self.client.post("/api/admin/plex/connect", json={"url": "http://plex.example:32400"})
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_json()
+
+    def _approve(self):
+        identity = self._answer({"MediaContainer": {"machineIdentifier": "m1"}})
+        with mock.patch("plex_link.requests.request", side_effect=self._plextv), \
+                mock.patch("plex_link.requests.get", return_value=identity):
+            return self.client.get("/api/admin/plex/link").get_json()
+
+    def test_connect_answers_where_to_allow_trobar(self):
+        found = self._connect()
+        self.assertEqual(found["state"], "pending")
+        self.assertTrue(found["url"].startswith("https://app.plex.tv/auth#?"))
+
+    def test_connect_needs_a_valid_url_first(self):
+        with mock.patch("plex_link.requests.request") as request:
+            for url in ("", "not a url"):
+                with self.subTest(url=url):
+                    self.assertEqual(self.client.post("/api/admin/plex/connect", json={"url": url}).status_code, 400)
+        request.assert_not_called()
+
+    def test_no_answer_from_plex_tv_is_a_502_that_says_so(self):
+        with mock.patch("plex_link.requests.request", side_effect=plex_link.requests.ConnectionError()):
+            resp = self.client.post("/api/admin/plex/connect", json={"url": "http://plex.example:32400"})
+        self.assertEqual(resp.status_code, 502)
+        self.assertIn("plex.tv", resp.get_json()["error"])
+
+    def test_allowed_connects_and_the_page_never_gets_the_token(self):
+        self._connect()
+        self.assertEqual(self._approve()["state"], "connected")
+        config = self.client.get("/api/admin/config").get_json()
+        self.assertEqual(config["plex_link"]["state"], "connected")
+        self.assertEqual(config["plex_url"], "http://plex.example:32400")
+        self.assertNotIn("server-token", json.dumps(config))
+        self.assertNotIn("account-token", json.dumps(config))
+
+    def test_saving_a_new_url_keeps_the_connected_token(self):
+        self._connect()
+        self._approve()
+        with mock.patch("plex_client.requests.get", side_effect=plex_link.requests.ConnectionError()):
+            resp = self.client.put("/api/admin/config", json={"plex_url": "http://plex2.example:32400", "plex_token": ""})
+        self.assertEqual(resp.status_code, 200)
+        with db.connection() as conn:
+            self.assertEqual(db.get_config(conn, "plex_url"), "http://plex2.example:32400")
+            self.assertEqual(plex_link.token(conn), "server-token")
+
+    def test_saving_a_pasted_token_replaces_the_connected_one(self):
+        self._connect()
+        self._approve()
+        with mock.patch("plex_client.requests.get", side_effect=plex_link.requests.ConnectionError()):
+            self.client.put("/api/admin/config", json={"plex_url": "http://plex.example:32400", "plex_token": "pasted"})
+        self.assertEqual(self.client.get("/api/admin/config").get_json()["plex_link"]["state"], "pasted")
+
+    def test_a_choice_that_is_not_on_offer_is_a_409(self):
+        resp = self.client.post("/api/admin/plex/choose", json={"server": "m1"})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.get_json()["state"], "none")
+
+    def test_disconnect_forgets_the_token(self):
+        self._connect()
+        self._approve()
+        self.assertEqual(self.client.post("/api/admin/plex/disconnect").get_json()["state"], "none")
+
+    def test_only_the_admin_connects(self):
+        _login(self.client, self.other)
+        with mock.patch("plex_link.requests.request") as request:
+            for method, url in (("post", "/api/admin/plex/connect"), ("get", "/api/admin/plex/link"),
+                                ("post", "/api/admin/plex/choose"), ("post", "/api/admin/plex/disconnect")):
+                with self.subTest(url=url):
+                    self.assertEqual(getattr(self.client, method)(url, json={}).status_code, 403)
+        request.assert_not_called()
+
+
+class AdminJellyfinConnectTests(_RouteTestBase):
+    """Jellyfin's Quick Connect: the routes over jellyfin_link.py. The
+    Jellyfin server is mocked."""
+
+    URL = "http://jellyfin.example:8096"
+
+    def setUp(self):
+        super().setUp()
+        _login(self.client, self.admin)
+        patcher = mock.patch.object(jellyfin_link, "watch")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.enabled = True
+
+    @staticmethod
+    def _answer(body, status=200):
+        r = mock.Mock()
+        r.status_code = status
+        r.content = b"{}" if body is not None else b""
+        r.json.return_value = body
+        return r
+
+    def _server(self, method, url, headers=None, params=None, json=None, timeout=None):
+        path = url[len(self.URL):]
+        if path == "/QuickConnect/Initiate":
+            if not self.enabled:
+                return self._answer(None, 401)
+            return self._answer({"Code": "418093", "Secret": "s" * 64})
+        if path == "/QuickConnect/Connect":
+            return self._answer({"Authenticated": True})
+        if path == "/Users/AuthenticateWithQuickConnect":
+            return self._answer({"AccessToken": "user-token", "ServerId": "srv1",
+                                 "User": {"Id": "u-bob", "Name": "bob"}})
+        return self._answer(None, 204)
+
+    def _connect(self):
+        with mock.patch("jellyfin_link.requests.request", side_effect=self._server):
+            return self.client.post("/api/admin/jellyfin/connect", json={"url": self.URL})
+
+    def _approve(self):
+        info = self._answer({"Id": "srv1"})
+        with mock.patch("jellyfin_link.requests.request", side_effect=self._server), \
+                mock.patch("jellyfin_link.requests.get", return_value=info):
+            return self.client.get("/api/admin/jellyfin/link").get_json()
+
+    def test_connect_answers_the_code_to_show(self):
+        resp = self._connect()
+        self.assertEqual(resp.status_code, 200)
+        found = resp.get_json()
+        self.assertEqual((found["state"], found["code"]), ("pending", "418093"))
+        self.assertNotIn("s" * 64, json.dumps(found))
+
+    def test_connect_needs_a_valid_url_first(self):
+        with mock.patch("jellyfin_link.requests.request") as request:
+            for url in ("", "not a url"):
+                with self.subTest(url=url):
+                    self.assertEqual(self.client.post("/api/admin/jellyfin/connect", json={"url": url}).status_code, 400)
+        request.assert_not_called()
+
+    def test_quick_connect_off_is_a_409_the_page_recognises(self):
+        self.enabled = False
+        resp = self._connect()
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.get_json()["error"], "quick_connect_off")
+
+    def test_no_answer_from_the_server_is_a_502_that_says_so(self):
+        with mock.patch("jellyfin_link.requests.request", side_effect=jellyfin_link.requests.ConnectionError()):
+            resp = self.client.post("/api/admin/jellyfin/connect", json={"url": self.URL})
+        self.assertEqual(resp.status_code, 502)
+        self.assertIn("Jellyfin", resp.get_json()["error"])
+
+    def test_approved_connects_and_the_page_never_gets_the_token(self):
+        self._connect()
+        self.assertEqual(self._approve()["state"], "connected")
+        config = self.client.get("/api/admin/config").get_json()
+        self.assertEqual(config["jellyfin_link"]["state"], "connected")
+        self.assertEqual(config["jellyfin_link"]["account"], "bob")
+        self.assertEqual(config["jellyfin_url"], self.URL)
+        self.assertNotIn("user-token", json.dumps(config))
+
+    def test_saving_a_new_url_keeps_the_connection(self):
+        self._connect()
+        self._approve()
+        resp = self.client.put("/api/admin/config", json={"jellyfin_url": "http://jellyfin2.example:8096",
+                                                          "jellyfin_api_key": "", "jellyfin_username": ""})
+        self.assertEqual(resp.status_code, 200)
+        with db.connection() as conn:
+            self.assertEqual(db.get_config(conn, "jellyfin_url"), "http://jellyfin2.example:8096")
+            self.assertEqual(jellyfin_link.linked_token(conn), "user-token")
+
+    def test_saving_a_pasted_key_replaces_the_connection(self):
+        self._connect()
+        self._approve()
+        with mock.patch("jellyfin_link.requests.request", side_effect=self._server):
+            self.client.put("/api/admin/config", json={"jellyfin_url": self.URL, "jellyfin_api_key": "pasted",
+                                                       "jellyfin_username": "alice"})
+        self.assertEqual(self.client.get("/api/admin/config").get_json()["jellyfin_link"]["state"], "pasted")
+
+    def test_disconnect_forgets_the_token(self):
+        self._connect()
+        self._approve()
+        with mock.patch("jellyfin_link.requests.request", side_effect=self._server):
+            self.assertEqual(self.client.post("/api/admin/jellyfin/disconnect").get_json()["state"], "none")
+
+    def test_only_the_admin_connects(self):
+        _login(self.client, self.other)
+        with mock.patch("jellyfin_link.requests.request") as request:
+            for method, url in (("post", "/api/admin/jellyfin/connect"), ("get", "/api/admin/jellyfin/link"),
+                                ("post", "/api/admin/jellyfin/disconnect")):
+                with self.subTest(url=url):
+                    self.assertEqual(getattr(self.client, method)(url, json={}).status_code, 403)
+        request.assert_not_called()
+
+
+class AdminPlexMirrorConnectTests(AdminPlexConnectTests):
+    """Connect Plex for the mirror target: the same routes with
+    slot "mirror", under the mirror's own keys. Runs the source's tests too
+    (inherited), so the default slot stays the source."""
+
+    MIRROR_URL = "http://plex-mirror.example:32400"
+
+    def _connect_mirror(self):
+        with mock.patch("plex_link.requests.request", side_effect=self._plextv):
+            resp = self.client.post("/api/admin/plex/connect", json={"url": self.MIRROR_URL, "slot": "mirror"})
+        self.assertEqual(resp.status_code, 200)
+        identity = self._answer({"MediaContainer": {"machineIdentifier": "m1"}})
+        with mock.patch("plex_link.requests.request", side_effect=self._plextv), \
+                mock.patch("plex_link.requests.get", return_value=identity):
+            return self.client.get("/api/admin/plex/link?slot=mirror").get_json()
+
+    def _put(self, body):
+        with mock.patch("plex_client.requests.get", side_effect=plex_link.requests.ConnectionError()), \
+                mock.patch("plex_client.requests.request", side_effect=plex_link.requests.ConnectionError()):
+            return self.client.put("/api/admin/config", json=body)
+
+    def test_the_mirror_connects_on_its_own_and_the_page_never_gets_its_token(self):
+        self.assertEqual(self._connect_mirror()["state"], "connected")
+        with mock.patch("plex_client.requests.request", side_effect=plex_link.requests.ConnectionError()):
+            config = self.client.get("/api/admin/config").get_json()
+        self.assertEqual(config["mirror_plex_link"]["state"], "connected")
+        self.assertEqual(config["plex_link"]["state"], "none")
+        self.assertEqual(config["mirror_plex_url"], self.MIRROR_URL)
+        self.assertNotIn("server-token", json.dumps(config))
+        self.assertEqual(db.get_mirror_plex_config(), (self.MIRROR_URL, "server-token"))
+
+    def test_saving_a_new_mirror_url_keeps_its_connected_token(self):
+        self._connect_mirror()
+        self.assertEqual(self._put({"mirror_plex_url": "http://plex3.example:32400", "mirror_plex_token": ""}).status_code, 200)
+        self.assertEqual(db.get_mirror_plex_config(), ("http://plex3.example:32400", "server-token"))
+
+    def test_a_pasted_mirror_token_replaces_the_connected_one(self):
+        self._connect_mirror()
+        self._put({"mirror_plex_url": self.MIRROR_URL, "mirror_plex_token": "pasted"})
+        self.assertEqual(db.get_mirror_plex_config(), (self.MIRROR_URL, "pasted"))
+        with db.connection() as conn:
+            self.assertEqual(plex_link.state(conn, plex_link.MIRROR)["state"], "pasted")
+
+    def test_clearing_the_url_of_a_connected_mirror_asks_for_disconnect_first(self):
+        self._connect_mirror()
+        resp = self._put({"mirror_plex_url": "", "mirror_plex_token": ""})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.get_json()["field"], "mirror_plex_url")
+        self.assertEqual(db.get_mirror_plex_config(), (self.MIRROR_URL, "server-token"))
+        self.client.post("/api/admin/plex/disconnect", json={"slot": "mirror"})
+        self.assertEqual(self._put({"mirror_plex_url": "", "mirror_plex_token": ""}).status_code, 200)
+        with db.connection() as conn:
+            self.assertIsNone(db.get_config(conn, "mirror_plex_url"))
+
+    def test_disconnecting_the_mirror_leaves_the_source_connected(self):
+        self._connect()
+        self._approve()
+        self._connect_mirror()
+        self.assertEqual(self.client.post("/api/admin/plex/disconnect", json={"slot": "mirror"}).get_json()["state"], "none")
+        with db.connection() as conn:
+            self.assertEqual(plex_link.state(conn)["state"], "connected")
+        self.assertIsNone(db.get_mirror_plex_config())
+
+    def test_an_ended_mirror_keeps_its_url_on_the_page(self):
+        self._connect_mirror()
+        with db.connection() as conn, \
+                mock.patch("plex_link.requests.get",
+                           return_value=self._answer({"MediaContainer": {"machineIdentifier": "m1"}})):
+            self.assertTrue(plex_link.token_refused(conn, "server-token", plex_link.MIRROR))
+        with mock.patch("plex_client.requests.request", side_effect=plex_link.requests.ConnectionError()):
+            config = self.client.get("/api/admin/config").get_json()
+        self.assertEqual(config["mirror_plex_link"]["state"], "ended")
+        self.assertEqual(config["mirror_plex_url"], self.MIRROR_URL)
+        self.assertIsNone(db.get_mirror_plex_config())
+
+    def test_an_unknown_slot_is_a_400(self):
+        with mock.patch("plex_link.requests.request") as request:
+            self.assertEqual(self.client.post("/api/admin/plex/connect",
+                                              json={"url": self.MIRROR_URL, "slot": "elsewhere"}).status_code, 400)
+            self.assertEqual(self.client.get("/api/admin/plex/link?slot=elsewhere").status_code, 400)
+        request.assert_not_called()
+
+
+class AdminConfigAcoustidUserKeyTests(_RouteTestBase):
+    """The AcoustID user key, saved beside the application key. AcoustID
+    refuses lookups without one from 1 January 2027."""
+
+    def setUp(self):
+        super().setUp()
+        _login(self.client, self.admin)
+
+    def test_the_user_key_is_saved_trimmed_and_read_back(self):
+        resp = self.client.put("/api/admin/config", json={"acoustid_user_key": " user-key "})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(db.get_config(self.conn, "acoustid_user_key"), "user-key")
+        self.assertEqual(self.client.get("/api/admin/config").get_json()["acoustid_user_key"], "user-key")
+
+    def test_a_blank_user_key_clears_it(self):
+        db.set_config(self.conn, "acoustid_user_key", "user-key")
+        self.conn.commit()
+        self.assertEqual(self.client.put("/api/admin/config", json={"acoustid_user_key": ""}).status_code, 200)
+        self.assertIsNone(db.get_config(self.conn, "acoustid_user_key"))
+        self.assertEqual(self.client.get("/api/admin/config").get_json()["acoustid_user_key"], "")
+
+    def test_saving_other_settings_leaves_the_user_key_alone(self):
+        db.set_config(self.conn, "acoustid_user_key", "user-key")
+        self.conn.commit()
+        self.client.put("/api/admin/config", json={"acoustid_api_key": "app-key"})
+        self.assertEqual(db.get_config(self.conn, "acoustid_user_key"), "user-key")
 
 
 class AdminConfigMirrorShareLocationTests(_RouteTestBase):
@@ -2166,6 +3049,58 @@ class DevicePlaysRouteTests(_RouteTestBase):
         self.assertIsNone(self.conn.execute("SELECT device_id FROM device_plays").fetchone()[0])
 
 
+class KoitoKeyRouteTests(_RouteTestBase):
+    """PUT /api/profile/koito-key: the person's Koito API key, stored
+    encrypted and never returned; /api/koito/status reads with it."""
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"TROBAR_CREDENTIAL_KEY_FILE": str(Path(tmp.name) / "key")})
+        env.start()
+        self.addCleanup(env.stop)
+        _login(self.client, self.owner)
+
+    def _put(self, value):
+        return self.client.put("/api/profile/koito-key", json={"api_key": value})
+
+    def _column(self):
+        return self.conn.execute("SELECT koito_api_key_enc FROM users WHERE id = ?", (self.owner,)).fetchone()[0]
+
+    def test_needs_a_session(self):
+        self.assertEqual(main.app.test_client().put("/api/profile/koito-key", json={"api_key": "k"}).status_code, 401)
+
+    def test_stored_encrypted_never_returned_and_removed_when_empty(self):
+        resp = self._put("  k-invented-123 \n")
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn("k-invented-123", resp.get_data(as_text=True))
+        self.assertNotIn("k-invented-123", self._column())
+        self.assertEqual(credential_store.decrypt(self._column(), self.owner, "koito_api_key"), "k-invented-123")
+        self.assertEqual(resp.get_json()["koito_api_key_state"], "set")
+        self.assertNotIn("koito_api_key_enc", resp.get_json())
+        self.assertNotIn("k-invented-123", self.client.get("/api/profile").get_data(as_text=True))
+        self.assertEqual(self._put("").get_json()["koito_api_key_state"], "none")
+        self.assertIsNone(self._column())
+
+    def test_a_value_that_is_not_text_is_refused(self):
+        bodies: list[object] = [{"api_key": 5}, {}, [], {"api_key": "x" * 501}]
+        for body in bodies:
+            with self.subTest(body=str(body)[:20]):
+                self.assertEqual(self.client.put("/api/profile/koito-key", json=body).status_code, 400)
+
+    def test_the_status_reads_with_the_key_and_tells_refused_from_gated(self):
+        self.conn.execute("UPDATE users SET koito_url = 'http://192.168.1.10:4110' WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        unauthorized = mock.Mock(status_code=401, json=mock.Mock(return_value={"error": "unauthorized"}))
+        with mock.patch.object(main.url_guard.GuardedSession, "get", return_value=unauthorized) as get:
+            self.assertEqual(self.client.get("/api/koito/status").get_json()["state"], "gated")
+            self.assertNotIn("Authorization", get.call_args.kwargs["headers"])
+            self._put("k-invented-123")
+            self.assertEqual(self.client.get("/api/koito/status").get_json()["state"], "refused")
+            self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Token k-invented-123")
+
+
 class SendCredentialRouteTests(_RouteTestBase):
     """PUT /api/profile/send-credentials: stored encrypted, never returned."""
 
@@ -2376,6 +3311,23 @@ class LastfmLinkRouteTests(_RouteTestBase):
         self.assertIsNone(self.conn.execute("SELECT lastfm_session_enc FROM users WHERE id = ?",
                                             (self.owner,)).fetchone()[0])
 
+    def test_a_refused_app_key_says_so_instead_of_try_again(self):
+        self._app()
+        _, state = self._start()
+        auth_lastfm = main.lastfm
+        auth_lastfm._refused.clear()
+        self.addCleanup(auth_lastfm._refused.clear)
+
+        def refuse(api_key, secret, token, api_base=""):
+            auth_lastfm._note_answer(api_key, {"error": 26, "message": "Suspended API key"})
+            return None
+
+        with mock.patch("auth.lastfm.get_session", side_effect=refuse):
+            resp = self.client.get(f"/profile/lastfm/callback?state={state}&token=tok")
+        self.assertIn("lastfm_error=refused", resp.location)
+        self.assertIsNone(self.conn.execute("SELECT lastfm_session_enc FROM users WHERE id = ?",
+                                            (self.owner,)).fetchone()[0])
+
     def test_disconnect_forgets_the_session_and_turns_the_switch_off(self):
         self._app()
         self.conn.execute("UPDATE users SET lastfm_session_enc = ?, lastfm_session_name = 'air' WHERE id = ?",
@@ -2563,6 +3515,28 @@ class DeviceStorageForeignBytesTests(_RouteTestBase):
                 row = self._row()
                 self.assertIsNone(row["b"])
                 self.assertEqual(row["free"], 7)
+
+    def test_usage_of_a_device_deleted_meanwhile_is_404(self):
+        # Another request deletes the device after the access check but
+        # before usage reads the device's own row: the answer is the 404 a
+        # device already gone gets, never a 500.
+        real_required = sync_state.required_track_ids_for_device
+        deleted: list[int] = []
+
+        def required_then_delete(conn, device_id):
+            ids = real_required(conn, device_id)
+            other = db.get_conn()
+            other.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+            other.commit()
+            other.close()
+            deleted.append(device_id)
+            return ids
+
+        _login(self.client, self.owner)
+        with mock.patch.object(sync_state, "required_track_ids_for_device", side_effect=required_then_delete):
+            resp = self.client.get(f"/api/devices/{self.device_id}/usage")
+        self.assertEqual(deleted, [self.device_id])
+        self.assertEqual(resp.status_code, 404)
 
     def test_usage_reports_null_until_a_device_has_measured(self):
         _login(self.client, self.owner)
@@ -2991,6 +3965,161 @@ class SpotifyLinkSubscriptionTests(_RouteTestBase):
         rows = self.conn.execute(
             "SELECT title FROM playlists WHERE source_provider = 'spotify'").fetchall()
         self.assertEqual([r["title"] for r in rows], ["From my account"])
+
+
+class SpotifyLinksWithAnAppTests(_RouteTestBase):
+    """An install with a Spotify app takes no Spotify playlist links
+    (spotify_public_removal.py): adding or refreshing one is refused and
+    says why, and saving the app's credentials queues the removal of those
+    already there. The clients are stubbed: nothing reaches any service."""
+
+    URL = "https://open.spotify.com/playlist/0aBcDeFgHiJkLmNoPqRsTu"
+
+    def _app(self):
+        db.set_config(self.conn, "spotify_client_id", "cid")
+        db.set_config(self.conn, "spotify_client_secret", "csec")
+        self.conn.commit()
+
+    def _add(self, url):
+        with mock.patch.object(main.spotify_public_client, "get_playlist_tracks",
+                               return_value=_ok("Mix", [("A", "B")])) as spotify, \
+                mock.patch.object(main.ytmusic_client, "get_playlist_tracks",
+                                  return_value=_ok("YT", [("A", "B")])) as yt:
+            resp = self.client.post("/api/playlist-subscriptions", json={"url": url})
+        return resp, spotify, yt
+
+    def _forget_jobs(self):
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'spotify_forget' AND state = 'queued'").fetchone()[0]
+
+    def test_adding_a_spotify_link_is_refused_and_says_why(self):
+        self._app()
+        _login(self.client, self.owner)
+        resp, spotify, _yt = self._add(self.URL)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Spotify app", resp.get_json()["error"])
+        spotify.assert_not_called()
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM playlist_subscriptions").fetchone()[0], 0)
+
+    def test_the_app_api_refuses_it_too(self):
+        self._app()
+        _device, token = sync_state.create_device(self.conn, self.owner, "phone")
+        self.conn.commit()
+        with mock.patch.object(main.spotify_public_client, "get_playlist_tracks") as spotify:
+            resp = self.client.post("/api/app/playlist-subscriptions", json={"url": self.URL},
+                                    headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Spotify app", resp.get_json()["error"])
+        spotify.assert_not_called()
+
+    def test_other_links_are_still_taken(self):
+        self._app()
+        _login(self.client, self.owner)
+        resp, _spotify, yt = self._add("https://music.youtube.com/playlist?list=PLabc123")
+        self.assertEqual(resp.status_code, 200)
+        yt.assert_called_once()
+
+    def test_without_an_app_a_spotify_link_is_taken(self):
+        _login(self.client, self.owner)
+        resp, spotify, _yt = self._add(self.URL)
+        self.assertEqual(resp.status_code, 200)
+        spotify.assert_called_once()
+
+    def test_refreshing_one_left_from_before_is_refused(self):
+        _login(self.client, self.owner)
+        resp, _spotify, _yt = self._add(self.URL)
+        sub_id = resp.get_json()["subscription"]["id"]
+        self._app()
+        with mock.patch.object(main.spotify_public_client, "get_playlist_tracks") as spotify:
+            resp = self.client.post(f"/api/playlist-subscriptions/{sub_id}/refresh")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Spotify app", resp.get_json()["error"])
+        spotify.assert_not_called()
+
+    def test_the_listing_says_whether_spotify_links_are_taken(self):
+        _login(self.client, self.owner)
+        self.assertIs(self.client.get("/api/playlist-subscriptions").get_json()["spotify_links"], True)
+        self._app()
+        self.assertIs(self.client.get("/api/playlist-subscriptions").get_json()["spotify_links"], False)
+
+    def test_saving_the_apps_credentials_queues_the_removal(self):
+        _login(self.client, self.owner)
+        self._add(self.URL)
+        _login(self.client, self.admin)
+        resp = self.client.put("/api/admin/config", json={"spotify_client_id": "cid",
+                                                           "spotify_client_secret": "csec",
+                                                           "spotify_remove_links": True})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._forget_jobs(), 1)
+        self.assertEqual(db.get_config(self.conn, "spotify_client_secret"), "csec")
+
+    def _spotify_link_playlists(self):
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM playlists WHERE source_provider = 'spotify_public'").fetchone()[0]
+
+    def test_saving_them_unconfirmed_is_refused_with_the_numbers_and_writes_nothing(self):
+        _login(self.client, self.owner)
+        self._add(self.URL)
+        self._add("https://open.spotify.com/playlist/1aBcDeFgHiJkLmNoPqRsTu")
+        playlists = self._spotify_link_playlists()
+        self.assertEqual(playlists, 2)
+        _login(self.client, self.admin)
+        for confirm in ({}, {"spotify_remove_links": "yes"}):
+            with self.subTest(confirm=confirm):
+                resp = self.client.put("/api/admin/config", json={
+                    "spotify_client_id": "cid", "spotify_client_secret": "csec",
+                    "listenbrainz_similar_artists": True, **confirm})
+                self.assertEqual(resp.status_code, 409)
+                body = resp.get_json()
+                self.assertEqual((body["code"], body["links"], body["playlists"]),
+                                 ("spotify_links_confirm", 2, playlists))
+                self.assertIsNone(db.get_config(self.conn, "spotify_client_secret"))
+                self.assertIsNone(db.get_config(self.conn, "listenbrainz_similar_artists"))
+                self.assertEqual(self._forget_jobs(), 0)
+                self.assertEqual(self.conn.execute(
+                    "SELECT COUNT(*) FROM playlist_subscriptions").fetchone()[0], 2)
+
+    def test_one_credential_saved_alone_asks_nothing(self):
+        _login(self.client, self.owner)
+        self._add(self.URL)
+        _login(self.client, self.admin)
+        resp = self.client.put("/api/admin/config", json={"spotify_client_id": "cid"})
+        self.assertEqual(resp.status_code, 200)
+        # The second one, saved later, completes the app: asked then.
+        resp = self.client.put("/api/admin/config", json={"spotify_client_secret": "csec"})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.get_json()["code"], "spotify_links_confirm")
+
+    def test_a_save_once_the_app_is_there_asks_nothing(self):
+        _login(self.client, self.owner)
+        self._add(self.URL)
+        self._app()
+        _login(self.client, self.admin)
+        resp = self.client.put("/api/admin/config", json={"spotify_client_id": "cid",
+                                                           "spotify_client_secret": "csec2"})
+        self.assertEqual(resp.status_code, 200)
+
+    def test_the_config_says_what_saving_them_removes(self):
+        _login(self.client, self.admin)
+        self.assertEqual(self.client.get("/api/admin/config").get_json()["spotify_links_to_remove"],
+                         {"links": 0, "playlists": 0})
+        _login(self.client, self.owner)
+        self._add(self.URL)
+        _login(self.client, self.admin)
+        self.assertEqual(self.client.get("/api/admin/config").get_json()["spotify_links_to_remove"],
+                         {"links": 1, "playlists": self._spotify_link_playlists()})
+        self.assertEqual(self._spotify_link_playlists(), 1)
+        # With the app, its links are already going: nothing left to warn of.
+        self._app()
+        self.assertEqual(self.client.get("/api/admin/config").get_json()["spotify_links_to_remove"],
+                         {"links": 0, "playlists": 0})
+
+    def test_saving_them_with_no_link_queues_nothing(self):
+        _login(self.client, self.admin)
+        resp = self.client.put("/api/admin/config", json={"spotify_client_id": "cid",
+                                                           "spotify_client_secret": "csec"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._forget_jobs(), 0)
 
 
 class MirrorCopySelectionCarryTests(_RouteTestBase):
@@ -3750,6 +4879,123 @@ class ProviderSwitchTests(_RouteTestBase):
         test.assert_called_once()
         self.assertEqual(self._preview({**self._SUBSONIC, "provider": "jellyfin"}).status_code, 409,
                          "previewing a switch to it is still refused")
+
+    # --- Targets connected with Connect Plex or Quick Connect ---
+
+    def _link_plex(self):
+        with plex_link._transition:
+            plex_link._connect(self.conn, plex_link.SOURCE, "http://plex.local:32400",
+                               {"id": "srv-a", "name": "Music", "token": "server-key"}, "alice")
+            self.conn.commit()
+
+    def _link_jellyfin(self):
+        db.set_config(self.conn, "jellyfin_url", "http://jf.local:8096")
+        db.set_config(self.conn, jellyfin_link.LINKED,
+                      credential_store.encrypt("user-token", jellyfin_link._SERVER, jellyfin_link.LINKED))
+        db.set_config(self.conn, jellyfin_link.LINKED_USER_ID, "jf-alice")
+        self.conn.commit()
+
+    def test_a_connected_plex_is_switched_to_without_a_token(self):
+        self._link_plex()
+        body = {"provider": "plex", "linked": True}
+        reads = []
+
+        def get(endpoint, token, url, params=None, member=None):
+            reads.append((endpoint, token, url))
+            return {"MediaContainer": {}}
+
+        with mock.patch.object(main.plex_client, "_get", side_effect=get), \
+             mock.patch.object(main.playlist_sync, "start_sync", return_value={"status": "started"}) as start:
+            tested = self.client.post("/api/admin/provider/switch/test", json=body)
+            preview = self.client.post("/api/admin/provider/switch/preview", json=body)
+            resp = self.client.post("/api/admin/provider/switch", json={**body, "carry": []})
+        self.assertEqual(tested.get_json()["ok"], True)
+        self.assertEqual(preview.status_code, 200, preview.get_data(as_text=True))
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertIn("/playlists", {e for e, _t, _u in reads})
+        self.assertEqual({(t, u) for _e, t, u in reads}, {("server-key", "http://plex.local:32400")})
+        self.assertEqual(self._provider(), "plex")
+        start.assert_called_once_with(main.plex_client, "plex")
+        self.assertEqual(plex_link.linked_token(self.conn), "server-key", "the switch keeps the connection")
+
+    def test_a_connected_jellyfin_is_switched_to_without_an_api_key(self):
+        self._set_provider("plex")
+        self._link_jellyfin()
+        body = {"provider": "jellyfin", "linked": True}
+
+        def get(endpoint, api_key, url, params=None):
+            self.assertEqual((api_key, url), ("user-token", "http://jf.local:8096"))
+            return {"Id": "jf-alice", "Items": []}
+
+        with mock.patch.object(main.jellyfin_client, "_get", side_effect=get), \
+             mock.patch.object(main.playlist_sync, "start_sync", return_value={"status": "started"}):
+            tested = self.client.post("/api/admin/provider/switch/test", json=body)
+            resp = self.client.post("/api/admin/provider/switch", json={**body, "carry": []})
+        self.assertEqual(tested.get_json()["ok"], True)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertEqual(self._provider(), "jellyfin")
+        self.assertEqual(jellyfin_link.linked_token(self.conn), "user-token", "the switch keeps the connection")
+
+    def test_a_switch_to_a_connection_that_has_ended_changes_nothing(self):
+        # Subsonic has no such connection: its fields are missing.
+        for provider, status in (("plex", 409), ("subsonic", 400)):
+            for step in ("/test", "/preview", ""):
+                with self.subTest(provider + step):
+                    resp = self.client.post("/api/admin/provider/switch" + step,
+                                            json={"provider": provider, "linked": True})
+                    self.assertEqual(resp.status_code, status)
+        self.assertEqual(self._provider(), "jellyfin")
+
+    def test_a_stored_connection_that_fails_its_test_changes_nothing(self):
+        # Still stored, unlike one that has ended: Plex answers an error, or
+        # not at all.
+        self._link_plex()
+        body = {"provider": "plex", "linked": True}
+        http = main.plex_client.requests
+        failed = mock.Mock(status_code=500)
+        failed.raise_for_status.side_effect = http.HTTPError("500")
+        for name, answer in (("refused", {"return_value": failed}),
+                             ("unreachable", {"side_effect": http.ConnectionError("no route")})):
+            with self.subTest(name), mock.patch.object(http, "get", **answer), \
+                 mock.patch.object(main.playlist_sync, "start_sync") as start:
+                tested = self.client.post("/api/admin/provider/switch/test", json=body)
+                resp = self.client.post("/api/admin/provider/switch", json={**body, "carry": []})
+                self.assertEqual((tested.status_code, tested.get_json()["ok"]), (200, False))
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(self._provider(), "jellyfin")
+                self.assertIn("Kids", self._titles())
+                start.assert_not_called()
+                self.assertEqual(plex_link.linked_token(self.conn), "server-key", "the connection is kept")
+
+    def test_a_pasted_token_still_replaces_a_connected_plex(self):
+        self._link_plex()
+        body = {"provider": "plex", "url": "http://plex.local:32400", "token": "pasted"}
+        with mock.patch.object(main.plex_client, "_get", return_value={"MediaContainer": {}}), \
+             mock.patch.object(main.playlist_sync, "start_sync", return_value={"status": "started"}):
+            resp = self.client.post("/api/admin/provider/switch", json=body)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertIsNone(plex_link.linked_token(self.conn))
+        self.assertEqual(plex_link.token(self.conn), "pasted")
+
+    def test_quick_connect_lists_no_members_playlists_to_carry_over_to(self):
+        # The sync reads none of them with a Quick Connect token, so a carried
+        # playlist would never be refreshed. A typed API key does read them.
+        self._link_jellyfin()
+        self.conn.execute("UPDATE users SET jellyfin_user_id = 'jf-bob' WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        asked = []
+
+        def list_playlists(user_id=None):
+            asked.append(user_id)
+            return {"status": "ok", "playlists": []}
+
+        with mock.patch.object(main.jellyfin_client, "list_playlists", side_effect=list_playlists):
+            playlist_sync._target_listing(self.conn, "jellyfin", main.jellyfin_client)
+            self.assertEqual(asked, [None])
+            asked.clear()
+            with provider_config.using("jellyfin", ("http://jf.local:8096", "typed", "jf-alice")):
+                playlist_sync._target_listing(self.conn, "jellyfin", main.jellyfin_client)
+            self.assertEqual(asked, [None, "jf-bob"])
 
     def test_the_switch_endpoints_are_admin_only(self):
         _login(self.client, self.other)
@@ -4843,6 +6089,188 @@ class SourcePrivatePlaylistRouteTests(_RouteTestBase):
 
 
 
+class PlexMemberRouteTests(_RouteTestBase):
+    """A member connects their own Plex account from Profile
+    (plex_member.py): only their own, only when the library source is Plex,
+    and no token ever reaches the page."""
+
+    def setUp(self):
+        super().setUp()
+        db.set_config(self.conn, "provider", "plex")
+        db.set_config(self.conn, "plex_url", "http://plex.example.com:32400")
+        self.conn.commit()
+
+    def _pin(self, user_id):
+        _login(self.client, user_id)
+        answer = {"state": "pending", "expires": "2026-12-12T00:30:00+00:00", "url": "https://app.plex.tv/auth#?x"}
+        with mock.patch.object(user_profile.plex_member, "request_pin", return_value=answer) as pin:
+            resp = self.client.post("/api/profile/plex/connect")
+        return resp, pin
+
+    def test_connect_is_for_the_signed_in_member(self):
+        resp, pin = self._pin(self.other)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(pin.call_args.args[1], self.other)
+        self.assertEqual(resp.get_json()["state"], "pending")
+
+    def test_connect_answers_409_when_the_source_is_not_plex(self):
+        db.set_config(self.conn, "provider", "jellyfin")
+        self.conn.commit()
+        _login(self.client, self.other)
+        resp = self.client.post("/api/profile/plex/connect")
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.get_json()["error"], "The library source isn't Plex any more.")
+
+    def test_connect_answers_502_when_plex_tv_does_not(self):
+        _login(self.client, self.other)
+        with mock.patch.object(user_profile.plex_member, "request_pin",
+                               side_effect=user_profile.plex_link.LinkError("down")):
+            resp = self.client.post("/api/profile/plex/connect")
+        self.assertEqual(resp.status_code, 502)
+
+    def test_link_asks_plex_tv_for_the_signed_in_member_only(self):
+        _login(self.client, self.other)
+        with mock.patch.object(user_profile.plex_member, "check_pending") as check:
+            resp = self.client.get("/api/profile/plex/link")
+        self.assertEqual(resp.status_code, 200)
+        check.assert_called_once()
+        self.assertEqual(check.call_args.args[1], self.other)
+        self.assertEqual(resp.get_json(), {"state": "none"})
+
+    def test_the_profile_says_whether_plex_applies_and_never_shows_a_key(self):
+        self.conn.execute("INSERT INTO plex_members (user_id, token, server_id, account_id, account_name) "
+                          "VALUES (?, ?, 'machine-living', 'uuid-bob', 'bob')",
+                          (self.other, credential_store.encrypt("bobs-key", self.other, "plex_member_token")))
+        self._make_playlist("Bob's", owner_user_id=self.other)
+        self.conn.execute("UPDATE playlists SET source_provider = 'plex'")
+        self.conn.commit()
+        _login(self.client, self.other)
+        body = self.client.get("/api/profile").get_json()
+        self.assertTrue(body["plex_available"])
+        self.assertEqual(body["plex_link"]["state"], "connected")
+        self.assertEqual(body["plex_link"]["account"], "bob")
+        self.assertEqual(body["plex_playlists_owned"], 1)
+        self.assertNotIn("bobs-key", json.dumps(body))
+        _login(self.client, self.owner)
+        self.assertEqual(self.client.get("/api/profile").get_json()["plex_link"], {"state": "none"})
+
+    def test_plex_is_not_offered_for_another_source(self):
+        db.set_config(self.conn, "provider", "jellyfin")
+        self.conn.commit()
+        _login(self.client, self.other)
+        self.assertFalse(self.client.get("/api/profile").get_json()["plex_available"])
+
+    def test_disconnect_forgets_only_the_signed_in_members(self):
+        for user_id in (self.owner, self.other):
+            self.conn.execute("INSERT INTO plex_members (user_id, outcome) VALUES (?, 'ended')", (user_id,))
+        self.conn.commit()
+        _login(self.client, self.other)
+        resp = self.client.delete("/api/profile/plex")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["plex_link"], {"state": "none"})
+        left = [r[0] for r in self.conn.execute("SELECT user_id FROM plex_members")]
+        self.assertEqual(left, [self.owner])
+
+
+class JellyfinMemberRouteTests(_RouteTestBase):
+    """A member confirms their own Jellyfin user from Profile
+    (jellyfin_member.py): only their own, only when the source is Jellyfin
+    read with an API key, and no secret ever reaches the page."""
+
+    def setUp(self):
+        super().setUp()
+        for key, value in (("provider", "jellyfin"), ("jellyfin_url", "http://jellyfin.example.com:8096"),
+                           ("jellyfin_api_key", "api-key"), ("jellyfin_user_id", "user-household")):
+            db.set_config(self.conn, key, value)
+        self.conn.commit()
+
+    def test_confirm_is_for_the_signed_in_member(self):
+        _login(self.client, self.other)
+        answer = {"state": "pending", "code": "418093", "expires": "2026-12-12T00:30:00+00:00"}
+        with mock.patch.object(user_profile.jellyfin_member, "request_code", return_value=answer) as code:
+            resp = self.client.post("/api/profile/jellyfin/confirm")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(code.call_args.args[1], self.other)
+        self.assertEqual(resp.get_json(), answer)
+
+    def test_confirm_answers_409_when_members_cant_confirm(self):
+        db.set_config(self.conn, "provider", "plex")
+        self.conn.commit()
+        _login(self.client, self.other)
+        resp = self.client.post("/api/profile/jellyfin/confirm")
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.get_json()["error"], "Members can't confirm a Jellyfin account on this server now.")
+
+    def test_confirm_says_when_quick_connect_is_off(self):
+        _login(self.client, self.other)
+        with mock.patch.object(user_profile.jellyfin_member, "request_code",
+                               side_effect=user_profile.jellyfin_link.QuickConnectOff("off")):
+            resp = self.client.post("/api/profile/jellyfin/confirm")
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("Quick Connect is turned off", resp.get_json()["error"])
+
+    def test_confirm_answers_502_when_the_server_does_not(self):
+        _login(self.client, self.other)
+        with mock.patch.object(user_profile.jellyfin_member, "request_code",
+                               side_effect=user_profile.jellyfin_link.LinkError("down")):
+            resp = self.client.post("/api/profile/jellyfin/confirm")
+        self.assertEqual(resp.status_code, 502)
+
+    def test_the_check_asks_for_the_signed_in_member_only(self):
+        _login(self.client, self.other)
+        with mock.patch.object(user_profile.jellyfin_member, "check_pending") as check:
+            resp = self.client.get("/api/profile/jellyfin/confirm")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(check.call_args.args[1], self.other)
+        self.assertEqual(resp.get_json(), {"state": "none"})
+
+    def test_cancel_drops_only_the_signed_in_members_code(self):
+        for user_id in (self.owner, self.other):
+            self.conn.execute("INSERT INTO jellyfin_members (user_id, pending) VALUES (?, ?)",
+                              (user_id, json.dumps({"code": "1", "expires": "2099-01-01T00:00:00+00:00"})))
+        self.conn.commit()
+        _login(self.client, self.other)
+        resp = self.client.delete("/api/profile/jellyfin/confirm")
+        self.assertEqual(resp.get_json(), {"state": "none"})
+        left = [r[0] for r in self.conn.execute("SELECT user_id FROM jellyfin_members WHERE pending IS NOT NULL")]
+        self.assertEqual(left, [self.owner])
+
+    def test_the_profile_says_whether_jellyfin_applies_and_never_shows_a_secret(self):
+        self.conn.execute("UPDATE users SET jellyfin_user_id = 'user-bob' WHERE id = ?", (self.other,))
+        self.conn.execute("INSERT INTO jellyfin_members (user_id, confirmed_id, account_name, confirmed_at, pending) "
+                          "VALUES (?, 'user-bob', 'bob', '2026-12-10T22:00:00+00:00', NULL)", (self.other,))
+        self._make_playlist("Bob's", owner_user_id=self.other)
+        self.conn.execute("UPDATE playlists SET source_provider = 'jellyfin'")
+        self.conn.commit()
+        _login(self.client, self.other)
+        body = self.client.get("/api/profile").get_json()
+        self.assertTrue(body["jellyfin_available"])
+        self.assertEqual(body["jellyfin_member"]["state"], "confirmed")
+        self.assertEqual(body["jellyfin_member"]["account"], "bob")
+        self.assertEqual(body["jellyfin_playlists_owned"], 1)
+        self.assertNotIn("api-key", json.dumps(body))
+        _login(self.client, self.owner)
+        self.assertEqual(self.client.get("/api/profile").get_json()["jellyfin_member"], {"state": "none"})
+
+    def test_jellyfin_is_not_offered_for_another_source(self):
+        db.set_config(self.conn, "provider", "plex")
+        self.conn.commit()
+        _login(self.client, self.other)
+        self.assertFalse(self.client.get("/api/profile").get_json()["jellyfin_available"])
+
+    def test_remove_forgets_only_the_signed_in_members_user(self):
+        for user_id in (self.owner, self.other):
+            self.conn.execute("UPDATE users SET jellyfin_user_id = ? WHERE id = ?", (f"user-{user_id}", user_id))
+        self.conn.commit()
+        _login(self.client, self.other)
+        resp = self.client.delete("/api/profile/jellyfin")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["jellyfin_member"], {"state": "none"})
+        mapped = dict(self.conn.execute("SELECT id, jellyfin_user_id FROM users WHERE id IN (?, ?)",
+                                        (self.owner, self.other)).fetchall())
+        self.assertEqual(mapped, {self.owner: f"user-{self.owner}", self.other: None})
+
+
 class SubsonicUsernameClaimTests(_RouteTestBase):
     """A member's Navidrome username: proved once with its password, which
     is never kept; one member per Navidrome user; limited failed proofs; an
@@ -5424,6 +6852,178 @@ class AdminConfigSpotifyExperimentalToggleTests(_RouteTestBase):
         self.assertEqual(db.get_config(self.conn, "spotify_client_id"), "cid")
         self.assertEqual(db.get_config(self.conn, "spotify_client_secret"), "csec")
 
+    def _linked_with_credentials(self):
+        db.set_config(self.conn, "spotify_client_id", "cid")
+        db.set_config(self.conn, "spotify_client_secret", "csec")
+        self.conn.execute("UPDATE users SET spotify_refresh_token='rt', spotify_user_id='sp' WHERE id=?",
+                          (self.admin,))
+        self.conn.commit()
+
+    def _forget_jobs(self):
+        return self.conn.execute("SELECT COUNT(*) FROM jobs WHERE type = 'spotify_forget'").fetchone()[0]
+
+    def test_clearing_the_credentials_disconnects_everyone(self):
+        self._linked_with_credentials()
+        _login(self.client, self.admin)
+        resp = self.client.put("/api/admin/config", json={"spotify_client_secret": "",
+                                                           "spotify_disconnect_everyone": True})
+        self.assertEqual(resp.status_code, 200)
+        row = self.conn.execute("SELECT spotify_refresh_token, spotify_user_id FROM users WHERE id=?",
+                                (self.admin,)).fetchone()
+        self.assertEqual(tuple(row), (None, None))
+        self.assertEqual(self._forget_jobs(), 1)
+
+    def test_entering_the_credentials_again_restores_a_link_left_without_them(self):
+        # An older version emptied them without ending the links; at startup
+        # such a link starts its 5 days (spotify_expiry.reconcile_app).
+        self.conn.execute("UPDATE users SET spotify_refresh_token='rt', spotify_user_id='sp', "
+                          "spotify_link_rejected_at='2026-12-11 03:00:00' WHERE id=?", (self.admin,))
+        self.conn.commit()
+        _login(self.client, self.admin)
+        resp = self.client.put("/api/admin/config", json={"spotify_client_id": "cid", "spotify_client_secret": "csec"})
+        self.assertEqual(resp.status_code, 200)
+        row = self.conn.execute("SELECT spotify_refresh_token, spotify_link_rejected_at FROM users WHERE id=?",
+                                (self.admin,)).fetchone()
+        self.assertEqual(tuple(row), ("rt", None))
+
+    def test_emptying_a_credential_unconfirmed_is_refused_and_writes_nothing(self):
+        self._linked_with_credentials()
+        _login(self.client, self.admin)
+        for confirm in ({}, {"spotify_disconnect_everyone": "yes"}):
+            with self.subTest(confirm=confirm):
+                resp = self.client.put("/api/admin/config", json={
+                    "spotify_client_secret": "", "listenbrainz_similar_artists": True, **confirm})
+                self.assertEqual(resp.status_code, 409)
+                self.assertEqual(resp.get_json()["code"], "spotify_disconnect_confirm")
+                self.assertEqual(db.get_config(self.conn, "spotify_client_secret"), "csec")
+                # Nothing else in the same Save was written either.
+                self.assertIsNone(db.get_config(self.conn, "listenbrainz_similar_artists"))
+                self.assertEqual(self.conn.execute("SELECT spotify_refresh_token FROM users WHERE id=?",
+                                                   (self.admin,)).fetchone()[0], "rt")
+                self.assertEqual(self._forget_jobs(), 0)
+
+    def test_the_pages_own_defaults_saved_after_a_failed_load_are_refused(self):
+        # What the Administration page sends if its GET failed: its defaults,
+        # Spotify fields blank, read from the page itself.
+        html = (Path(main.__file__).parent / "templates" / "index.html").read_text()
+        block = html[html.index("adminConfig: {"):]
+        block = block[:block.index("},") + 1]
+        self.assertIn("spotify_client_id: ''", block)
+        self.assertIn("spotify_client_secret: ''", block)
+        defaults = {k: "" for k in re.findall(r"(\w+): ''", block)}
+        self._linked_with_credentials()
+        _login(self.client, self.admin)
+        resp = self.client.put("/api/admin/config", json=defaults)
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(self.conn.execute("SELECT spotify_refresh_token FROM users WHERE id=?",
+                                           (self.admin,)).fetchone()[0], "rt")
+        self.assertEqual(self._forget_jobs(), 0)
+
+    def test_emptying_a_credential_with_nobody_linked_needs_no_confirmation(self):
+        db.set_config(self.conn, "spotify_client_id", "cid")
+        db.set_config(self.conn, "spotify_client_secret", "csec")
+        self.conn.commit()
+        _login(self.client, self.admin)
+        resp = self.client.put("/api/admin/config", json={"spotify_client_secret": ""})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(db.get_config(self.conn, "spotify_client_secret"))
+
+    def test_a_loaded_page_saves_without_asking_when_the_credentials_were_already_empty(self):
+        # An install whose credentials an older version emptied without
+        # ending any link: the GET sends them back blank, and a Save of
+        # another setting must neither ask nor delete.
+        self._linked_with_credentials()
+        db.set_config(self.conn, "spotify_client_id", None)
+        db.set_config(self.conn, "spotify_client_secret", None)
+        self.conn.commit()
+        _login(self.client, self.admin)
+        loaded = self.client.get("/api/admin/config").get_json()
+        self.assertEqual((loaded["spotify_client_id"], loaded["spotify_client_secret"]), ("", ""))
+        loaded["scan_interval_hours"] = 12
+        resp = self.client.put("/api/admin/config", json=loaded)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertEqual(self.conn.execute("SELECT spotify_refresh_token FROM users WHERE id=?",
+                                           (self.admin,)).fetchone()[0], "rt")
+        self.assertEqual(self._forget_jobs(), 0)
+        self.assertEqual(db.get_config(self.conn, "scan_interval_hours"), "12")
+
+    def test_changing_the_credentials_keeps_the_links(self):
+        self._linked_with_credentials()
+        _login(self.client, self.admin)
+        self.client.put("/api/admin/config", json={"spotify_client_id": "cid2", "spotify_client_secret": "csec2"})
+        row = self.conn.execute("SELECT spotify_refresh_token FROM users WHERE id=?", (self.admin,)).fetchone()
+        self.assertEqual(row["spotify_refresh_token"], "rt")
+        self.assertEqual(self._forget_jobs(), 0)
+
+
+class SpotifyForgetWiringTests(unittest.TestCase):
+    """The deletion of an unlinked Spotify account's playlists: its job, and
+    the check after every playlist sync (see test_spotify_forget)."""
+
+    def test_the_job_is_registered_on_the_short_lane(self):
+        self.assertIs(jobs._HANDLERS.get(spotify_forget.JOB_TYPE), spotify_forget.run_job)
+        self.assertEqual(jobs._LANE_BY_TYPE.get(spotify_forget.JOB_TYPE), jobs.LANE_SHORT)
+
+    def test_starting_the_worker_checks_for_playlists_kept_from_before(self):
+        for started, checks in ((True, 1), (False, 0)):
+            with self.subTest(started=started), \
+                    mock.patch.object(main.jobs, "start_worker", return_value=started), \
+                    mock.patch.object(main.spotify_forget, "queue_if_pending") as check, \
+                    mock.patch.object(main.spotify_expiry, "reconcile_app"), \
+                    mock.patch.object(main.plex_link, "resume"), \
+                    mock.patch.object(main.jellyfin_link, "resume"):
+                main._start_background_work()
+            self.assertEqual(check.call_count, checks)
+
+    def test_starting_the_background_work_ends_links_left_without_the_app(self):
+        for started in (True, False):
+            with self.subTest(started=started), \
+                    mock.patch.object(main.jobs, "start_worker", return_value=started), \
+                    mock.patch.object(main.spotify_forget, "queue_if_pending"), \
+                    mock.patch.object(main.spotify_expiry, "reconcile_app") as reconcile, \
+                    mock.patch.object(main.plex_link, "resume"), \
+                    mock.patch.object(main.jellyfin_link, "resume"):
+                main._start_background_work()
+            # Restoring is the admin's save: a restart must not clear an
+            # app refusal's stamp and start its 5 days again.
+            reconcile.assert_called_once_with(mock.ANY, restore=False)
+
+    def test_an_idle_worker_looks_for_ended_links_every_ten_minutes(self):
+        self.assertIn(main._queue_spotify_deadlines, jobs._idle_hooks)
+        with mock.patch.object(main, "_spotify_deadline_checked", 0.0), \
+                mock.patch.object(main.spotify_forget, "queue_if_pending") as check, \
+                mock.patch.object(main.time, "monotonic", side_effect=[1000.0, 1300.0, 1601.0]):
+            for _ in range(3):
+                main._queue_spotify_deadlines()
+        self.assertEqual(check.call_count, 2)
+
+    def test_starting_the_background_work_resumes_a_pending_plex_pin(self):
+        with mock.patch.object(main.jobs, "start_worker", return_value=False), \
+                mock.patch.object(main.spotify_expiry, "reconcile_app"), \
+                mock.patch.object(main.plex_link, "resume") as resume, \
+                mock.patch.object(main.jellyfin_link, "resume"):
+            main._start_background_work()
+        resume.assert_called_once()
+
+    def test_starting_the_background_work_resumes_a_pending_jellyfin_code(self):
+        with mock.patch.object(main.jobs, "start_worker", return_value=False), \
+                mock.patch.object(main.spotify_expiry, "reconcile_app"), \
+                mock.patch.object(main.plex_link, "resume"), \
+                mock.patch.object(main.jellyfin_link, "resume") as resume:
+            main._start_background_work()
+        resume.assert_called_once()
+
+    def test_a_playlist_sync_checks_for_unlinked_playlists_after_it_runs(self):
+        outcomes: list[dict[str, object]] = [{"side_effect": RuntimeError("failed")}, {"return_value": {}}]
+        for outcome in outcomes:
+            with mock.patch.object(main.playlist_sync, "sync_playlists", new=mock.Mock(**outcome)), \
+                    mock.patch.object(main, "_active_provider_id", return_value="subsonic"), \
+                    mock.patch.object(main.db, "connection"), \
+                    mock.patch.object(spotify_forget, "queue_if_pending") as check:
+                with contextlib.suppress(RuntimeError):
+                    main._run_playlist_sync({}, lambda *a, **k: None)
+            check.assert_called_once()
+
 
 class AdminJobsRouteTests(_RouteTestBase):
     """#297 step 2: the admin background-jobs panel — the user-visible payoff
@@ -5813,6 +7413,16 @@ class SelectionsTableRouteTests(_RouteTestBase):
         self.conn.commit()
         self.assertEqual(self._count(self.owner), 0)
 
+    def test_it_also_says_what_they_take_on_the_device(self):
+        self._toggle(self.owner, True)
+        self.conn.execute("UPDATE device_track_state SET status = 'downloaded'")
+        self.conn.execute("UPDATE device_track_state SET bytes_on_device = 5000 WHERE track_id = ?", (self.ids[0],))
+        self.conn.commit()
+        got = self.client.post("/api/selections/removal-count", json={
+            "type": "album", "target": "Glass Meridian||Latitude", "device_id": self.device}).get_json()
+        # The reported size where the device gave one, the file's otherwise.
+        self.assertEqual(got, {"tracks": 3, "bytes": 5000 + 1 + 1})
+
     def test_only_tracks_on_the_device_count(self):
         self._toggle(self.owner, True)  # still pending: nothing to delete yet
         self.assertEqual(self._count(self.owner), 0)
@@ -6000,9 +7610,9 @@ class BasketFanOutTests(_RouteTestBase):
         self.conn.commit()
         _login(self.client, self.owner)
 
-    def _add_to_basket(self, item_type, target):
+    def _add_to_basket(self, item_type, target, device_ids=None):
         resp = self.client.post("/api/basket", json={
-            "type": item_type, "target": target, "device_ids": [self.device]})
+            "type": item_type, "target": target, "device_ids": device_ids or [self.device]})
         self.assertEqual(resp.status_code, 200)
 
     def _basket_count(self):
@@ -6050,6 +7660,63 @@ class BasketFanOutTests(_RouteTestBase):
         self.assertEqual(self._basket_count(), 0)
         self.assertEqual(self._selection_count(), 2)
 
+    def test_each_device_is_recomputed_once_and_gets_every_item(self):
+        """A device is recomputed once per fan-out, after its last item, not
+        once per item: each recompute resolves all of the device's selections,
+        which held the write lock for seconds on a large library."""
+        for artist in ("A", "B", "C"):
+            self.conn.execute(
+                "INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                "VALUES (?, ?, 'X', 'T', 1, 0)", (f"{artist}/X/t.flac", artist))
+        self.conn.commit()
+        for artist in ("A", "B", "C"):
+            self._add_to_basket("artist", artist)
+        recomputed = []
+        real = selection_store.recompute_device_state
+
+        def counting(conn, device_id, **kwargs):
+            recomputed.append(device_id)
+            return real(conn, device_id, **kwargs)
+
+        with mock.patch.object(selection_store, "recompute_device_state", side_effect=counting), \
+                mock.patch.object(sync_state, "recompute_device_state", side_effect=counting):
+            resp = self.client.post("/api/basket/fan-out", json={"device_ids": [self.device]})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([self.device], recomputed)
+        pending = self.conn.execute(
+            "SELECT COUNT(*) FROM device_track_state WHERE device_id = ? AND status = 'pending'",
+            (self.device,)).fetchone()[0]
+        self.assertEqual(3, pending)
+
+    def test_an_item_for_two_devices_recomputes_both(self):
+        """An item staged for two devices reaches both: each is recomputed,
+        once, and gets its tracks. The second device has no other item, so
+        only this one can bring it up to date."""
+        second, _ = sync_state.create_device(self.conn, self.owner, "owner-dev-2")
+        for artist in ("A", "B"):
+            self.conn.execute(
+                "INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                "VALUES (?, ?, 'X', 'T', 1, 0)", (f"{artist}/X/t.flac", artist))
+        self.conn.commit()
+        self._add_to_basket("artist", "A", [self.device, second])
+        self._add_to_basket("artist", "B")
+        recomputed = []
+        real = selection_store.recompute_device_state
+
+        def counting(conn, device_id, **kwargs):
+            recomputed.append(device_id)
+            return real(conn, device_id, **kwargs)
+
+        with mock.patch.object(selection_store, "recompute_device_state", side_effect=counting), \
+                mock.patch.object(sync_state, "recompute_device_state", side_effect=counting):
+            resp = self.client.post("/api/basket/fan-out", json={"device_ids": [self.device, second]})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(sorted([self.device, second]), sorted(recomputed))
+        pending = dict(self.conn.execute(
+            "SELECT device_id, COUNT(*) FROM device_track_state WHERE status = 'pending' "
+            "GROUP BY device_id").fetchall())
+        self.assertEqual({self.device: 2, second: 1}, pending)
+
     def _insert_legacy_row(self, item_type, target):
         # Simulates a basket_items row from before #501 (or #434, or type
         # validation existed at all) -- inserted directly with its own
@@ -6089,6 +7756,87 @@ class BasketFanOutTests(_RouteTestBase):
         body = resp.get_json()
         self.assertEqual(body["count"], 1)
         self.assertEqual(body["skipped"], 1)
+
+
+class BasketSentTests(_RouteTestBase):
+    """GET /api/basket/sent: what the caller sent and isn't all on the device
+    yet, each with how many tracks are still to go."""
+
+    def setUp(self):
+        super().setUp()
+        self.device, _ = sync_state.create_device(self.conn, self.owner, "owner-dev")
+        self.tracks = [self.conn.execute(
+            "INSERT INTO tracks (relative_path, artist, album, title, size, mtime) VALUES (?, 'A', 'B', ?, 1, 0)",
+            (f"t{n}.flac", f"T{n}")).lastrowid for n in range(3)]
+        self.conn.commit()
+        _login(self.client, self.owner)
+
+    def _send(self, user=None):
+        resp = self.client.post("/api/basket", json={"type": "artist", "target": "A", "device_ids": [self.device]})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self.client.post("/api/basket/fan-out", json={"device_ids": [self.device]}).status_code, 200)
+        return self.conn.execute("SELECT id FROM selections WHERE type = 'artist' AND target = 'A'").fetchone()["id"]
+
+    def _downloaded(self, *track_ids):
+        self.conn.executemany("UPDATE device_track_state SET status = 'downloaded' WHERE device_id = ? AND track_id = ?",
+                              [(self.device, t) for t in track_ids])
+        self.conn.commit()
+
+    def _sent(self, also=""):
+        return self.client.get("/api/basket/sent" + (f"?also={also}" if also else "")).get_json()
+
+    def test_a_sent_item_counts_its_tracks_to_go_and_leaves_once_all_are_on(self):
+        self.assertEqual(self._sent(), [])
+        sel = self._send()
+        self.assertEqual(self.client.get("/api/basket").get_json(), [])  # no longer waiting to send
+        self.assertEqual(self._sent(), [{"selection_id": sel, "device_id": self.device, "type": "artist",
+                                         "target": "A", "title": "A", "source_provider": None,
+                                         "pending": 3, "total": 3}])
+        self._downloaded(*self.tracks[:2])
+        self.assertEqual([e["pending"] for e in self._sent()], [1])
+        self._downloaded(self.tracks[2])
+        self.assertEqual(self._sent(), [])
+
+    def test_each_item_counts_its_own_tracks_and_one_on_leaves_while_another_waits(self):
+        b = [self.conn.execute(
+            "INSERT INTO tracks (relative_path, artist, album, title, size, mtime) VALUES (?, 'B', 'C', ?, 1, 0)",
+            (f"b{n}.flac", f"B{n}")).lastrowid for n in range(2)]
+        self.conn.commit()
+        self._send()
+        self.client.post("/api/basket", json={"type": "artist", "target": "B", "device_ids": [self.device]})
+        self.client.post("/api/basket/fan-out", json={"device_ids": [self.device]})
+        self.assertEqual({e["target"]: e["pending"] for e in self._sent()}, {"A": 3, "B": 2})
+        self._downloaded(*self.tracks)  # all of A is on; B still waits on the same device
+        self.assertEqual({e["target"]: e["pending"] for e in self._sent()}, {"B": 2})
+        self._downloaded(*b)
+
+    def test_an_item_the_page_listed_comes_back_once_on_the_device(self):
+        sel = self._send()
+        self._downloaded(*self.tracks)
+        self.assertEqual([(e["pending"], e["total"]) for e in self._sent(f"{sel}:{self.device}")], [(0, 3)])
+        for junk in ("junk,1:x,:", "1:²", "²:1"):
+            self.assertEqual(self._sent(junk), [], junk)  # a malformed also is ignored
+
+    def test_an_item_whose_tracks_all_left_the_library_is_not_listed_even_when_asked(self):
+        sel = self._send()
+        self._downloaded(*self.tracks)
+        self.conn.execute("UPDATE tracks SET deleted_at = datetime('now')")
+        self.conn.commit()
+        self.assertEqual(self._sent(f"{sel}:{self.device}"), [])
+
+    def test_an_item_removed_from_the_device_is_not_listed_even_when_asked(self):
+        sel = self._send()
+        self.client.post("/api/selections/toggle-device",
+                         json={"type": "artist", "target": "A", "device_id": self.device, "checked": False})
+        self.assertEqual(self._sent(f"{sel}:{self.device}"), [])
+
+    def test_only_the_callers_own(self):
+        self._send()
+        _login(self.client, self.other)
+        self.assertEqual(self._sent(), [])
+
+    def test_needs_a_session(self):
+        self.assertEqual(main.app.test_client().get("/api/basket/sent").status_code, 401)
 
 
 class PerDeviceBasketTests(_RouteTestBase):
@@ -8081,7 +9829,7 @@ class IntegrationServerRouteTests(_RouteTestBase):
 
 class SourceHealthRouteTests(_RouteTestBase):
     """The alert surfaces of source_health: GET /api/admin/source-health for
-    the header line and Administration, admins only, and GET
+    the list on Status, admins only, and GET
     /api/integrations/playlist-sources for an integration token."""
 
     def setUp(self):
@@ -8826,7 +10574,7 @@ class HistorySourceOutageTests(_RouteTestBase):
             top = self._app_get("/api/app/suggestions/most-played")
             web = self.client.get("/api/suggestions").get_json()
         expected = {"lastfm": "error", "listenbrainz": "unconfigured", "maloja": "unconfigured",
-                             "device_plays": "unconfigured"}
+                             "koito": "unconfigured", "device_plays": "unconfigured"}
         self.assertEqual((sug["sources"], top["sources"]), (expected, expected))
         self.assertIsInstance(web, list, "the web route keeps its bare list")
 
@@ -8863,6 +10611,28 @@ class HistorySourceOutageTests(_RouteTestBase):
                 self.assertEqual(self._held(), {"downloaded": 2})
         body = resp.get_json()
         self.assertEqual((resp.status_code, body["reason"], body["tracks"]), (200, "lastfm_unavailable", 2))
+
+    def _refused_top_albums(self, username, key, *args, **kwargs):
+        main.lastfm._note_answer(key or main.lastfm.LASTFM_API_KEY or "k", {"error": 26, "message": "Suspended"})
+        return None
+
+    def test_an_autofit_refresh_with_a_refused_key_keeps_the_set_and_says_whose(self):
+        self._autofit_all_downloaded()
+        main.lastfm._refused.clear()
+        self.addCleanup(main.lastfm._refused.clear)
+        owner = self.conn.execute("SELECT owner_user_id FROM devices WHERE id = ?", (self.device,)).fetchone()[0]
+        db.set_config(self.conn, "lastfm_api_key_default", "the-default")
+        for own_key, whose in ((None, "server"), ("owners-key", "own")):
+            with self.subTest(whose):
+                main.lastfm._refused.clear()
+                self.conn.execute("UPDATE users SET lastfm_api_key = ? WHERE id = ?", (own_key, owner))
+                self.conn.commit()
+                with mock.patch.object(main.lastfm, "top_albums", side_effect=self._refused_top_albums):
+                    with self.assertLogs("main", level="WARNING"):
+                        resp = self.client.post(f"/api/devices/{self.device}/autofit", json={})
+                self.assertEqual(self._held(), {"downloaded": 2})
+                body = resp.get_json()
+                self.assertEqual((body["reason"], body["refused"], body["tracks"]), ("lastfm_refused", whose, 2))
 
     def test_a_limit_change_during_a_lastfm_outage_keeps_the_set(self):
         self._autofit_all_downloaded()
@@ -9282,7 +11052,7 @@ class DeviceFileTranscodeTests(_RouteTestBase):
     def _start(self, content=b"ID3mp3bytes"):
         """A stand-in for transcode.start that writes where the real one
         would: into out_dir when the route passes one."""
-        def start(abs_path, fmt, nice_level, out_dir=None):
+        def start(abs_path, fmt, nice_level, out_dir=None, kbps=None):
             if out_dir is not None:
                 out_dir.mkdir(parents=True, exist_ok=True)
             return self._encode(0, content, out_dir=out_dir)
@@ -9290,6 +11060,34 @@ class DeviceFileTranscodeTests(_RouteTestBase):
 
     def _cached_files(self):
         return sorted(p.name for p in self.cache.glob("*.mp3")) if self.cache.exists() else []
+
+    def test_an_opus_track_is_encoded_at_no_more_than_its_own_bitrate(self):
+        # 720,000 bytes over 60 s is 96 kbit/s: encoded at 96k, not the
+        # device's 320k. An MP3 beside it is sent as it is.
+        (self._music / "a" / "o.opus").write_bytes(b"OggSopus")
+        (self._music / "a" / "m.mp3").write_bytes(b"ID3mp3source")
+        ids = []
+        for name, size in (("o.opus", 720_000), ("m.mp3", 12)):
+            cur = self.conn.execute(
+                "INSERT INTO tracks (relative_path, artist, album, title, size, duration, mtime, lossless) "
+                "VALUES (?, 'A', 'Al', ?, ?, 60, 0, 0)", (f"a/{name}", name, size))
+            ids.append(sync_state._new_id(cur))
+            self.conn.execute("INSERT INTO device_track_state (device_id, track_id, status, updated_at) "
+                              "VALUES (?, ?, 'pending', datetime('now'))", (self.device_id, ids[-1]))
+        self.conn.commit()
+        start = self._start()
+        with mock.patch.object(main.transcode, "ffmpeg_available", return_value=True), \
+                mock.patch.object(main.transcode, "start", start):
+            got = []
+            for track in ids:
+                resp = self.client.get(f"/api/device/file/{track}",
+                                       headers={"Authorization": f"Bearer {self.token}"})
+                got.append((resp.status_code, resp.get_data()))
+                resp.close()
+        self.assertEqual(got, [(200, b"ID3mp3bytes"), (200, b"ID3mp3source")])
+        self.assertEqual(start.call_count, 1)
+        self.assertEqual(start.call_args.args[0], self._music / "a" / "o.opus")
+        self.assertEqual(start.call_args.kwargs["kbps"], 96)
 
     def test_a_second_fetch_is_served_from_the_cache_without_encoding(self):
         start = self._start()
@@ -9508,6 +11306,16 @@ class SpotifyLinkRouteTests(_RouteTestBase):
         self.assertIn("spotify_experimental_enabled", body)
         self.assertFalse(body["spotify_experimental_enabled"])
 
+    def test_tidal_is_available_only_with_the_app_s_id_and_secret(self):
+        _login(self.client, self.owner)
+        self.assertFalse(self.client.get("/api/profile").get_json()["tidal_available"])
+        db.set_config(self.conn, "tidal_client_id", "id")
+        self.conn.commit()
+        self.assertFalse(self.client.get("/api/profile").get_json()["tidal_available"])
+        db.set_config(self.conn, "tidal_client_secret", "secret")
+        self.conn.commit()
+        self.assertTrue(self.client.get("/api/profile").get_json()["tidal_available"])
+
     def test_profile_reports_experimental_flag_once_enabled(self):
         self._enable()
         _login(self.client, self.owner)
@@ -9517,33 +11325,175 @@ class SpotifyLinkRouteTests(_RouteTestBase):
     def test_disconnect_clears_the_link(self):
         self._enable()
         self.conn.execute(
-            "UPDATE users SET spotify_refresh_token=?, spotify_user_id=?, spotify_display_name=? WHERE id=?",
-            ("rt", "sp-user", "Alice", self.owner))
+            "UPDATE users SET spotify_refresh_token=?, spotify_user_id=?, spotify_display_name=?, "
+            "spotify_linked_at=?, spotify_link_rejected_at=? WHERE id=?",
+            ("rt", "sp-user", "Alice", "2026-06-01 03:00:00", "2026-12-01 03:00:00", self.owner))
         self.conn.commit()
         _login(self.client, self.owner)
         resp = self.client.delete("/api/profile/spotify")
         self.assertEqual(resp.status_code, 200)
         self.assertFalse(resp.get_json()["spotify_connected"])
+        self.assertIsNone(resp.get_json()["spotify_link"]["ended"])
         row = self.conn.execute(
-            "SELECT spotify_refresh_token, spotify_user_id, spotify_display_name "
-            "FROM users WHERE id=?", (self.owner,)).fetchone()
-        self.assertEqual(tuple(row), (None, None, None))
+            "SELECT spotify_refresh_token, spotify_user_id, spotify_display_name, spotify_linked_at, "
+            "spotify_link_rejected_at FROM users WHERE id=?", (self.owner,)).fetchone()
+        self.assertEqual(tuple(row), (None, None, None, None, None))
 
-    def test_disconnect_refuses_when_the_flag_is_off(self):
-        # #398: the whole surface is gated, not just connect/callback — a
-        # stale bookmark/direct call to DELETE must not work either, since
-        # the Profile button it comes from is hidden in this state.
+    def test_the_profile_tells_how_long_the_link_lasts_and_when_an_ended_one_goes(self):
+        self._enable()
+        db.set_config(self.conn, "spotify_client_id", "cid")
+        db.set_config(self.conn, "spotify_client_secret", "csec")
+        self.conn.execute("UPDATE users SET spotify_refresh_token='rt', spotify_display_name='Alice', "
+                          "spotify_linked_at='2026-12-10 08:00:00' WHERE id=?", (self.owner,))
+        self.conn.commit()
+        _login(self.client, self.owner)
+        with mock.patch("user_profile.spotify_token.unseal", return_value="rt"):
+            body = self.client.get("/api/profile").get_json()
+            self.assertTrue(body["spotify_connected"])
+            self.assertTrue(body["spotify_available"])
+            self.assertEqual((body["spotify_link"]["linked_at"], body["spotify_link"]["expires_at"]),
+                             ("2026-12-10 08:00:00", "2027-06-10 08:00:00"))
+            # Left without the app's credentials: the token is there, the
+            # link can't be used.
+            self.conn.execute("UPDATE users SET spotify_link_rejected_at='2026-12-11 03:00:00' WHERE id=?",
+                              (self.owner,))
+            db.set_config(self.conn, "spotify_client_secret", None)
+            self.conn.commit()
+            body = self.client.get("/api/profile").get_json()
+        self.assertFalse(body["spotify_connected"])
+        self.assertFalse(body["spotify_available"])
+        self.assertEqual(body["spotify_link"]["ended"],
+                         {"at": "2026-12-11 03:00:00", "delete_at": "2026-12-16 03:00:00", "why": "no_app",
+                          "playlists": 0})
+
+    def test_disconnect_works_when_the_flag_is_off(self):
+        # Spotify's terms: a way to disconnect at any time. The switch only
+        # pauses syncing, so a member still linked can always leave.
         self.conn.execute(
             "UPDATE users SET spotify_refresh_token=?, spotify_user_id=?, spotify_display_name=? WHERE id=?",
             ("rt", "sp-user", "Alice", self.owner))
         self.conn.commit()
         _login(self.client, self.owner)
         resp = self.client.delete("/api/profile/spotify")
-        self.assertEqual(resp.status_code, 400)
-        # And the link survives -- refusing must not have side-effected it.
+        self.assertEqual(resp.status_code, 200)
         row = self.conn.execute(
             "SELECT spotify_refresh_token FROM users WHERE id=?", (self.owner,)).fetchone()
-        self.assertEqual(row["spotify_refresh_token"], "rt")
+        self.assertIsNone(row["spotify_refresh_token"])
+
+    def test_disconnect_queues_the_deletion(self):
+        self.conn.execute("UPDATE users SET spotify_refresh_token='rt' WHERE id=?", (self.owner,))
+        self.conn.commit()
+        _login(self.client, self.owner)
+        self.client.delete("/api/profile/spotify")
+        queued = self.conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'spotify_forget' AND state = 'queued'").fetchone()[0]
+        self.assertEqual(queued, 1)
+
+    # Keep a copy (spotify_keep.py).
+
+    def _keep_fixture(self):
+        """The owner linked as Spotify user owner-sp, with one playlist they
+        made (one matched entry, one missing) and one they follow."""
+        self.conn.execute("UPDATE users SET spotify_refresh_token='rt', spotify_user_id='owner-sp' WHERE id=?",
+                          (self.owner,))
+        track = self.conn.execute(
+            "INSERT INTO tracks (relative_path, artist, title, album, size, mtime) "
+            "VALUES ('a/one.flac', 'Lib Artist', 'Lib One', 'Lib Album', 1, 1)").lastrowid
+        ids = {}
+        for title, maker in (("Mine", "owner-sp"), ("Followed", "someone-else")):
+            pid = self.conn.execute(
+                "INSERT INTO playlists (title, source_provider, source_playlist_id, owner_user_id, source_owner, "
+                "last_synced_at) VALUES (?, 'spotify', ?, ?, ?, datetime('now'))",
+                (title, f"sp-{title}", self.owner, maker)).lastrowid
+            self.conn.execute("INSERT INTO playlist_tracks (playlist_id, position, artist, title, matched_track_id) "
+                              "VALUES (?, 0, 'Sp Artist', 'Sp One', ?)", (pid, track))
+            self.conn.execute("INSERT INTO playlist_tracks (playlist_id, position, artist, title) "
+                              "VALUES (?, 1, 'Sp Artist', 'Sp Missing')", (pid,))
+            ids[title] = pid
+        self.conn.commit()
+        _login(self.client, self.owner)
+        return ids
+
+    def test_keep_summary_counts_own_and_followed(self):
+        self._keep_fixture()
+        self.assertEqual(self.client.get("/api/profile/spotify/keep").get_json(),
+                         {"own": 1, "own_missing": 1, "kept": 0, "followed": 1, "unknown": 0, "total": 2})
+
+    def test_the_list_says_which_playlists_are_own(self):
+        ids = self._keep_fixture()
+        rows = {r["id"]: r for r in self.client.get("/api/provider/playlists").get_json()}
+        self.assertIs(rows[ids["Mine"]]["spotify_own"], True)
+        self.assertIs(rows[ids["Followed"]]["spotify_own"], False)
+
+    def test_keep_one_makes_a_playlist_of_their_own(self):
+        ids = self._keep_fixture()
+        resp = self.client.post("/api/profile/spotify/keep", json={"playlist_id": ids["Mine"], "keep_missing": False})
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["kept"], 1)
+        row = self.conn.execute("SELECT title, source_provider, owner_user_id FROM playlists WHERE id = ?",
+                                (body["playlist_ids"][0],)).fetchone()
+        self.assertEqual(tuple(row), ("Mine", "trobar", self.owner))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?",
+                                           (body["playlist_ids"][0],)).fetchone()[0], 1)
+
+    def test_keep_refuses_a_followed_playlist_and_someone_elses(self):
+        ids = self._keep_fixture()
+        other = self._make_user("keep-other")
+        bobs = self.conn.execute(
+            "INSERT INTO playlists (title, source_provider, source_playlist_id, owner_user_id, source_owner) "
+            "VALUES ('Bob', 'spotify', 'sp-bob', ?, 'owner-sp')", (other,)).lastrowid
+        self.conn.commit()
+        for pid in (ids["Followed"], bobs, 99999):
+            resp = self.client.post("/api/profile/spotify/keep", json={"playlist_id": pid})
+            self.assertEqual(resp.status_code, 400, pid)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM playlists WHERE source_provider = 'trobar'").fetchone()[0], 0)
+
+    def test_keep_all_copies_only_their_own(self):
+        self._keep_fixture()
+        body = self.client.post("/api/profile/spotify/keep", json={}).get_json()
+        self.assertEqual(body["kept"], 1)
+        self.assertEqual([r[0] for r in self.conn.execute(
+            "SELECT title FROM playlists WHERE source_provider = 'trobar'")], ["Mine"])
+
+    def test_keep_checks_its_body(self):
+        ids = self._keep_fixture()
+        for body in ({"keep_missing": "yes"}, {"playlist_id": "1"}, {"playlist_id": True}, [1]):
+            resp = self.client.post("/api/profile/spotify/keep", json=body)
+            self.assertEqual(resp.status_code, 400, body)
+        self.assertEqual(self.client.delete("/api/profile/spotify", json={"keep_copies": 1}).status_code, 400)
+        self.assertEqual(self.conn.execute("SELECT source_provider FROM playlists WHERE id = ?",
+                                           (ids["Mine"],)).fetchone()[0], "spotify")
+
+    def test_disconnect_with_keep_copies_keeps_own_in_place(self):
+        ids = self._keep_fixture()
+        resp = self.client.delete("/api/profile/spotify", json={"keep_copies": True})
+        self.assertEqual(resp.status_code, 200)
+        providers = dict(self.conn.execute("SELECT id, source_provider FROM playlists").fetchall())
+        self.assertEqual(providers, {ids["Mine"]: "trobar", ids["Followed"]: "spotify"})
+        self.assertIsNone(self.conn.execute("SELECT spotify_refresh_token FROM users WHERE id = ?",
+                                            (self.owner,)).fetchone()[0])
+
+    def test_keep_without_keep_missing_keeps_the_missing_entries(self):
+        ids = self._keep_fixture()
+        body = self.client.post("/api/profile/spotify/keep", json={"playlist_id": ids["Mine"]}).get_json()
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?",
+                                           (body["playlist_ids"][0],)).fetchone()[0], 2)
+
+    def test_keep_copies_then_disconnect_keeping_copies_keeps_each_once(self):
+        self._keep_fixture()
+        self.client.post("/api/profile/spotify/keep", json={})
+        self.assertEqual(self.client.get("/api/profile/spotify/keep").get_json()["kept"], 1)
+        self.assertEqual(self.client.delete("/api/profile/spotify", json={"keep_copies": True}).status_code, 200)
+        self.assertEqual([r[0] for r in self.conn.execute(
+            "SELECT title FROM playlists WHERE source_provider = 'trobar'")], ["Mine"])
+
+    def test_disconnect_without_keep_copies_keeps_nothing(self):
+        self._keep_fixture()
+        self.client.delete("/api/profile/spotify")
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM playlists WHERE source_provider = 'trobar'").fetchone()[0], 0)
 
     def test_connect_400s_when_flag_off_even_if_configured(self):
         # Credentials alone are not enough -- the experimental toggle is a
@@ -9575,6 +11525,62 @@ class SpotifyLinkRouteTests(_RouteTestBase):
         row = self.conn.execute(
             "SELECT spotify_refresh_token FROM users WHERE id=?", (self.owner,)).fetchone()
         self.assertIsNone(row["spotify_refresh_token"])
+
+    def _callback(self):
+        """The callback, with the flag on and Spotify answering: the code
+        exchange returns refresh token "r" for Spotify account sp-1."""
+        self._enable()
+        spotify = mock.MagicMock()
+        spotify.authorize_access_token.return_value = {"access_token": "a", "refresh_token": "r"}
+        with mock.patch.object(auth, "_spotify_oauth_client", return_value=spotify), \
+                mock.patch.object(auth.spotify_client, "get_current_user", return_value={
+                    "status": "ok", "user_id": "sp-1", "display_name": "Owner on Spotify"}):
+            return self.client.get("/profile/spotify/callback", follow_redirects=False)
+
+    def _spotify_link(self):
+        return tuple(self.conn.execute(
+            "SELECT spotify_refresh_token, spotify_user_id, spotify_display_name FROM users WHERE id=?",
+            (self.owner,)).fetchone())
+
+    def test_the_callback_stores_the_token_encrypted(self):
+        self.conn.execute("UPDATE users SET spotify_link_rejected_at = '2026-12-01 03:00:00' WHERE id = ?",
+                          (self.owner,))
+        self.conn.commit()
+        _login(self.client, self.owner)
+        resp = self._callback()
+        self.assertNotIn("spotify_error", resp.location)
+        stored, sp_user, name = self._spotify_link()
+        self.assertEqual((sp_user, name), ("sp-1", "Owner on Spotify"))
+        # When, so the Profile can warn before Spotify's 6 months are up.
+        self.assertEqual(self.conn.execute(
+            "SELECT spotify_linked_at >= datetime('now', '-1 minute') FROM users WHERE id = ?",
+            (self.owner,)).fetchone()[0], 1)
+        # Encrypted at rest: not stored as Spotify sent it, and it reads back.
+        self.assertNotEqual(stored, "r")
+        self.assertEqual(spotify_token.unseal(stored, self.owner), "r")
+        self.assertTrue(self.client.get("/api/profile").get_json()["spotify_connected"])
+        self.assertIsNone(self.conn.execute("SELECT spotify_link_rejected_at FROM users WHERE id = ?",
+                                            (self.owner,)).fetchone()[0], "connected again: no longer refused")
+
+    def test_with_an_unusable_credential_key_the_callback_stores_nothing(self):
+        # Refused, as for Tidal, not stored unencrypted; a link already
+        # there is left as it was.
+        _login(self.client, self.owner)
+        self.conn.execute("UPDATE users SET spotify_refresh_token = 'old-rt', spotify_user_id = 'sp-0', "
+                          "spotify_display_name = 'Before' WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        key = Path(db.DATA_DIR) / "credential_key"
+        saved = key.read_bytes() if key.exists() else None
+        key.write_bytes(b"short")
+        try:
+            resp = self._callback()
+        finally:
+            if saved is None:
+                key.unlink()
+            else:
+                key.write_bytes(saved)
+        self.assertIn("spotify_error=1", resp.location)
+        self.assertEqual(self._spotify_link(), ("old-rt", "sp-0", "Before"))
 
 
 class LibraryScanBackgroundRouteTests(_RouteTestBase):
@@ -9941,6 +11947,42 @@ class DeviceManifestRouteTests(_RouteTestBase):
             "SELECT dts.status FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
             "WHERE dts.device_id = ? AND t.relative_path = 'rt/1.flac'", (self.device,)).fetchone()
         self.assertEqual(state["status"], "downloaded")
+
+    def test_manifest_matches_tagged_files_and_rejects_bad_tags(self):
+        self.conn.execute("UPDATE tracks SET duration = 200 WHERE relative_path = 'rt/1.flac'")
+        self.conn.commit()
+        auth = {"Authorization": f"Bearer {self.token}"}
+        entry = {"path": "Mine/ti.flac", "artist": "ar", "album": "al", "title": "ti", "duration": 200.4}
+        resp = self.client.post("/api/device/manifest", headers=auth,
+                                json={"paths": ["Mine/ti.flac"], "tagged": [entry]})
+        self.assertEqual(resp.get_json(), {"matched": 1, "unmatched": 0, "by_tags": 1})
+        for bad in ("nope", [{**entry, "title": 3}], [{**entry, "duration": "200"}],
+                    [{**entry, "duration": True}], [{**entry, "duration": -1}], [{k: v for k, v in entry.items() if k != "album"}]):
+            resp = self.client.post("/api/device/manifest", headers=auth,
+                                    json={"paths": ["Mine/ti.flac"], "tagged": bad})
+            self.assertEqual(resp.status_code, 400, bad)
+
+    def test_held_matches_only_a_track_about_to_download_and_takes_it_off_the_list(self):
+        track = self.conn.execute("SELECT id FROM tracks WHERE relative_path = 'rt/1.flac'").fetchone()[0]
+        self.conn.execute("UPDATE tracks SET duration = 200 WHERE id = ?", (track,))
+        auth = {"Authorization": f"Bearer {self.token}"}
+        entry = {"path": "Mine/ti.flac", "artist": "Ar", "album": "Al", "title": "Ti", "duration": 200}
+        body = {"paths": ["Mine/ti.flac"], "tagged": [entry]}
+        # Not wanted yet: nothing.
+        self.conn.commit()
+        self.assertEqual(self.client.post("/api/device/held", headers=auth, json=body).get_json(),
+                         {"matched": 0, "paths": []})
+        self.conn.execute("INSERT INTO device_track_state (device_id, track_id, status) VALUES (?, ?, 'pending')",
+                          (self.device, track))
+        self.conn.commit()
+        changes = self.client.get("/api/device/changes", headers=auth).get_json()
+        self.assertEqual([t["track_id"] for t in changes["to_download"]], [track])  # the control
+        self.assertEqual(self.client.post("/api/device/held", headers=auth, json=body).get_json(),
+                         {"matched": 1, "paths": ["Mine/ti.flac"]})
+        changes = self.client.get("/api/device/changes", headers=auth).get_json()
+        self.assertEqual(changes["to_download"], [])
+        for bad in ({"paths": "x"}, {"paths": [], "tagged": [{**entry, "duration": "1"}]}):
+            self.assertEqual(self.client.post("/api/device/held", headers=auth, json=bad).status_code, 400)
 
     def test_manifest_rejects_non_list_paths(self):
         resp = self.client.post(
@@ -10584,6 +12626,32 @@ class DeviceChangesContinuesRematchTests(_RouteTestBase):
         types = [r["type"] for r in self.conn.execute("SELECT type FROM jobs")]
         self.assertIn("provenance_rematch", types)
 
+    def test_a_track_left_out_of_a_sync_is_still_offered_after_the_rematch(self):
+        # What a client does at the end of a sync that ran out of room: it
+        # fetches its fingerprints, those of the track left out included, and
+        # pushes every one back. The next sync downloads that track.
+        ids = {}
+        for n, status in ((1, "downloaded"), (2, "pending")):
+            ids[status] = self.conn.execute(
+                "INSERT INTO tracks (relative_path, artist, album, title, track_no, size, mtime, "
+                "fingerprint, fingerprint_seq) VALUES (?, 'Aphelion', 'Parallax', ?, ?, 1, 0, ?, ?)",
+                (f"Aphelion/Parallax/{n}.flac", f"Song {n}", n, f"FP{n}", n)).lastrowid
+            self.conn.execute("INSERT INTO device_track_state (device_id, track_id, status) VALUES (?, ?, ?)",
+                              (self.device, ids[status], status))
+        self.conn.commit()
+        auth = {"Authorization": f"Bearer {self.token}"}
+        entries = self.client.get("/api/device/fingerprints", headers=auth).get_json()["entries"]
+        self.assertEqual({e["track_id"] for e in entries}, set(ids.values()))
+        self.assertEqual(self.client.post("/api/device/provenance", json={"entries": entries},
+                                          headers=auth).status_code, 200)
+
+        with mock.patch.object(main.provenance, "_verify_track_fingerprint", return_value=True):
+            self.assertEqual(main.provenance.rematch_device({"device_id": self.device})["matched"], 2)
+
+        states = {r["track_id"]: r["status"] for r in self.conn.execute(
+            "SELECT track_id, status FROM device_track_state WHERE device_id = ?", (self.device,))}
+        self.assertEqual(states, {ids["downloaded"]: "downloaded", ids["pending"]: "pending"})
+
     def test_a_sync_queues_nothing_when_no_recovery_is_underway(self):
         # The overwhelmingly common case — this must add no queue churn.
         self.assertEqual(self._changes().status_code, 200)
@@ -10645,6 +12713,71 @@ class DeviceUnknownTracksRouteTests(_RouteTestBase):
         _login(self.client, self._make_user("intruder"))
         self.assertEqual(
             self.client.get(f"/api/devices/{self.device}/unknown-tracks").status_code, 403)
+
+
+class DeviceGoneTracksRouteTests(_RouteTestBase):
+    """A device's tracks whose files left the library: a count on the web's
+    device list and the paths, read-only, for its note."""
+
+    def setUp(self):
+        super().setUp()
+        self.device, _token = sync_state.create_device(self.conn, self.owner, "Alice's phone")
+        self.other_device, _token = sync_state.create_device(self.conn, self.owner, "Alice's tablet")
+        rows = (
+            ("Corvid Choir/Late Light/07 Feathers.flac", "Corvid Choir", "Late Light", "Feathers", 7,
+             self.device, "gone", None),
+            # Delivered under an older name: the device holds that one.
+            ("Aphelion/Parallax/01 Apoapsis.flac", "Aphelion", "Parallax", "Apoapsis", 1,
+             self.device, "gone", "Aphelion (old)/01 Apoapsis.flac"),
+            ("Aphelion/Parallax/02 Perihelion.flac", "Aphelion", "Parallax", "Perihelion", 2,
+             self.device, "downloaded", None),
+            ("Aphelion/Parallax/03 Syzygy.flac", "Aphelion", "Parallax", "Syzygy", 3,
+             self.other_device, "gone", None),
+        )
+        for path, artist, album, title, track_no, device, status, delivered in rows:
+            track = self.conn.execute(
+                "INSERT INTO tracks (relative_path, artist, album, title, track_no, size, mtime) "
+                "VALUES (?, ?, ?, ?, ?, 1, 0)", (path, artist, album, title, track_no)).lastrowid
+            self.conn.execute(
+                "INSERT INTO device_track_state (device_id, track_id, status, delivered_path) VALUES (?, ?, ?, ?)",
+                (device, track, status, delivered))
+        self.conn.commit()
+
+    def _listed(self, device_id):
+        return next(d for d in self.client.get("/api/devices").get_json() if d["id"] == device_id)
+
+    def test_the_device_list_counts_each_devices_gone_tracks(self):
+        _login(self.client, self.owner)
+        self.assertEqual((2, 1), (self._listed(self.device)["gone_count"],
+                                  self._listed(self.other_device)["gone_count"]))
+
+    def test_the_paths_are_the_names_on_the_device(self):
+        _login(self.client, self.owner)
+        resp = self.client.get(f"/api/devices/{self.device}/gone-tracks")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(["Aphelion (old)/01 Apoapsis.flac", "Corvid Choir/Late Light/07 - Feathers.flac"],
+                         [r["path"] for r in resp.get_json()])
+        # The same names the device itself is given.
+        changes = sync_state.get_changes(self.conn, self.device)
+        self.assertEqual({r["path"] for r in resp.get_json()}, {t["relative_path"] for t in changes["gone"]})
+
+    def test_a_device_with_none_lists_none(self):
+        _login(self.client, self.owner)
+        self.conn.execute("DELETE FROM device_track_state WHERE status = 'gone'")
+        self.conn.commit()
+        self.assertEqual(0, self._listed(self.device)["gone_count"])
+        self.assertEqual([], self.client.get(f"/api/devices/{self.device}/gone-tracks").get_json())
+
+    def test_only_who_may_see_the_device_gets_the_paths(self):
+        self.assertNotEqual(200, self.client.get(f"/api/devices/{self.device}/gone-tracks").status_code)
+        _login(self.client, self.other)
+        self.assertEqual(403, self.client.get(f"/api/devices/{self.device}/gone-tracks").status_code)
+
+    def test_the_integration_api_shape_is_unchanged(self):
+        _token_id, token = sync_state.create_integration_token(self.conn, self.admin, "Test token")
+        rows = self.client.get("/api/integrations/devices", headers={"Authorization": f"Bearer {token}"}).get_json()
+        phone = next(d for d in rows if d["id"] == self.device)  # the control: the device is listed
+        self.assertNotIn("gone_count", phone)
 
 
 class EnrollmentRouteTests(_RouteTestBase):
@@ -11264,6 +13397,20 @@ class ProfileHideZeroMatchPlaylistsRouteTests(_RouteTestBase):
         self.assertIs(resp.get_json()["hide_zero_match_playlists"], False)
 
 
+
+def _lb_listens(*albums):
+    """A ListenBrainz /listens payload, newest first: (artist, album, how many
+    listens) each, all within the last hour, so inside any rolling window."""
+    import time as _time
+    now = int(_time.time()) - 60
+    listens = []
+    for artist, album, n in albums:
+        for _ in range(n):
+            now -= 1
+            listens.append({"listened_at": now, "track_metadata": {
+                "artist_name": artist, "release_name": album, "track_name": f"{album} track"}})
+    return {"payload": {"listens": listens}}
+
 class MostPlayedRouteTests(_RouteTestBase):
     """#267: /api/suggestions/most-played — merges both configured
     sources, dedupes, sorts by playcount, and clamps a garbage ?limit
@@ -11290,9 +13437,7 @@ class MostPlayedRouteTests(_RouteTestBase):
         lastfm_body = {"topalbums": {"album": [
             {"artist": {"name": "A"}, "name": "Low playcount", "playcount": "5"},
         ]}}
-        lb_body = {"payload": {"release_groups": [
-            {"artist_name": "B", "release_group_name": "High playcount", "listen_count": 99},
-        ]}}
+        lb_body = _lb_listens(("B", "High playcount", 9))  # the last 6 months, from listens
         _login(self.client, self.owner)
         with mock.patch("requests.get", side_effect=[
             self._mock_response(lastfm_body), self._mock_response(lb_body)]):
@@ -11309,16 +13454,14 @@ class MostPlayedRouteTests(_RouteTestBase):
             "UPDATE users SET lastfm_username = 'alice', lastfm_api_key = 'k', "
             "listenbrainz_username = 'alice' WHERE id = ?", (self.owner,))
         self.conn.commit()
-        lb_body = {"payload": {"release_groups": [
-            {"artist_name": "B", "release_group_name": "High playcount", "listen_count": 99},
-        ]}}
+        lb_body = _lb_listens(("B", "High playcount", 9))
         _login(self.client, self.owner)
         with mock.patch("requests.get", side_effect=[
                 requests.ConnectionError("down"), self._mock_response(lb_body)]):
             body = self.client.get("/api/suggestions/most-played?with_sources=1").get_json()
         self.assertEqual([r["album"] for r in body["items"]], ["High playcount"])
         self.assertEqual(body["sources"], {"lastfm": "error", "listenbrainz": "ok", "maloja": "unconfigured",
-                             "device_plays": "unconfigured"})
+                             "koito": "unconfigured", "device_plays": "unconfigured"})
 
     def test_fresh_asks_the_service_again(self):
         # The module turns the cache off; here it is on, as in production.
@@ -11364,7 +13507,7 @@ class MostPlayedRouteTests(_RouteTestBase):
         self.assertEqual(set(body), {"items", "sources"})
         self.assertEqual(body["sources"], {"lastfm": "unconfigured", "listenbrainz": "unconfigured",
                                            "maloja": "unconfigured",
-                             "device_plays": "unconfigured"})
+                             "koito": "unconfigured", "device_plays": "unconfigured"})
 
     def test_garbage_limit_falls_back_to_default_instead_of_500ing(self):
         _login(self.client, self.owner)
@@ -11392,12 +13535,18 @@ class MostPlayedRouteTests(_RouteTestBase):
         self._configure_both_services()
         _login(self.client, self.owner)
         with mock.patch("requests.get", return_value=self._mock_response(
-                {"topalbums": {"album": []}, "payload": {"release_groups": []}})) as get:
+                {"topalbums": {"album": []}, "payload": {"release_groups": [], "listens": []}})) as get:
             resp = self.client.get("/api/suggestions/most-played?period=12month")
         self.assertEqual(resp.status_code, 200)
         lastfm_call, listenbrainz_call = get.call_args_list
         self.assertEqual(lastfm_call.kwargs["params"]["period"], "12month")
-        self.assertEqual(listenbrainz_call.kwargs["params"]["range"], "year")
+        # The last year is a rolling window, read from listens, not the
+        # calendar-year statistics.
+        self.assertTrue(listenbrainz_call.args[0].endswith("/1/user/alice/listens"))
+        with mock.patch("requests.get", return_value=self._mock_response(
+                {"topalbums": {"album": []}, "payload": {"release_groups": []}})) as get:
+            self.client.get("/api/suggestions/most-played?period=overall")
+        self.assertEqual(get.call_args_list[1].kwargs["params"]["range"], "all_time")
 
 
 class MalojaRouteTests(_RouteTestBase):
@@ -11440,6 +13589,31 @@ class MalojaRouteTests(_RouteTestBase):
         self.assertEqual(resp.get_json()["field"], "maloja_url")
         self.assertEqual(self.client.get("/api/profile").get_json()["maloja_url"], "http://192.168.1.10:42010")
         self.assertEqual(self.client.put("/api/profile", json={"maloja_url": ""}).get_json()["maloja_url"], None)
+
+    def test_the_profile_stores_a_koito_url_and_refuses_a_bad_one(self):
+        _login(self.client, self.owner)
+        resp = self.client.put("/api/profile", json={"koito_url": " http://192.168.1.10:4110 "})
+        self.assertEqual((resp.status_code, resp.get_json()["koito_url"]), (200, "http://192.168.1.10:4110"))
+        for bad, word in (("koito.local", "Koito URL"), ("http://127.0.0.1:4110", "Loopback")):
+            with self.subTest(url=bad):
+                resp = self.client.put("/api/profile", json={"koito_url": bad})
+                self.assertEqual((resp.status_code, resp.get_json()["field"]), (400, "koito_url"))
+                self.assertIn(word, resp.get_json()["error"])
+        self.assertEqual(self.client.get("/api/profile").get_json()["koito_url"], "http://192.168.1.10:4110")
+        self.assertIsNone(self.client.put("/api/profile", json={"koito_url": ""}).get_json()["koito_url"])
+
+    def test_the_koito_status_says_ok_gated_or_unreachable(self):
+        _login(self.client, self.owner)
+        self.assertEqual(self.client.get("/api/koito/status").get_json(),
+                         {"configured": False, "state": "unreachable"})
+        self.conn.execute("UPDATE users SET koito_url = 'http://192.168.1.10:4110' WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        for status, state in ((200, "ok"), (401, "gated"), (500, "unreachable")):
+            answer = mock.Mock(status_code=status, json=mock.Mock(return_value={"items": []}),
+                               raise_for_status=mock.Mock(side_effect=OSError("x") if status >= 400 else None))
+            with self.subTest(status=status), self._http(return_value=answer):
+                self.assertEqual(self.client.get("/api/koito/status").get_json(),
+                                 {"configured": True, "state": state})
 
     def test_lan_addresses_are_accepted(self):
         # A Maloja on the home network is the main use: no DNS involved here.
@@ -11588,8 +13762,13 @@ class SuggestionsPeriodMappingRouteTests(_RouteTestBase):
                 {"payload": {"release_groups": [], "listens": []}})) as get:
             resp = self.client.get("/api/suggestions?period=1month")
         self.assertEqual(resp.status_code, 200)
+        # The last month is a rolling window, read from listens: no calendar statistics.
+        self.assertFalse([c for c in get.call_args_list if "/stats/" in c.args[0]])
+        with mock.patch("requests.get", return_value=self._mock_response(
+                {"payload": {"release_groups": [], "listens": []}})) as get:
+            self.client.get("/api/suggestions?period=overall")
         ranges = [c.kwargs["params"]["range"] for c in get.call_args_list if "range" in c.kwargs.get("params", {})]
-        self.assertEqual(ranges, ["month"])
+        self.assertEqual(ranges, ["all_time"])
 
 
 class LibraryAlbumTracksRouteTests(_RouteTestBase):
@@ -11782,13 +13961,13 @@ class LibraryAlbumArtistTests(_RouteTestBase):
             return text
 
         self.assertEqual(fill("playlistUploaded", "other", title="Mix", matched=1, n=14),
-                         "« Mix » envoyée : 1 sur 14 titres associés.")
+                         "« Mix » envoyée\u00a0: 1 sur 14 titres associés.")
         self.assertEqual(fill("playlistUploaded", "one", title="Mix", matched=1, n=1),
-                         "« Mix » envoyée : 1 sur 1 titre associé.")
+                         "« Mix » envoyée\u00a0: 1 sur 1 titre associé.")
         self.assertEqual(fill("playlistUploadReplaced", "other", title="Mix", matched=1, n=14),
-                         "« Mix » remplacée : 1 sur 14 titres associés.")
+                         "« Mix » remplacée\u00a0: 1 sur 14 titres associés.")
         self.assertEqual(fill("playlistUploadReplaced", "one", title="Mix", matched=0, n=1),
-                         "« Mix » remplacée : 0 sur 1 titre associé.")
+                         "« Mix » remplacée\u00a0: 0 sur 1 titre associé.")
         self.assertEqual(fill("mirrorSomeOnTarget", "other", on=1, n=14, provider="Plex"),
                          "1 sur 14 morceaux sur Plex")
         self.assertEqual(fill("mirrorSomeOnTarget", "one", on=1, n=1, provider="Plex"),
@@ -12378,6 +14557,84 @@ class DeviceSelfServiceRouteTests(_RouteTestBase):
                 self.assertEqual(resp.status_code, 400)
         self.assertEqual(self._status(self.phone), "downloaded")
 
+    def _bytes(self, device):
+        return self.conn.execute(
+            "SELECT bytes_on_device FROM device_track_state WHERE device_id = ? AND track_id = ?",
+            (device, self.track)).fetchone()[0]
+
+    def test_an_ack_records_the_calling_devices_bytes(self):
+        resp = self.client.post("/api/device/ack",
+                                json={"track_id": self.track, "status": "downloaded", "bytes_on_device": 0},
+                                headers=self._as(self.phone_token))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual((self._bytes(self.phone), self._bytes(self.other_phone)), (0, None))
+
+    def test_an_ack_without_bytes_is_accepted(self):
+        resp = self.client.post("/api/device/ack", json={"track_id": self.track, "status": "downloaded"},
+                                headers=self._as(self.phone_token))
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(self._bytes(self.phone))
+
+    def test_a_malformed_ack_is_a_400_not_a_500(self):
+        good = {"track_id": self.track, "status": "downloaded", "bytes_on_device": 7}
+        bodies = [
+            {k: v for k, v in good.items() if k != "track_id"},
+            {k: v for k, v in good.items() if k != "status"},
+            {**good, "track_id": "x"}, {**good, "track_id": str(self.track)}, {**good, "track_id": 1.5},
+            {**good, "track_id": True}, {**good, "track_id": None},
+            {**good, "status": "deleted"}, {**good, "status": None},
+            {**good, "bytes_on_device": "7"}, {**good, "bytes_on_device": -1},
+            {**good, "bytes_on_device": 7.5}, {**good, "bytes_on_device": False},
+            [good], "downloaded", 5,
+        ]
+        for body in bodies:
+            with self.subTest(body=body):
+                resp = self.client.post("/api/device/ack", json=body, headers=self._as(self.phone_token))
+                self.assertEqual(resp.status_code, 400)
+                self.assertTrue(resp.get_json()["error"])
+        resp = self.client.post("/api/device/ack", data="{not json", content_type="application/json",
+                                headers=self._as(self.phone_token))
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual((self._status(self.phone), self._bytes(self.phone)), ("downloaded", None))
+
+    def _gone(self):
+        self.conn.execute("UPDATE tracks SET deleted_at = datetime('now') WHERE id = ?", (self.track,))
+        self.conn.execute("UPDATE device_track_state SET status = 'gone' WHERE track_id = ?", (self.track,))
+        self.conn.commit()
+
+    def _row(self, device):
+        return self.conn.execute("SELECT status FROM device_track_state WHERE device_id = ? AND track_id = ?",
+                                 (device, self.track)).fetchone()
+
+    def test_changes_name_a_gone_track_and_still_list_it_as_downloaded(self):
+        self._gone()
+        changes = self.client.get("/api/device/changes", headers=self._as(self.phone_token)).get_json()
+        self.assertEqual([self.track], [t["track_id"] for t in changes["gone"]])
+        self.assertEqual([self.track], [t["track_id"] for t in changes["downloaded"]])
+        self.assertEqual([], changes["to_delete"])
+
+    def test_keep_forgets_only_the_calling_devices_gone_copy(self):
+        self._gone()
+        resp = self.client.post("/api/device/gone", json={"keep": [self.track]}, headers=self._as(self.phone_token))
+        self.assertEqual((resp.status_code, resp.get_json()["kept"]), (200, 1))
+        self.assertIsNone(self._row(self.phone))
+        self.assertEqual("gone", self._row(self.other_phone)[0])
+
+    def test_keep_of_a_track_that_is_not_gone_changes_nothing(self):
+        resp = self.client.post("/api/device/gone", json={"keep": [self.track]}, headers=self._as(self.phone_token))
+        self.assertEqual((resp.status_code, resp.get_json()["kept"]), (200, 0))
+        self.assertEqual("downloaded", self._status(self.phone))
+
+    def test_keep_that_is_not_a_list_of_ids_is_a_400(self):
+        for body in ({"keep": ["x"]}, {"keep": True}, {"keep": [True]}, [self.track]):
+            with self.subTest(body=body):
+                resp = self.client.post("/api/device/gone", json=body, headers=self._as(self.phone_token))
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("keep must be a list", resp.get_json()["error"])
+
+    def test_keep_needs_a_device_token(self):
+        self.assertEqual(401, self.client.post("/api/device/gone", json={"keep": []}).status_code)
+
     def test_missing_tracks_with_neither_list_change_nothing(self):
         resp = self.client.post("/api/device/missing-tracks", json={},
                                 headers=self._as(self.phone_token))
@@ -12484,6 +14741,9 @@ class TidalLinkRouteTests(_RouteTestBase):
         self.assertEqual((resp.status_code, resp.location), (302, "https://tidal.invalid/authorize"))
 
     def test_the_callback_links_the_signed_in_user_only(self):
+        self.conn.execute("UPDATE users SET tidal_link_rejected_at = '2026-12-01 03:00:00' WHERE id IN (?, ?)",
+                          (self.owner, self.other))
+        self.conn.commit()
         _login(self.client, self.owner)
         with self._profile_ok():
             resp = self.client.get("/profile/tidal/callback")
@@ -12495,6 +14755,9 @@ class TidalLinkRouteTests(_RouteTestBase):
         self.assertNotEqual(stored, "r")
         self.assertEqual(tidal_token.unseal(stored, self.owner), "r")
         self.assertEqual(self._link(self.other), (None, None, None))
+        rejected = dict(self.conn.execute("SELECT id, tidal_link_rejected_at FROM users WHERE id IN (?, ?)",
+                                          (self.owner, self.other)).fetchall())
+        self.assertEqual(rejected, {self.owner: None, self.other: "2026-12-01 03:00:00"})
 
     def test_with_an_unusable_credential_key_the_callback_stores_nothing(self):
         # #576, as geoff ruled (a): refused like the Last.fm link, not stored
@@ -12571,6 +14834,53 @@ class TidalLinkRouteTests(_RouteTestBase):
         self.conn.commit()
         self.client.delete("/api/profile/tidal")
         self.assertIsNone(self._scopes(self.owner))
+
+    def test_disconnect_forgets_a_refusal(self):
+        # Disconnecting on purpose is not a refused link to keep reporting.
+        _login(self.client, self.owner)
+        self.conn.execute("UPDATE users SET tidal_link_rejected_at = '2026-12-01 03:00:00' WHERE id = ?",
+                          (self.owner,))
+        self.conn.commit()
+        self.assertEqual(self.client.delete("/api/profile/tidal").status_code, 200)
+        self.assertIsNone(self.conn.execute("SELECT tidal_link_rejected_at FROM users WHERE id = ?",
+                                            (self.owner,)).fetchone()[0])
+
+
+class MusicBrainzArtistLookupSettingTests(_RouteTestBase):
+    """Administration > Listening > Similar artists: may Trobar ask
+    musicbrainz.org for an artist's id. Off unless the admin ticks it."""
+
+    def setUp(self):
+        super().setUp()
+        _login(self.client, self.admin)
+
+    def test_off_by_default_and_saved_both_ways(self):
+        config = lambda: self.client.get("/api/admin/config").get_json()["musicbrainz_artist_lookup"]
+        self.assertIs(config(), False)
+        self.assertEqual(self.client.put("/api/admin/config", json={"musicbrainz_artist_lookup": True}).status_code, 200)
+        self.assertIs(config(), True)
+        self.client.put("/api/admin/config", json={"musicbrainz_artist_lookup": False})
+        self.assertIs(config(), False)
+
+    def test_a_save_without_it_leaves_it_alone(self):
+        self.client.put("/api/admin/config", json={"musicbrainz_artist_lookup": True})
+        self.client.put("/api/admin/config", json={"tidal_playlists_write": False})
+        self.assertIs(self.client.get("/api/admin/config").get_json()["musicbrainz_artist_lookup"], True)
+
+    def test_the_web_route_answers_artists_source_and_reason(self):
+        with mock.patch.object(main.lastfm, "similar_artists", return_value=[]):
+            resp = self.client.get("/api/library/similar-artists?artist=Nobody")
+        self.assertEqual(resp.get_json(), {"artists": [], "source": "", "reason": "lb_off"})
+
+    def test_listenbrainz_off_by_default_and_saved_both_ways(self):
+        config = lambda: self.client.get("/api/admin/config").get_json()["listenbrainz_similar_artists"]
+        self.assertIs(config(), False)
+        self.assertEqual(self.client.put("/api/admin/config", json={"listenbrainz_similar_artists": True}).status_code, 200)
+        self.assertIs(config(), True)
+        self.client.put("/api/admin/config", json={"tidal_playlists_write": False})
+        self.assertIs(config(), True)  # a save without it leaves it alone
+        self.client.put("/api/admin/config", json={"listenbrainz_similar_artists": False})
+        self.assertIs(config(), False)
 
 
 class TidalWriteScopeTests(_RouteTestBase):
@@ -12851,7 +15161,7 @@ class HistoryStatusRouteTests(_RouteTestBase):
         with mock.patch.object(main.lastfm, "check_connection") as fm, \
              mock.patch.object(main.listenbrainz, "check_connection") as lb:
             self.assertEqual(self.client.get("/api/lastfm/status").get_json(),
-                             {"configured": False, "ok": False})
+                             {"configured": False, "ok": False, "refused": None, "fallback": False, "server_key": False})
             self.assertEqual(self.client.get("/api/listenbrainz/status").get_json(),
                              {"configured": False, "ok": False})
         fm.assert_not_called()
@@ -12865,7 +15175,7 @@ class HistoryStatusRouteTests(_RouteTestBase):
         self.conn.commit()
         with mock.patch.object(main.lastfm, "check_connection", return_value=True) as fm:
             body = self.client.get("/api/lastfm/status").get_json()
-        self.assertEqual(body, {"configured": True, "ok": True})
+        self.assertEqual(body, {"configured": True, "ok": True, "refused": None, "fallback": False, "server_key": True})
         self.assertEqual(fm.call_args.args[:2], ("own_fm", "own-key"))
 
     def test_lastfm_without_a_key_of_its_own_uses_the_default(self):
@@ -12874,8 +15184,67 @@ class HistoryStatusRouteTests(_RouteTestBase):
         self.conn.commit()
         with mock.patch.object(main.lastfm, "check_connection", return_value=False) as fm:
             body = self.client.get("/api/lastfm/status").get_json()
-        self.assertEqual(body, {"configured": True, "ok": False})
+        self.assertEqual(body, {"configured": True, "ok": False, "refused": None, "fallback": False, "server_key": True})
         self.assertEqual(fm.call_args.args[:2], ("own_fm", "the-default"))
+
+    def _refusing(self, *refused_keys):
+        """check_connection as Last.fm answers it: a refused key is noted
+        as refused and fails; any other key answers."""
+        def check(username, key, api_base=""):
+            if key in refused_keys:
+                main.lastfm._note_answer(key, {"error": 26, "message": "Suspended API key"})
+                return False
+            main.lastfm._note_answer(key, {"user": {"name": username}})
+            return True
+        main.lastfm._refused.clear()
+        self.addCleanup(main.lastfm._refused.clear)
+        return mock.patch.object(main.lastfm, "check_connection", side_effect=check)
+
+    def test_a_refused_own_key_falls_back_to_the_servers_at_once_and_says_so(self):
+        self.conn.execute("UPDATE users SET lastfm_username = 'own_fm', lastfm_api_key = 'own-key' "
+                          "WHERE id = ?", (self.owner,))
+        db.set_config(self.conn, "lastfm_api_key_default", "the-default")
+        self.conn.commit()
+        with self._refusing("own-key") as fm:
+            body = self.client.get("/api/lastfm/status").get_json()
+        self.assertEqual(body, {"configured": True, "ok": True, "refused": None, "fallback": True, "server_key": True})
+        self.assertEqual([c.args[1] for c in fm.call_args_list], ["own-key", "the-default"])
+        with mock.patch.object(main.lastfm, "check_connection", return_value=True) as fm:
+            main.lastfm._note_answer("own-key", {"error": 26})
+            body = self.client.get("/api/lastfm/status").get_json()
+        self.assertEqual(body["fallback"], True)
+        self.assertEqual([c.args[1] for c in fm.call_args_list], ["the-default"])
+
+    def test_a_refused_own_key_without_a_working_server_key_is_reported_as_the_persons(self):
+        self.conn.execute("UPDATE users SET lastfm_username = 'own_fm', lastfm_api_key = 'own-key' "
+                          "WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        with self._refusing("own-key"):
+            body = self.client.get("/api/lastfm/status").get_json()
+        # No key on this server: the page won't offer clearing the key.
+        self.assertEqual(body, {"configured": True, "ok": False, "refused": "own", "fallback": False, "server_key": False})
+        db.set_config(self.conn, "lastfm_api_key_default", "the-default")
+        self.conn.commit()
+        with self._refusing("own-key", "the-default"):
+            body = self.client.get("/api/lastfm/status").get_json()
+        self.assertEqual(body, {"configured": True, "ok": False, "refused": "own", "fallback": False, "server_key": True})
+
+    def test_a_server_key_only_in_the_environment_is_fallen_back_to(self):
+        self.conn.execute("UPDATE users SET lastfm_username = 'own_fm', lastfm_api_key = 'own-key' "
+                          "WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        with mock.patch.object(main.lastfm, "LASTFM_API_KEY", "env-key"), self._refusing("own-key") as fm:
+            body = self.client.get("/api/lastfm/status").get_json()
+        self.assertEqual(body, {"configured": True, "ok": True, "refused": None, "fallback": True, "server_key": True})
+        self.assertEqual([c.args[1] for c in fm.call_args_list], ["own-key", "env-key"])
+
+    def test_a_refused_server_key_is_reported_as_the_servers(self):
+        self.conn.execute("UPDATE users SET lastfm_username = 'own_fm' WHERE id = ?", (self.owner,))
+        db.set_config(self.conn, "lastfm_api_key_default", "the-default")
+        self.conn.commit()
+        with self._refusing("the-default"):
+            body = self.client.get("/api/lastfm/status").get_json()
+        self.assertEqual(body, {"configured": True, "ok": False, "refused": "server", "fallback": False, "server_key": True})
 
     def test_listenbrainz_checks_the_users_own_account(self):
         self.conn.execute("UPDATE users SET listenbrainz_username = 'own_lb' WHERE id = ?", (self.owner,))
@@ -13315,14 +15684,134 @@ class AppApiAuthTests(_RouteTestBase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["app_api"], main.APP_API_VERSION)
 
-    def test_the_level_is_four_since_removing_a_selection(self):
+    def test_the_level_is_eleven_since_switching_where_plays_go(self):
         # Pinned rather than read from the constant: the Android app shows its
         # Playlists tab only on level 2 or above, and will offer playlist
-        # authoring only on level 3, and removing a selection only on level 4,
-        # so a level that slid back would hide what a server has every route for.
+        # authoring only on level 3, removing a selection only on level 4, and
+        # will send another app's plays only on level 8, show the server's
+        # notifications only on level 9, say where plays go only on level 10
+        # and switch them only on level 11, so a level that slid back would
+        # hide what a server has every route for.
         resp = self.client.get(
             "/api/device/info", headers={"Authorization": f"Bearer {self.token}"})
-        self.assertEqual(resp.get_json()["app_api"], 7)
+        self.assertEqual(resp.get_json()["app_api"], 11)
+
+    def _plays(self, token=None):
+        resp = self.client.get("/api/app/plays", headers={"Authorization": f"Bearer {token or self.token}"})
+        self.assertEqual(resp.status_code, 200)
+        return resp
+
+    def test_where_plays_go_starts_with_nothing_kept_and_every_service_off(self):
+        body = self._plays().get_json()
+        self.assertEqual(body["keep"], False)
+        self.assertEqual(set(body["services"]), {"maloja", "listenbrainz", "lastfm"})
+        for target, state in body["services"].items():
+            self.assertEqual(state, {"on": False, "ready": False, "error": None}, target)
+
+    def test_where_plays_go_is_the_owners_own_settings_and_no_credential(self):
+        import credential_store
+        import device_plays
+        import play_forward
+        device_plays.set_enabled(self.conn, self.owner, True)
+        self.conn.execute(
+            "UPDATE users SET listenbrainz_username = 'alice', listenbrainz_token_enc = ? WHERE id = ?",
+            (credential_store.encrypt("alice-secret-token", self.owner, "listenbrainz_token"), self.owner))
+        self.conn.commit()
+        play_forward.set_enabled(self.conn, self.owner, "listenbrainz", True)
+        # Someone else's Maloja, on: not this account's.
+        other = sync_state._new_id(self.conn.execute("INSERT INTO users (username) VALUES ('carol')"))
+        self.conn.execute(
+            "UPDATE users SET maloja_url = 'http://8.8.8.8:42010/', maloja_api_key_enc = ? WHERE id = ?",
+            (credential_store.encrypt("carol-secret-key", other, "maloja_api_key"), other))
+        self.conn.commit()
+        play_forward.set_enabled(self.conn, other, "maloja", True)
+        resp = self._plays()
+        body = resp.get_json()
+        self.assertTrue(body["keep"])
+        self.assertEqual(body["services"]["listenbrainz"], {"on": True, "ready": True, "error": None})
+        self.assertEqual(body["services"]["maloja"], {"on": False, "ready": False, "error": None})
+        text = resp.get_data(as_text=True)
+        self.assertNotIn("secret", text)
+        self.assertNotIn("_enc", text)
+
+    def _patch_plays(self, body, status=200):
+        resp = self.client.patch("/api/app/plays", json=body,
+                                 headers={"Authorization": f"Bearer {self.token}"})
+        self.assertEqual(resp.status_code, status, resp.get_data(as_text=True))
+        return resp
+
+    def _listenbrainz_ready(self, user_id=None):
+        import credential_store
+        user_id = user_id or self.owner
+        self.conn.execute(
+            "UPDATE users SET listenbrainz_username = 'alice', listenbrainz_token_enc = ? WHERE id = ?",
+            (credential_store.encrypt("alice-token", user_id, "listenbrainz_token"), user_id))
+        self.conn.commit()
+
+    def test_switching_keep_and_a_ready_service_answers_as_get_does(self):
+        self._listenbrainz_ready()
+        body = self._patch_plays({"keep": True, "services": {"listenbrainz": {"on": True}}}).get_json()
+        self.assertTrue(body["keep"])
+        self.assertEqual(body["services"]["listenbrainz"], {"on": True, "ready": True, "error": None})
+        self.assertEqual(body, self._plays().get_json(), "the reply is what GET now reads")
+        body = self._patch_plays({"services": {"listenbrainz": {"on": False}}}).get_json()
+        self.assertFalse(body["services"]["listenbrainz"]["on"])
+        self.assertTrue(body["keep"], "a body without keep leaves it alone")
+        body = self._patch_plays({"keep": False}).get_json()
+        self.assertFalse(body["keep"])
+
+    def test_a_service_that_is_not_ready_is_a_409_and_nothing_is_written(self):
+        resp = self._patch_plays({"keep": True, "services": {"maloja": {"on": True}}}, 409)
+        self.assertIn("Scrobbler accounts", resp.get_json()["error"])
+        body = self._plays().get_json()
+        self.assertFalse(body["keep"], "all or nothing: keep stays as it was")
+        self.assertFalse(body["services"]["maloja"]["on"])
+
+    def test_one_service_not_ready_refuses_the_ready_one_too(self):
+        self._listenbrainz_ready()
+        self._patch_plays({"services": {"listenbrainz": {"on": True}, "lastfm": {"on": True}}}, 409)
+        self.assertFalse(self._plays().get_json()["services"]["listenbrainz"]["on"])
+
+    def test_a_service_that_is_not_ready_can_still_be_turned_off(self):
+        # As on the Profile: only on needs the details.
+        body = self._patch_plays({"services": {"maloja": {"on": False}}}).get_json()
+        self.assertFalse(body["services"]["maloja"]["on"])
+
+    def test_keep_off_keeps_what_is_stored(self):
+        import device_plays
+        device_plays.set_enabled(self.conn, self.owner, True)
+        device_plays.record(self.conn, None, self.owner,
+                            [{"artist": "Alice Band", "title": "First Song", "played_at": 1764000000}])
+        self.assertEqual(device_plays.count(self.conn, self.owner), 1)
+        self._patch_plays({"keep": False})
+        self.assertEqual(device_plays.count(self.conn, self.owner), 1)
+
+    def test_only_the_callers_own_account_changes(self):
+        other = sync_state._new_id(self.conn.execute("INSERT INTO users (username) VALUES ('carol')"))
+        self.conn.commit()
+        self._listenbrainz_ready(other)
+        self._listenbrainz_ready()
+        self._patch_plays({"keep": True, "services": {"listenbrainz": {"on": True}}})
+        row = self.conn.execute("SELECT device_plays_enabled FROM users WHERE id = ?", (other,)).fetchone()
+        self.assertEqual(row[0], 0)
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM play_sends WHERE user_id = ?", (other,)).fetchone())
+
+    def test_a_body_with_anything_else_is_a_400_and_nothing_is_written(self):
+        self._listenbrainz_ready()
+        bad_bodies: tuple[object, ...] = (
+                    [], {}, "keep", {"keep": "yes"}, {"keep": 1}, {"keep": None}, {"keep": True, "other": 1},
+                    {"services": {}}, {"services": []}, {"services": {"spotify": {"on": True}}},
+                    {"services": {"listenbrainz": True}}, {"services": {"listenbrainz": {"on": 1}}},
+                    {"services": {"listenbrainz": {}}},
+                    {"services": {"listenbrainz": {"on": True, "ready": True}}},
+                    {"keep": True, "services": {"listenbrainz": {"on": True}, "nope": {"on": True}}})
+        for bad in bad_bodies:
+            with self.subTest(body=bad):
+                self._patch_plays(bad, 400)
+        body = self._plays().get_json()
+        self.assertFalse(body["keep"])
+        self.assertFalse(body["services"]["listenbrainz"]["on"])
 
     def test_every_route_under_the_prefix_refuses_an_unauthenticated_request(self):
         # The login gate exempts /api/app/ wholesale, so a route added under
@@ -13712,9 +16201,15 @@ class AppApiBasketTests(_RouteTestBase):
         app_use = self._app("GET", f"/api/app/devices/{self.phone}/usage").get_json()
         _login(self.client, self.owner)
         # The app's list also says what to show for each.
-        self.assertEqual([{k: v for k, v in r.items() if k != "title"} for r in app_sel],
+        self.assertEqual([{k: v for k, v in r.items() if k not in ("title", "excluded_by_device")} for r in app_sel],
                          self.client.get("/api/selections").get_json())
-        self.assertEqual(app_dev, self.client.get("/api/devices").get_json())
+        # Every app call stamps the phone's last_seen_at, so the usage call
+        # above can move it into the next second: compared without it.
+        def unstamped(devices):
+            return [{k: v for k, v in d.items() if k != "last_seen_at"} for d in devices]
+        session_dev = self.client.get("/api/devices").get_json()
+        self.assertEqual(unstamped(app_dev), unstamped(session_dev))
+        self.assertTrue(all("last_seen_at" in d for d in app_dev + session_dev))
         self.assertEqual(app_use, self.client.get(f"/api/devices/{self.phone}/usage").get_json())
         self.assertEqual(sorted(d["name"] for d in app_dev), ["Car", "Phone"])  # not Bob's
         self.assertEqual(app_use["track_count"], 1)
@@ -13880,6 +16375,19 @@ class AppApiDashboardTests(_RouteTestBase):
         self.assertEqual(stats["by_codec"], {"flac": {"tracks": 1, "bytes": 100}, "mp3": {"tracks": 1, "bytes": 50}})
         self.assertEqual(stats["by_decade"], {"1990s": 1, "2000s": 1})
 
+    def test_stats_leave_a_broken_year_out_of_the_decades(self):
+        # A tag year of "0005" is stored as 5; it once made a "0s" decade.
+        self.conn.execute(
+            "INSERT INTO tracks (relative_path, artist, album, title, size, mtime, duration, year) VALUES "
+            "('a/z/1.mp3', 'Alpha', 'Z', 'V', 10, 0.0, 100.0, 5), "
+            "('a/z/2.mp3', 'Alpha', 'Z', 'W', 10, 0.0, 100.0, 999), "
+            "('a/z/3.mp3', 'Alpha', 'Z', 'X', 10, 0.0, 100.0, 1000), "
+            "('a/z/4.mp3', 'Alpha', 'Z', 'Y', 10, 0.0, 100.0, 3001)")
+        self.conn.commit()
+        stats = self._app("GET", "/api/app/library/stats").get_json()
+        self.assertEqual(stats["total_tracks"], 6)
+        self.assertEqual(stats["by_decade"], {"1000s": 1, "1990s": 1, "2000s": 1})
+
     def test_feeds_say_whether_a_listening_history_is_configured(self):
         _login(self.client, self.owner)
         body = self._app("GET", "/api/app/suggestions?period=6month").get_json()
@@ -13889,7 +16397,7 @@ class AppApiDashboardTests(_RouteTestBase):
                          {"configured": False, "items": [], "sources": {
                              "lastfm": "unconfigured", "listenbrainz": "unconfigured",
                              "maloja": "unconfigured",
-                             "device_plays": "unconfigured"}})
+                             "koito": "unconfigured", "device_plays": "unconfigured"}})
         self.conn.execute("UPDATE users SET lastfm_username = 'alice' WHERE id = ?", (self.owner,))
         self.conn.commit()
         ranked = [{"artist": "Alpha", "album": "X", "playcount": 5}, {"artist": "Beta", "album": "Z", "playcount": 9}]
@@ -14210,6 +16718,66 @@ class AppApiPlaylistTests(_RouteTestBase):
             ("artist", "A"): "A", ("album", "A||B"): "B", ("track", str(track)): "One",
             ("playlist", str(self.private)): "Private", ("playlist", "999999"): None})
 
+    def test_a_selection_says_how_many_of_its_tracks_each_device_left_deleted(self):
+        here, _ = sync_state.create_device(self.conn, self.owner, "here")
+        there, _ = sync_state.create_device(self.conn, self.owner, "there")
+        tracks = []
+        for album, title in (("B", "One"), ("B", "Two"), ("B", "Three"), ("C", "Four")):
+            cur = self.conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                                    "VALUES (?, 'A', ?, ?, 1, 0)", (f"a/{album}/{title}.flac", album, title))
+            tracks.append(sync_state._new_id(cur))
+        for device in (here, there):
+            sync_state.toggle_selection_device(self.conn, self.owner, "album", "A||B", device, True)
+        sync_state.toggle_selection_device(self.conn, self.owner, "album", "A||C", here, True)
+        for device in (here, there):
+            for track in tracks:
+                self.conn.execute("INSERT OR REPLACE INTO device_track_state (device_id, track_id, status) "
+                                  "VALUES (?, ?, 'downloaded')", (device, track))
+        self.conn.commit()
+        # The phone answered "remove from sync" for two of B's tracks; the
+        # other device kept all of B, and C's track is another selection's.
+        sync_state.resolve_missing_tracks(self.conn, here, [], tracks[:2])
+        rows = self._app(self.owner_token, "GET", "/api/app/selections").get_json()
+        self.assertEqual({r["target"]: r["excluded_by_device"] for r in rows},
+                         {"A||B": {str(here): 2}, "A||C": {}})
+        sync_state.resolve_missing_tracks(self.conn, there, [], tracks[:3])
+        sync_state.resolve_missing_tracks(self.conn, here, [], [tracks[3]])
+        rows = self._app(self.owner_token, "GET", "/api/app/selections").get_json()
+        self.assertEqual({r["target"]: r["excluded_by_device"] for r in rows},
+                         {"A||B": {str(here): 2, str(there): 3}, "A||C": {str(here): 1}})
+        # Re-downloading puts a track back: it is no longer counted.
+        sync_state.resolve_missing_tracks(self.conn, here, tracks[:1], [])
+        rows = self._app(self.owner_token, "GET", "/api/app/selections").get_json()
+        self.assertEqual({r["target"]: r["excluded_by_device"] for r in rows}["A||B"], {str(here): 1, str(there): 3})
+
+    def test_what_someone_else_removed_from_their_device_stays_theirs(self):
+        mine, _ = sync_state.create_device(self.conn, self.owner, "mine")
+        theirs, _ = sync_state.create_device(self.conn, self.other, "theirs")
+        cur = self.conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                                "VALUES ('a/b/1.flac', 'A', 'B', 'One', 1, 0)")
+        track = sync_state._new_id(cur)
+        # One album selection, on my device and on someone else's: they
+        # removed the track from theirs, I kept it.
+        for device in (mine, theirs):
+            sync_state.toggle_selection_device(self.conn, self.owner, "album", "A||B", device, True)
+            self.conn.execute("INSERT OR REPLACE INTO device_track_state (device_id, track_id, status) VALUES (?, ?, 'downloaded')",
+                              (device, track))
+        self.conn.commit()
+        sync_state.resolve_missing_tracks(self.conn, theirs, [], [track])
+
+        def counts(token):
+            rows = self._app(token, "GET", "/api/app/selections").get_json()
+            return {r["target"]: r["excluded_by_device"] for r in rows}["A||B"]
+        self.assertEqual(sorted(self._app(self.owner_token, "GET", "/api/app/selections").get_json()[0]["device_ids"].split(",")),
+                         sorted([str(mine), str(theirs)]), "the selection does list their device")
+        self.assertEqual(counts(self.owner_token), {})
+        # Those who may manage that device are told, as the browser tells them.
+        self.assertEqual(counts(self.admin_token), {str(theirs): 1})
+        self.conn.execute("INSERT INTO device_delegations (grantee_user_id, target_user_id) VALUES (?, ?)",
+                          (self.owner, self.other))
+        self.conn.commit()
+        self.assertEqual(counts(self.owner_token), {str(theirs): 1})
+
     def test_removing_a_selection_leaves_it_on_the_owners_other_devices(self):
         here, _ = sync_state.create_device(self.conn, self.owner, "here")
         there, _ = sync_state.create_device(self.conn, self.owner, "there")
@@ -14415,7 +16983,7 @@ class AppApiPlaylistTests(_RouteTestBase):
         self.assertEqual([s["id"] for s in self._app(self.owner_token, "GET", "/api/app/playlist-subscriptions")
                           .get_json()["subscriptions"]], [sub])
         self.assertEqual(self._app(self.other_token, "GET", "/api/app/playlist-subscriptions").get_json(),
-                         {"subscriptions": []})
+                         {"subscriptions": [], "spotify_links": True})
         self.assertEqual(self._app(self.other_token, "POST", f"/api/app/playlist-subscriptions/{sub}/refresh").status_code, 403)
         self.assertEqual(self._app(self.other_token, "DELETE", f"/api/app/playlist-subscriptions/{sub}").status_code, 403)
         self.assertEqual(self._app(self.owner_token, "POST", "/api/app/playlist-subscriptions",
@@ -14585,6 +17153,116 @@ class ThanksCardTests(_RouteTestBase):
         self.assertTrue(self._card(self.second_admin))
 
 
+class LastFinishedSyncTests(_RouteTestBase):
+    """A sync with nothing to download changes no track row, so the time the
+    device reports a sync finished (POST /api/device/sync-completed) is kept
+    too, and the card shows the later of the two."""
+
+    def setUp(self):
+        super().setUp()
+        self.device_id, self.token = sync_state.create_device(self.conn, self.owner, "phone")
+        self.track = self.conn.execute(
+            "INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+            "VALUES ('A/B/01 T.flac', 'A', 'B', 'T', 1000, 0)").lastrowid
+        self.conn.commit()
+
+    def _report(self):
+        response = self.client.post("/api/device/sync-completed",
+                                    headers={"Authorization": f"Bearer {self.token}"})
+        self.assertEqual(response.status_code, 200)
+
+    def _card_time(self):
+        _login(self.client, self.owner)
+        devices = self.client.get("/api/devices").get_json()
+        return next(d for d in devices if d["id"] == self.device_id)["sync_status"]["last_synced_at"]
+
+    def _set(self, ack_time, completed_time):
+        self.conn.execute("UPDATE devices SET last_ack_at = ?, last_sync_completed_at = ? WHERE id = ?",
+                          (ack_time, completed_time, self.device_id))
+        self.conn.commit()
+
+    def test_a_sync_with_nothing_to_download_shows_on_the_card(self):
+        self.assertIsNone(self._card_time())
+        self._report()
+        stored = self.conn.execute("SELECT last_sync_completed_at FROM devices WHERE id = ?",
+                                   (self.device_id,)).fetchone()[0]
+        self.assertIsNotNone(stored)
+        self.assertEqual(self._card_time(), stored)
+
+    def test_the_card_shows_the_later_of_the_two(self):
+        self._set("2026-12-05 10:00:00", "2026-12-06 07:00:00")
+        self.assertEqual(self._card_time(), "2026-12-06 07:00:00")
+        self._set("2026-12-06 09:00:00", "2026-12-06 07:00:00")
+        self.assertEqual(self._card_time(), "2026-12-06 09:00:00")
+
+    def test_an_ack_moves_the_card_and_the_server_s_marking_does_not(self):
+        self.conn.execute("INSERT INTO device_track_state (device_id, track_id, status) VALUES (?, ?, 'removed')",
+                          (self.device_id, self.track))
+        self.conn.commit()
+        self.assertIsNone(self._card_time())
+        response = self.client.post("/api/device/ack", json={"track_id": self.track, "status": "removed"},
+                                    headers={"Authorization": f"Bearer {self.token}"})
+        self.assertEqual(response.status_code, 200)
+        stored = self.conn.execute("SELECT last_ack_at FROM devices WHERE id = ?", (self.device_id,)).fetchone()[0]
+        self.assertIsNotNone(stored)
+        self.assertEqual(self._card_time(), stored)
+
+    def test_a_report_stores_nothing_on_another_device(self):
+        other_id, _ = sync_state.create_device(self.conn, self.owner, "tablet")
+        self.conn.commit()
+        self._report()
+        self.assertIsNone(self.conn.execute(
+            "SELECT last_sync_completed_at FROM devices WHERE id = ?", (other_id,)).fetchone()[0])
+
+
+class DeviceCallsStampLastSeenTests(_RouteTestBase):
+    """A device's card says when it was last seen: every route a client
+    calls with its device token stamps devices.last_seen_at, whatever the
+    route answers. The routes come from the app's own URL map, so a new
+    one is covered without being listed here."""
+
+    # Authenticated by a signed address, not the device token.
+    NOT_BY_TOKEN = {"/api/device/cover/<int:track_id>"}
+
+    def setUp(self):
+        super().setUp()
+        self.device_id, self.token = sync_state.create_device(self.conn, self.owner, "phone")
+        self.conn.commit()
+
+    def _routes(self):
+        app = self.client.application
+        for rule in app.url_map.iter_rules():
+            if rule.rule.startswith("/api/device/") and rule.rule not in self.NOT_BY_TOKEN:
+                for method in sorted((rule.methods or set()) - {"HEAD", "OPTIONS"}):
+                    yield rule.rule, method
+
+    def test_every_device_route_stamps_last_seen(self):
+        routes = list(self._routes())
+        self.assertGreaterEqual(len(routes), 15)
+        for rule, method in routes:
+            with self.subTest(route=rule, method=method):
+                self.conn.execute("UPDATE devices SET last_seen_at = '2000-01-01 00:00:00' WHERE id = ?",
+                                  (self.device_id,))
+                self.conn.commit()
+                path = rule.replace("<int:track_id>", "1")
+                self.assertNotIn("<", path)
+                try:
+                    self.client.open(path, method=method, json={},
+                                     headers={"Authorization": f"Bearer {self.token}"})
+                except Exception:  # noqa: BLE001 -- the test client re-raises a route's error
+                    pass  # an empty body is refused, but the call was still made
+                seen = self.conn.execute("SELECT last_seen_at FROM devices WHERE id = ?",
+                                         (self.device_id,)).fetchone()[0]
+                self.assertNotEqual(seen, "2000-01-01 00:00:00")
+
+    def test_a_wrong_token_stamps_nothing(self):
+        self.conn.execute("UPDATE devices SET last_seen_at = '2000-01-01 00:00:00' WHERE id = ?", (self.device_id,))
+        self.conn.commit()
+        self.client.get("/api/device/changes", headers={"Authorization": "Bearer not-a-token"})
+        self.assertEqual(self.conn.execute("SELECT last_seen_at FROM devices WHERE id = ?",
+                                           (self.device_id,)).fetchone()[0], "2000-01-01 00:00:00")
+
+
 class SupportLinkRenderTests(_RouteTestBase):
     """The About page's support link goes to Ko-fi, and no Liberapay link is
     left anywhere on the page."""
@@ -14629,18 +17307,72 @@ class CoverEpochRenderTests(_RouteTestBase):
         html = self.client.get("/").get_data(as_text=True)
         self.assertIn("'&v=1234567890'", html)
 
-    def test_the_thumbnails_ask_for_the_small_variant_and_the_grids_do_not(self):
+    def test_the_thumbnails_and_every_cover_grid_ask_for_the_small_variant(self):
         _login(self.client, self.admin)
         html = self.client.get("/").get_data(as_text=True)
         self.assertIn("+ (size ? '&size=' + size : '')", html)
-        # The basket, an artist's album list, "appears on", the selections
-        # table: the 24-40 px slots. Every other coverUrl() call is a grid tile
-        # or the album dialog's larger cover.
-        self.assertEqual(html.count(", 'small')\""), 4)
-        self.assertEqual(html.count('coverUrl('), 14)
+        # The basket (waiting and sent), an artist's album list, "appears
+        # on", the selections table, the Sync tab's By device rows: the
+        # 24-40 px slots. And every cover grid, whose tiles the 512 px
+        # thumbnail covers: the artist page's albums, Home's Recently added,
+        # Recently released and Suggestions, and the Suggestions tab. The one
+        # coverUrl() call left on the full cover is the album dialog's.
+        self.assertEqual(html.count(", 'small')\""), 11)
+        self.assertEqual(html.count('coverUrl('), 16)
 
     def test_before_any_scan_it_is_zero(self):
         _login(self.client, self.admin)
         html = self.client.get("/").get_data(as_text=True)
         self.assertIn("encodeURIComponent(album)\n        + '&v=0'", html)
 
+
+
+class ProfileSectionsTests(_RouteTestBase):
+    """Profile's open/closed sections, kept per user on the server."""
+
+    def _patch(self, user, body):
+        _login(self.client, user)
+        return self.client.patch("/api/profile/sections", json=body)
+
+    def _profile(self, user):
+        _login(self.client, user)
+        return self.client.get("/api/profile").get_json()
+
+    def test_none_until_the_person_first_opens_or_closes_one(self):
+        self.assertIsNone(self._profile(self.owner)["profile_sections"])
+
+    def test_a_change_merges_into_what_is_stored(self):
+        self.assertEqual(self._patch(self.owner, {"signin": True, "plays": False}).get_json(),
+                         {"signin": True, "plays": False})
+        self.assertEqual(self._patch(self.owner, {"plays": True}).get_json(), {"signin": True, "plays": True})
+        self.assertEqual(self._profile(self.owner)["profile_sections"], {"signin": True, "plays": True})
+
+    def test_each_person_has_their_own(self):
+        self._patch(self.owner, {"streaming": True})
+        self.assertIsNone(self._profile(self.other)["profile_sections"])
+        self._patch(self.other, {"streaming": False})
+        self.assertEqual(self._profile(self.owner)["profile_sections"], {"streaming": True})
+
+    def test_unknown_sections_and_non_booleans_are_refused_and_change_nothing(self):
+        self._patch(self.owner, {"signin": True})
+        for body in ({"accounts": True}, {"signin": 1}, {"signin": "yes"}, {}, ["signin"], None):
+            with self.subTest(body=body):
+                self.assertEqual(self._patch(self.owner, body).status_code, 400)
+        self.assertEqual(self._profile(self.owner)["profile_sections"], {"signin": True})
+
+    def test_only_this_column_changes(self):
+        self.conn.execute("UPDATE users SET lastfm_username = 'alice-fm' WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        self._patch(self.owner, {"scrobblers": True})
+        self.assertEqual(self._profile(self.owner)["lastfm_username"], "alice-fm")
+
+    def test_a_stored_value_that_cant_be_read_counts_as_none(self):
+        for raw in ("not json", "[1]", '{"signin": "yes", "x": true}'):
+            with self.subTest(raw=raw):
+                self.conn.execute("UPDATE users SET profile_sections = ? WHERE id = ?", (raw, self.owner))
+                self.conn.commit()
+                got = self._profile(self.owner)["profile_sections"]
+                self.assertIn(got, (None, {}))
+
+    def test_signed_out_is_refused(self):
+        self.assertEqual(self.client.patch("/api/profile/sections", json={"signin": True}).status_code, 401)

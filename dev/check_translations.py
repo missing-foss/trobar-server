@@ -164,12 +164,19 @@ def singular(msgid):
     return msgid[0] if isinstance(msgid, (list, tuple)) else msgid
 
 
+def key(msgid, context):
+    """A message's identity: its singular msgid, and its context when it has
+    one. The same English word can need two translations, such as "Off" as
+    a button and as a state, and each is then its own entry."""
+    return (context or "", singular(msgid))
+
+
 def extract_source_msgids():
     with (APP / "babel.cfg").open() as fh:
         method_map, options_map = frontend.parse_mapping_cfg(fh)
     return {
-        singular(message)
-        for _filename, _lineno, message, _comments, _context in extract_from_dir(
+        key(message, context)
+        for _filename, _lineno, message, _comments, context in extract_from_dir(
             APP, method_map, options_map
         )
     }
@@ -196,7 +203,7 @@ def check_catalog(path, source_msgids, locale):
     for m in cat:
         if not m.id:  # skip the header
             continue
-        catalog_msgids.add(singular(m.id))
+        catalog_msgids.add(key(m.id, m.context))
         strings = list(m.string) if isinstance(m.string, (list, tuple)) else [m.string]
         if m.fuzzy:
             problems.append((m.id, "fuzzy (needs review/confirmation)"))
@@ -249,7 +256,7 @@ def check_pot_drift(source_msgids):
     regardless of whether the actual msgids drifted. Read-only — never
     regenerates or overwrites the committed file."""
     pot = read_catalog(APP / "translations/messages.pot")
-    pot_msgids = {singular(m.id) for m in pot if m.id}
+    pot_msgids = {key(m.id, m.context) for m in pot if m.id}
 
     problems = []
     for missing in sorted(source_msgids - pot_msgids):

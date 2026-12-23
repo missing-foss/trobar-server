@@ -20,6 +20,7 @@ import hashlib
 import logging
 import re
 import shutil
+import subprocess
 from pathlib import Path
 
 from tinytag import TinyTag
@@ -42,7 +43,37 @@ CACHE_DIR = db.DATA_DIR / "album_covers"
 _KEY_SEP = "␟"
 
 
+# Formats tinytag can't read (see scanner._FFPROBE_SUFFIXES): their embedded
+# picture, an APEv2 "Cover Art (Front)" item, is copied out by ffmpeg as is.
+_FFMPEG_COVER_SUFFIXES = {".wv", ".ape", ".mpc", ".mp+"}
+_FFMPEG_COVER_TIMEOUT = 30
+_IMAGE_MAGIC = ((b"\xff\xd8\xff", "image/jpeg"), (b"\x89PNG\r\n\x1a\n", "image/png"),
+                (b"GIF8", "image/gif"))
+
+
+def _ffmpeg_cover(path: Path) -> tuple[bytes, str] | None:
+    """The first picture ffmpeg finds in the file, byte for byte, or None
+    when there is none, or ffmpeg is missing, fails or times out."""
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-c", "copy",
+             "-f", "image2pipe", "-"],
+            capture_output=True, timeout=_FFMPEG_COVER_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    for magic, mime in _IMAGE_MAGIC:
+        if proc.stdout.startswith(magic):
+            return proc.stdout, mime
+    if proc.stdout[:4] == b"RIFF" and proc.stdout[8:12] == b"WEBP":
+        return proc.stdout, "image/webp"
+    return proc.stdout, "image/jpeg"
+
+
 def extract_cover(path: Path) -> tuple[bytes, str] | None:
+    if path.suffix.lower() in _FFMPEG_COVER_SUFFIXES:
+        return _ffmpeg_cover(path)
     try:
         cover = TinyTag.get(path, image=True).images.any
     except Exception:

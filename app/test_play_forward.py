@@ -79,6 +79,12 @@ class ForwardTests(unittest.TestCase):
     def run_job(self):
         return pf.run_job({"user_id": self.user}, lambda *a, **k: None)
 
+    def run_job_left_for_later(self):
+        """A send that stopped on something that may pass: the job raises,
+        so the job runner tries again after its backoff."""
+        with self.assertRaises(pf.NotSent):
+            self.run_job()
+
     def sent_lb(self, post):
         return [li["listened_at"] for call in post.call_args_list for li in call.kwargs["json"]["payload"]]
 
@@ -129,7 +135,7 @@ class ForwardTests(unittest.TestCase):
         self.lb()
         self.play()
         with mock.patch("play_forward.requests.post", return_value=reply(500)):
-            self.run_job()
+            self.run_job_left_for_later()
         self.assertEqual(self.status()["error"], pf.ERROR_UNREACHABLE)
         with mock.patch("play_forward.requests.post", return_value=reply()) as post:
             self.run_job()
@@ -255,7 +261,7 @@ class ForwardTests(unittest.TestCase):
         self.lb()
         self.play()
         with mock.patch("play_forward.requests.post", return_value=reply(429)):
-            self.run_job()
+            self.run_job_left_for_later()
         status = self.status()
         self.assertEqual((status["error"], status["rejected"]), (pf.ERROR_UNREACHABLE, 0))
         with mock.patch("play_forward.requests.post", return_value=reply()) as post:
@@ -275,12 +281,78 @@ class ForwardTests(unittest.TestCase):
         self.play()
         with mock.patch("play_forward.requests.post", side_effect=requests.ConnectionError):
             with self.assertLogs("play_forward", level="WARNING"):
-                self.run_job()
+                self.run_job_left_for_later()
         self.assertEqual(self.status()["error"], pf.ERROR_UNREACHABLE)
         with mock.patch("play_forward.requests.post", return_value=reply()) as post:
             self.run_job()
         self.assertEqual(self.sent_lb(post), [self.when])
         self.assertIsNone(self.status()["error"])
+
+    def test_the_job_runner_sends_after_a_passing_network_error(self):
+        jobs.register(pf.JOB_TYPE, pf.run_job, lane=jobs.LANE_LONG)
+        self.addCleanup(jobs._HANDLERS.pop, pf.JOB_TYPE, None)
+        self.addCleanup(jobs._LANE_BY_TYPE.pop, pf.JOB_TYPE, None)
+        self.lb()
+        self.play()
+        pf.enqueue_for(self.conn, self.user)
+        with mock.patch("play_forward.requests.post", side_effect=requests.ConnectionError), \
+                self.assertLogs("play_forward", level="WARNING"), self.assertLogs("jobs", level="WARNING") as logged:
+            self.assertTrue(jobs.run_one(jobs.LANE_LONG))
+        self.assertEqual([r.levelname for r in logged.records], ["WARNING"])
+        job = self.conn.execute("SELECT id, state, run_after > datetime('now') AS later FROM jobs").fetchone()
+        self.assertEqual((job["state"], job["later"]), ("queued", 1))
+        self.assertEqual(self.status()["error"], pf.ERROR_UNREACHABLE)
+        self.conn.execute("UPDATE jobs SET run_after = NULL WHERE id = ?", (job["id"],))
+        self.conn.commit()
+        with mock.patch("play_forward.requests.post", return_value=reply()) as post:
+            self.assertTrue(jobs.run_one(jobs.LANE_LONG))
+        self.assertEqual(self.sent_lb(post), [self.when])
+        self.assertIsNone(self.status()["error"])
+        self.assertEqual(self.conn.execute("SELECT state FROM jobs WHERE id = ?", (job["id"],)).fetchone()[0], "done")
+
+    def test_a_spent_retry_ends_the_job_done_with_no_notice_for_the_admin(self):
+        # A member's own service down for longer than the retries is theirs
+        # to see (their target says unreachable), not a server fault.
+        import notifications
+        jobs.register(pf.JOB_TYPE, pf.run_job, lane=jobs.LANE_LONG)
+        self.addCleanup(jobs._HANDLERS.pop, pf.JOB_TYPE, None)
+        self.addCleanup(jobs._LANE_BY_TYPE.pop, pf.JOB_TYPE, None)
+        self.lb()
+        self.play()
+        pf.enqueue_for(self.conn, self.user)
+        states = []
+        with mock.patch("play_forward.requests.post", side_effect=requests.ConnectionError), \
+                self.assertLogs("play_forward", level="WARNING"), self.assertLogs("jobs", level="WARNING") as logged:
+            for _ in range(jobs._MAX_ATTEMPTS):
+                self.conn.execute("UPDATE jobs SET run_after = NULL")
+                self.conn.commit()
+                self.assertTrue(jobs.run_one(jobs.LANE_LONG))
+                states.append(self.conn.execute("SELECT state FROM jobs").fetchone()[0])
+        self.assertEqual(states, ["queued"] * (jobs._MAX_ATTEMPTS - 1) + ["done"])
+        self.assertEqual({r.levelname for r in logged.records}, {"WARNING"})
+        self.assertEqual(self.status()["error"], pf.ERROR_UNREACHABLE)
+        self.assertEqual(notifications._failed_jobs(self.conn), [])
+
+    def test_a_refusal_is_not_tried_again(self):
+        self.lb()
+        self.play()
+        with mock.patch("play_forward.requests.post", return_value=reply(401)):
+            self.assertEqual(self.run_job(), {"sent_to": ["listenbrainz"]})
+        self.assertEqual(self.status()["error"], pf.ERROR_REFUSED)
+
+    def test_one_unreachable_target_does_not_hold_back_the_others(self):
+        self.lb()
+        self.maloja()
+        self.play()
+        session = mock.MagicMock()
+        session.__enter__.return_value.post.return_value = reply()
+        with mock.patch("play_forward.url_guard.session", return_value=session), \
+                mock.patch("play_forward.requests.post", return_value=reply(503)):
+            with self.assertRaisesRegex(pf.NotSent, "listenbrainz"):
+                self.run_job()
+        self.assertEqual(session.__enter__.return_value.post.call_count, 1)
+        self.assertIsNone(self.status("maloja")["error"])
+        self.assertEqual(self.status()["error"], pf.ERROR_UNREACHABLE)
 
     def test_a_refused_credential_says_so_and_loses_nothing(self):
         self.lb()
@@ -362,7 +434,7 @@ class ForwardTests(unittest.TestCase):
         session = mock.MagicMock()
         session.__enter__.return_value.post.side_effect = [reply(200), reply(500)]
         with mock.patch("play_forward.url_guard.session", return_value=session):
-            self.run_job()
+            self.run_job_left_for_later()
         self.assertEqual(self.status("maloja")["error"], pf.ERROR_UNREACHABLE)
         retry = mock.MagicMock()
         retry.__enter__.return_value.post.return_value = reply()
@@ -442,14 +514,19 @@ class ForwardTests(unittest.TestCase):
         self.assertEqual(self.status("lastfm")["rejected"], 1)
 
     def test_lastfm_error_codes(self):
+        # 10, 26 and 33 (no Pro) are the install's API key, not the person's session.
         for code, expected in ((9, pf.ERROR_REFUSED), (13, pf.ERROR_REFUSED), (11, pf.ERROR_UNREACHABLE),
-                               (16, pf.ERROR_UNREACHABLE), (29, pf.ERROR_UNREACHABLE)):
+                               (16, pf.ERROR_UNREACHABLE), (29, pf.ERROR_UNREACHABLE),
+                               (10, pf.ERROR_KEY_REFUSED), (26, pf.ERROR_KEY_REFUSED), (33, pf.ERROR_KEY_REFUSED)):
             self.conn.execute("DELETE FROM play_sends")
             self.conn.commit()
             self.lfm()
             self.play(offset=code)
             with mock.patch("play_forward.requests.post", return_value=self.lfm_reply({"error": code}, 403)):
-                self.run_job()
+                if expected == pf.ERROR_UNREACHABLE:
+                    self.run_job_left_for_later()
+                else:
+                    self.run_job()
             self.assertEqual(self.status("lastfm")["error"], expected, code)
 
     def test_lastfm_a_rejected_chunk_goes_one_at_a_time(self):
@@ -482,7 +559,7 @@ class ForwardTests(unittest.TestCase):
         self.play()
         with mock.patch("play_forward.requests.post", side_effect=requests.ConnectionError):
             with self.assertLogs("play_forward", level="WARNING"):
-                self.run_job()
+                self.run_job_left_for_later()
         with mock.patch("play_forward.requests.post", return_value=self.accepted()) as post:
             self.run_job()
         self.assertEqual(post.call_count, 1)

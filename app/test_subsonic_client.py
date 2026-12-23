@@ -504,6 +504,35 @@ class MirrorCreateOrReplacePlaylistTests(_SubsonicClientTestBase):
         self.assertEqual(params["name"], "Chill")
         self.assertEqual(params["songId"], ["1", "2"])
 
+    def test_songs_the_server_dropped_are_logged(self):
+        # Navidrome answers ok with songCount = what it kept, dropping ids it
+        # doesn't know; the difference goes to the log.
+        self._configure()
+        with mock.patch("requests.get", return_value=_resp(
+            subsonic_body={"status": "ok", "playlist": {"id": "42", "songCount": 1}},
+        )), self.assertLogs("subsonic_client", level="WARNING") as logs:
+            result = subsonic_client.mirror_create_or_replace_playlist("Chill", ["1", "2", "3"], "42")
+        self.assertEqual(result, {"status": "ok", "remote_id": "42", "kept": 1})
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("kept 1 of 3", logs.output[0])
+        self.assertIn("dropped 2", logs.output[0])
+
+    def test_a_song_count_that_is_not_a_number_is_not_returned(self):
+        self._configure()
+        for odd in ("2", True, None):
+            with self.subTest(songCount=odd), mock.patch("requests.get", return_value=_resp(
+                subsonic_body={"status": "ok", "playlist": {"id": "42", "songCount": odd}},
+            )):
+                self.assertEqual(subsonic_client.mirror_create_or_replace_playlist("Chill", ["1", "2"], "42"),
+                                 {"status": "ok", "remote_id": "42"})
+
+    def test_nothing_is_logged_when_every_song_was_kept(self):
+        self._configure()
+        with mock.patch("requests.get", return_value=_resp(
+            subsonic_body={"status": "ok", "playlist": {"id": "42", "songCount": 2}},
+        )), self.assertNoLogs("subsonic_client", level="WARNING"):
+            subsonic_client.mirror_create_or_replace_playlist("Chill", ["1", "2"], "42")
+
     def test_replace_passes_the_existing_remote_id(self):
         self._configure()
         with mock.patch("requests.get", return_value=_resp(

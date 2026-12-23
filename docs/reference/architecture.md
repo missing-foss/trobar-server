@@ -34,6 +34,13 @@ Docker image running as an unprivileged user. The main pieces live under `app/`:
   share `mirror_mediabrowser.py`, and `mirror_sinks.py` lists all six for
   the code that writes, deletes or toggles them); missing-album requests in
   `lidarr_requests.py` and `lidarr_client.py`.
+- **Notifications** — `notifications.py` builds each person's list of what
+  needs someone to act from the state that already records it (source health,
+  failed jobs, linked accounts, devices' entries to review) each time it is
+  asked; only dismissals are stored. Checks that ask an outside service keep
+  their answer for five minutes. A background job is stuck when it has run
+  for 30 minutes without reporting progress (`jobs.progress_at`), so every
+  long job reports as it goes.
 - **Images** — `covers.py`, `artist_images.py`, `audiodb_client.py`.
 - **Sync/transcode** — `selection_store.py` (selections and the device state
   they add up to), `basket_store.py` (what's staged for devices before it's
@@ -80,20 +87,22 @@ Every route under `/api/device/` takes the device's Bearer token:
 
 | Route | What it is for |
 |---|---|
-| `GET /api/device/info` | The device's own record as the server holds it (its name, limit and settings), so a client can show what was set in the web UI. |
-| `GET /api/device/changes` | What to download and delete, the playlist files, and `play_playlist` (step 1). With `?cover_size=N` (32 to 256) it also lists `covers`: up to 60 albums on the device, its playlists' albums first, then the most recently synced, each with a short `key`, the device's `track_ids` in it and a signed `url` for its cover. |
+| `GET /api/device/info` | The device's own record as the server holds it (its name, limit and settings), so a client can show what was set in the web UI. `profile_markers` lists the folders a client looks for at the top of the card, for the player profiles. |
+| `GET /api/device/changes` | What to download and delete, the playlist files, and `play_playlist` (step 1). `?playlist_profiles=hidizs` says the client writes that player profile's playlist format; a client that says nothing gets the standard `.m3u8` files, whatever the device's profile. A track in `to_download` that the device already holds under another name, after a format switch, carries that name as `replaces`: once the new file is written the old one is no longer Trobar's, and a client offers it for deletion rather than deleting it. Each `downloaded` entry also names its `album` and `album_artist` (the track's artist when it has none), as the library shows them: a folder name on the device can differ. `gone` lists tracks the device holds whose files have left the library: never in `to_delete`, and still in `downloaded`, so a client that doesn't know `gone` keeps them. With `?cover_size=N` (32 to 256) it also lists `covers`: up to 60 albums on the device, its playlists' albums first, then the most recently synced, each with a short `key`, the device's `track_ids` in it and a signed `url` for its cover. |
 | `GET /api/device/file/<id>` | One track, transcoded on the fly when the device's format is set (step 2). |
-| `POST /api/device/ack` | A track downloaded or removed, with the bytes written; ignored if the track's state changed since `changes` said so. |
-| `POST /api/device/missing-tracks` | Tracks the client found missing from disk: `redownload` queues them again, `exclude` stops them being queued again (step 3). |
-| `POST /api/device/storage` | Free and total space of the device's storage, and the size of music in its folder that Trobar didn't put there. |
-| `POST /api/device/sync-completed` | A sync finished with no error. It only adds one to a count for the whole server, which decides when administrators see the thank-you card; nothing about the device is kept. |
+| `POST /api/device/ack` | A track downloaded or removed, with the bytes written; ignored if the track's state changed since `changes` said so. Acking a `gone` track as removed is the device deleting it. A body without an integer `track_id`, a `status` of `downloaded` or `removed`, or with a `bytes_on_device` that is not a non-negative integer is a 400. |
+| `POST /api/device/gone` | `{"keep": [track ids]}`: the device keeps its copies of these `gone` tracks as its own files, and the server forgets them. |
+| `POST /api/device/missing-tracks` | Tracks the client found missing from disk: `redownload` queues them again, `exclude` stops them being queued again (step 3). A track whose file has left the library is never queued: it becomes `gone`, and excluding a `gone` track forgets it. |
+| `POST /api/device/storage` | Free and total space of the device's storage, and the size of music in its folder that Trobar didn't put there. `found_markers` lists which of `profile_markers` the client found at the top of the card: the web page suggests the matching player profile, and never applies it by itself. |
+| `POST /api/device/sync-completed` | A sync finished with no error. It adds one to a count for the whole server, which decides when administrators see the thank-you card, and keeps the time as the device's last finished sync: the device's card shows the later of that time and the device's last track received or removed. |
 | `PATCH /api/device/limit` | The device sets its own storage limit, as the web UI can. |
 | `PATCH /api/device/source-of-truth` | The device sets *Keep device content* (`"device"`) or not (`"server"`). |
 | `PATCH /api/device/artist-images` | The device sets its own *Artist images*: `null` (off), `"small"` or `"full"`. A server without it answers `404`. |
-| `POST /api/device/manifest` | The paths the device already holds, after pairing again: matching tracks are marked downloaded instead of fetched again, and the rest are recorded as its unknown tracks. The Android and desktop apps send it only then, after turning *Keep device content* on. |
+| `POST /api/device/held` | The files a device holds that Trobar didn't put there, with their tags, sent before it downloads. A file that is a track the device is about to download, by its path or its tags, is marked downloaded at its own path, so it isn't downloaded beside itself. Nothing else is matched or changed. A file Trobar delivered to the device itself is never matched: after a format switch it is the old copy of a track that is pending under its new name. |
+| `POST /api/device/manifest` | The paths the device already holds, after pairing again: matching tracks are marked downloaded instead of fetched again, and the rest are recorded as its unknown tracks. A client may add the tags it read from files (`tagged`): a file whose path matches nothing is then matched by artist, album, title and duration. The Android and desktop apps send it only then, after turning *Keep device content* on. |
 | `GET /api/device/fingerprints` | The server's audio fingerprint for each track the device holds or will hold, paged, for the client's own record of where its files came from. |
 | `POST /api/device/provenance` | That record sent back (track id, fingerprint, path), so a fresh server database can recognise the device's files by fingerprint. |
-| `POST /api/device/plays` | Plays on the device, stored only if its owner keeps a play history. |
+| `POST /api/device/plays` | Plays on the device, stored only if its owner keeps a play history. A play is a library `track_id`, or, from App API level 8, an `artist` and `title` (with an optional `album` and the playing app as `source`) for music another app played. One that matches a library track counts as that track; one that doesn't is forwarded to the services the owner chose and stays out of Trobar's own history and suggestions. |
 | `POST /api/device/playlists` | The playlists made on the device (step 4). |
 | `GET /api/device/artist-image` | An artist's picture for the device's folders, `?size=small` for a downscaled one. |
 | `GET /api/device/cover/<id>` | The album cover of a track offered to this device, `?size=` 32 to 256 pixels on its longer side, as JPEG and never enlarged; `404` when the album has none. For a device whose player shows only the covers the app sets, such as a Garmin watch, which can't send its token with an image request: so this route takes no token, only a **signed address** from the device's own `/api/device/changes` answer. An address works for one device, track and size, for 6 hours; anything else is `403`. |
@@ -168,9 +177,24 @@ library, rebuilding sync state — so a lost server database doesn't force a
 from-scratch re-sync. This underpins the [backup](../operations/backups.md)
 story.
 
-Manifest matching is **path-based**, which is its limitation: it only works
-while the device's folder layout still matches what the server would compute
-today. Track **provenance** (below) is the sturdier identity that backs it up.
+Manifest matching is **path-based** first: it works while the device's folder
+layout still matches what the server would compute today. A file whose path
+matches nothing can still be matched by its **tags**, when the client sends
+them: the same artist (or album artist), album and title, compared without
+case or extra spaces, and a duration within two seconds. Tags that fit two
+library tracks, or a file with no duration, match nothing, and a track the
+device already holds is never matched to a second file. A file matched by its
+tags stays where it is: the server names it by its own path from then on.
+Every file the manifest matches, by its path or its tags, is marked as the
+person's own (`device_track_state.own_file`): a path where Trobar would put a
+track doesn't say Trobar put it there. A track Trobar has delivered to the
+device (its row names a delivered file, or is downloaded, and isn't the
+person's) stays Trobar's when a manifest names it again. Such a file is
+never named in a deletion, nor listed as gone: when no selection requires its
+track and the device's source of truth is the server, or when its track leaves
+the library, the server forgets the track instead, and the file stays. Once Trobar downloads the track
+itself (after a format change, say), the file it acknowledges is Trobar's.
+Track **provenance** (below) is the sturdier identity that backs it up.
 
 ## Track provenance
 
@@ -229,8 +253,13 @@ only to find a candidate track, then re-reads that file and fingerprints it agai
 before believing anything. A client can't talk the server into associating a
 track by asserting it.
 
+**Nor is it proof that a file arrived.** A device is given the fingerprints of
+the tracks it hasn't downloaded yet too, and sends those back with the others. A
+track waiting for its download stays waiting, unless the device itself had listed
+a file at that path.
+
 Matching runs as a background job, not during the push, because verifying each
 record means decoding audio. It works in batches and continues on each following
 sync, so a large recovery drains steadily without the client having to manage it.
 Progress and any failures appear under
-[Administration → Background jobs](../administration.md).
+[Status → Background tasks](../administration.md#status).

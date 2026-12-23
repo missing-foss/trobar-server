@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections import defaultdict, deque
@@ -29,25 +30,34 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 from flask_babel import gettext as _
 
 import artist_images
+import artist_mbid_lookup
+import autofit
 import covers
+import credential_store
 import db
 import device_plays
+import device_store
 import emby_client
 import filesystem_client
 import jellyfin_client
 import lastfm
+import lastfm_keys
 import lidarr_requests
 import listenbrainz
 import lms_client
+import koito
 import maloja
+import matching
 import mirror_runs
 import music_assistant_client
+import player_profiles
 import playlist_sync
 import plex_client
 import roon_client
 import rule_playlists
 import settings
 import spotify_public_client
+import spotify_public_removal
 import tidal_public_client
 import subsonic_client
 import suggestions
@@ -190,7 +200,7 @@ def _refresh_autofit_after_limit_change(conn, device_id: int) -> None:
     """A device's auto-fit set is frozen at its last refresh against the limit
     then; a new limit refreshes it, or a lowered one leaves it over budget.
     No-op for a device without auto-fit, and when there is no ranking to
-    refresh from: Last.fm didn't answer (_RankingUnavailable), or answered
+    refresh from: a history source didn't answer (_RankingUnavailable), or they answered
     with nothing. Refreshing from nothing would empty the set and remove
     every auto-fit track from the device on a limit change nobody meant that
     way. The set then stays as it is until the next refresh that has a
@@ -209,7 +219,7 @@ def _refresh_autofit_after_limit_change(conn, device_id: int) -> None:
         ranked = None
     if not ranked:
         current_app.logger.warning(
-            "device %d: limit changed, but auto-fit kept as it was: no Last.fm ranking", device_id)
+            "device %d: limit changed, but auto-fit kept as it was: no listening history ranking", device_id)
         return
     sync_state.refresh_autofit(conn, selection_id, ranked)
     sync_state.recompute_device_state(conn, device_id)
@@ -224,6 +234,14 @@ def _validated_artist_images(value):
     return imgs
 
 
+def _validated_player_profile(value):
+    """None (not chosen), "standard", or a profile in player_profiles.PROFILES;
+    anything else is a 400."""
+    if value is not None and value not in player_profiles.VALUES:
+        abort(400, description=_("Unsupported player profile."))
+    return value
+
+
 def _validated_source_of_truth(value):
     if value not in ("server", "device"):
         abort(400, description=_("source_of_truth must be 'server' or 'device'."))
@@ -231,34 +249,93 @@ def _validated_source_of_truth(value):
 
 
 class _RankingUnavailable(Exception):
-    """Last.fm didn't answer: there is no ranking, which is not the same as
-    an empty one. Refreshing auto-fit from nothing would empty the set and
-    remove every auto-fit track from the device."""
+    """A listening history source didn't answer: there is no ranking, which
+    is not the same as an empty one. Refreshing auto-fit from nothing would
+    empty the set and remove every auto-fit track from the device, and from
+    the sources that did answer would swap albums in and out with each
+    outage. `source` names the one that didn't ("lastfm", "listenbrainz",
+    "maloja", "koito", "device_plays"); `refused` is whose Last.fm key was refused
+    ("own": the device owner's, "server"), or None."""
+
+    def __init__(self, refused: str | None = None, source: str = "lastfm"):
+        super().__init__(refused or source)
+        self.refused = refused
+        self.source = source
+
+
+#: How many albums each source is asked for: enough for a large device.
+_AUTOFIT_CANDIDATES = 500
+
+
+def _koito_of(conn, user_id: int, row) -> tuple[str, str] | None:
+    """The person's Koito as (URL, API key or ""), or None without one. The
+    key is only for an instance with its login gate on."""
+    if not row["koito_url"]:
+        return None
+    return row["koito_url"], credential_store.decrypt(row["koito_api_key_enc"], user_id, "koito_api_key") or ""
 
 
 def _ranked_album_keys_for_user(conn, user_id: int, period: str):
-    """(artist_lower, album_lower) tuples in descending Last.fm play order for a
-    user — the ranking auto-fit greedily fills from. None if the user
-    has no Last.fm username configured (auto-fit can't rank without it).
-    Raises _RankingUnavailable when Last.fm didn't answer."""
+    """(artist_lower, album_lower) tuples, most played first, from every
+    listening history source the user has: Last.fm, ListenBrainz, Maloja,
+    Koito and the plays kept from their devices. An album counts once, at its highest
+    count across them, never their sum, as history-rule playlists count a
+    track. The ranking auto-fit greedily fills from. None if the user has no
+    source at all. Raises _RankingUnavailable when any source didn't answer."""
     row = conn.execute(
-        "SELECT lastfm_username, lastfm_api_key FROM users WHERE id = ?", (user_id,)
+        "SELECT lastfm_username, lastfm_api_key, listenbrainz_username, maloja_url, koito_url, koito_api_key_enc "
+        "FROM users WHERE id = ?",
+        (user_id,)
     ).fetchone()
-    if row is None or not row["lastfm_username"]:
+    if row is None:
         return None
-    api_key = row["lastfm_api_key"] or db.get_config(conn, "lastfm_api_key_default") or ""
-    # A generous limit so a large device has enough candidate albums to fill.
-    albums = lastfm.top_albums(row["lastfm_username"], api_key, period=period, limit=500,
-                                api_base=db.get_config(conn, "lastfm_api_base") or "")
-    if albums is None:
-        raise _RankingUnavailable()
-    keys = []
-    for a in albums:
-        name = (a.get("name") or "").strip()
-        artist = ((a.get("artist") or {}).get("name") or "").strip()
-        if name and artist:
-            keys.append((artist.lower(), name.lower()))
-    return keys
+    counts: dict[tuple[str, str], int] = {}
+
+    def take(albums) -> None:
+        for a in albums:
+            artist, album = (a.get("artist") or "").strip(), (a.get("album") or "").strip()
+            if artist and album:
+                key = (artist.lower(), album.lower())
+                counts[key] = max(counts.get(key, 0), int(a.get("playcount") or 0))
+
+    have_source = False
+    if row["lastfm_username"]:
+        have_source = True
+        choice = lastfm_keys.read_key(conn, row["lastfm_api_key"])
+        albums = lastfm.top_albums(row["lastfm_username"], choice.key, period=period, limit=_AUTOFIT_CANDIDATES,
+                                    api_base=db.get_config(conn, "lastfm_api_base") or "")
+        if albums is None:
+            raise _RankingUnavailable(lastfm_keys.refused(choice), "lastfm")
+        take({"artist": (a.get("artist") or {}).get("name"), "album": a.get("name"),
+              "playcount": a.get("playcount")} for a in albums)
+    if row["listenbrainz_username"]:
+        have_source = True
+        albums = listenbrainz.most_played(
+            row["listenbrainz_username"], _LASTFM_PERIOD_TO_LISTENBRAINZ_RANGE.get(period, "half_yearly"),
+            limit=_AUTOFIT_CANDIDATES, api_base=db.get_config(conn, "listenbrainz_api_base") or "")
+        if albums is None:
+            raise _RankingUnavailable(None, "listenbrainz")
+        take(albums)
+    if row["maloja_url"]:
+        have_source = True
+        albums = maloja.most_played(conn, row["maloja_url"], period, limit=_AUTOFIT_CANDIDATES)
+        if albums is None:
+            raise _RankingUnavailable(None, "maloja")
+        take(albums)
+    own_koito = _koito_of(conn, user_id, row)
+    if own_koito:
+        have_source = True
+        albums = koito.most_played(conn, own_koito[0], period, limit=_AUTOFIT_CANDIDATES, api_key=own_koito[1])
+        if albums is None:
+            raise _RankingUnavailable(None, "koito")
+        take(albums)
+    if device_plays.is_source(conn, user_id):
+        have_source = True
+        take(device_plays.most_played(conn, user_id, period, limit=_AUTOFIT_CANDIDATES))
+    if not have_source:
+        return None
+    # Most played first; ties keep a stable order, by name.
+    return sorted(counts, key=lambda k: (-counts[k], k))
 
 
 def _authenticated_device(conn):
@@ -290,9 +367,11 @@ def _authenticated_device(conn):
 # arrives that a client gates a whole screen on (2: the playlist section;
 # 4: removing a selection from a device; 5: an album's tracks; 6: the library
 # by album artist; 7: the Home album widgets leave out what is already on the
-# calling device); /api/device/info advertises it so a client can refuse
-# gracefully instead of probing.
-APP_API_VERSION = 7
+# calling device; 8: device plays by metadata, for another app's music;
+# 9: the account's notifications; 10: where the account's plays go;
+# 11: switching them); /api/device/info advertises it so a client can
+# refuse gracefully instead of probing.
+APP_API_VERSION = 11
 
 
 def _config_int(conn, key: str, default: int) -> int:
@@ -427,6 +506,41 @@ def _require_device_access(conn, user_id: int, device_id: int) -> int:
     return owner_id
 
 
+def _playlist_devices(conn, user_id: int, playlist_id: int) -> list[dict]:
+    """Where a playlist syncs, for its page: each device this user can see
+    (_device_rows_for_user) that a playlist selection of it is on, as
+    {device_id, name, device_type, icon, tracks, pending, mine, selected_by}.
+    tracks counts the playlist's library tracks the device gets, pending
+    those still waiting for it; mine says whether the caller's own selection
+    is one of them (only that one can be removed by the caller), and
+    selected_by names the others whose selection keeps it there."""
+    _require_playlist_visible_by_id(conn, user_id, playlist_id)
+    devices = {d["id"]: d for d in _device_rows_for_user(conn, user_id, _is_admin(conn, user_id))}
+    by_device: dict[int, dict] = {}
+    for r in conn.execute(
+            "SELECT s.id, s.created_by_user_id, u.username, sd.device_id FROM selections s "
+            "JOIN selection_devices sd ON sd.selection_id = s.id JOIN users u ON u.id = s.created_by_user_id "
+            "WHERE s.type = 'playlist' AND s.target = ? ORDER BY s.id", (str(playlist_id),)):
+        if r["device_id"] not in devices:
+            continue
+        entry = by_device.setdefault(r["device_id"], {"ids": set(), "mine": False, "selected_by": []})
+        entry["ids"] |= sync_state._resolve_selection_track_ids(conn, "playlist", str(playlist_id), r["id"])
+        if r["created_by_user_id"] == user_id:
+            entry["mine"] = True
+        elif r["username"] not in entry["selected_by"]:
+            entry["selected_by"].append(r["username"])
+    out = []
+    for device_id, entry in by_device.items():
+        status = {r["track_id"]: r["status"] for r in conn.execute(
+            "SELECT track_id, status FROM device_track_state WHERE device_id = ?", (device_id,))}
+        tracks = {t for t in entry["ids"] if status.get(t) != "excluded"}
+        d = devices[device_id]
+        out.append({"device_id": device_id, "name": d["name"], "device_type": d["device_type"], "icon": d["icon"],
+                    "tracks": len(tracks), "pending": sum(1 for t in tracks if status.get(t) == "pending"),
+                    "mine": entry["mine"], "selected_by": entry["selected_by"]})
+    return sorted(out, key=lambda e: e["name"].lower())
+
+
 def _device_rows_for_user(conn, user_id: int, admin: bool) -> list[dict]:
     """Admin sees every device unconditionally (oversight) — no pin
     needed. A non-admin sees their own devices plus any they've pinned (the
@@ -446,7 +560,7 @@ def _device_rows_for_user(conn, user_id: int, admin: bool) -> list[dict]:
     the existing mirror_enabled precedent in api_provider_playlists()."""
     base = (
         "SELECT d.id, d.name, d.device_type, d.icon, d.max_size_bytes, d.transcode_format, d.artist_images, "
-        "d.source_of_truth, d.unknown_track_count, d.play_playlist_id, "
+        "d.source_of_truth, d.unknown_track_count, d.play_playlist_id, d.player_profile, d.detected_profile, "
         "d.reported_free_bytes, "
         "d.reported_total_bytes, d.free_bytes_reported_at, "
         "d.reported_foreign_bytes, d.foreign_bytes_reported_at, d.created_at, d.last_seen_at, "
@@ -520,10 +634,85 @@ def _device_list(conn, user_id: int) -> list[dict]:
             d = dict(r)
             d["autofit"] = sync_state.autofit_status(conn, d["id"])
             d["sync_status"] = sync_state.sync_status(conn, d["id"])
+            d["gone_count"] = device_store.gone_track_count(conn, d["id"])
             out.append(d)
         return out
     finally:
         conn.rollback()  # read-only: nothing to keep
+
+
+#: What a person puts on a device by hand, as the Synchro tab's By device
+#: view groups it; auto-fill has its own line, from the device's card.
+_CONTENT_TYPES = ("album", "artist", "playlist", "track")
+
+
+def _device_contents(conn, user_id: int, device_id: int) -> dict:
+    """What this device gets, for the Synchro tab's By device view.
+
+    "items": each selection on the device that the Selections table would
+    show this user (the same visibility, via _selections_for), as
+    {selection_id, type, target, title, artist, tracks, pending, bytes,
+    created_by_username, mine}. tracks counts the selection's tracks in the
+    library, pending those still waiting for this device, bytes what they
+    take (or will take) on it, transcoding included. Only `mine` can be
+    removed by this user: unticking removes the caller's own selection only.
+
+    "waiting": what the caller staged for this device in the basket and
+    has not sent, as {basket_item_id, type, target, title, artist}."""
+    _require_device_access(conn, user_id, device_id)
+    fmt = conn.execute("SELECT transcode_format FROM devices WHERE id = ?", (device_id,)).fetchone()["transcode_format"]
+    pending = {r["track_id"] for r in conn.execute(
+        "SELECT track_id FROM device_track_state WHERE device_id = ? AND status = 'pending'", (device_id,))}
+    excluded = {r["track_id"] for r in conn.execute(
+        "SELECT track_id FROM device_track_state WHERE device_id = ? AND status = 'excluded'", (device_id,))}
+    items = []
+    for s in _selections_for(conn, user_id):
+        if s["type"] not in _CONTENT_TYPES or str(device_id) not in (s["device_ids"] or "").split(","):
+            continue
+        tracks = sync_state._resolve_selection_track_ids(conn, s["type"], s["target"], s["id"]) - excluded
+        items.append({
+            "selection_id": s["id"], "type": s["type"], "target": s["target"],
+            "tracks": len(tracks), "pending": len(tracks & pending),
+            "bytes": autofit._sum_device_bytes(conn, tracks, device_id, fmt),
+            "created_by_username": s["created_by_username"], "mine": s["created_by_user_id"] == user_id,
+        })
+    waiting = [{"basket_item_id": b["id"], "type": b["type"], "target": b["target"]}
+               for b in sync_state.list_basket(conn, user_id) if device_id in b["device_ids"]]
+    _with_titles(conn, items + waiting)
+    return {"items": items, "waiting": waiting}
+
+
+def _with_titles(conn, rows: list[dict]) -> None:
+    """Sets each row's "title" and "artist" from its type and target: an
+    album's target is "artist||album", a playlist's and a track's a row id
+    (None when that row is gone)."""
+    def row_id(target):
+        # int() itself, not isdigit(), decides: "²" is a digit to isdigit().
+        try:
+            return int(target)
+        except (TypeError, ValueError):
+            return None
+
+    def ids(kind):
+        return {i for r in rows if r["type"] == kind and (i := row_id(r["target"])) is not None}
+    playlists = {p["id"]: p for p in conn.execute(
+        "SELECT id, title FROM playlists WHERE id IN (SELECT value FROM json_each(?))",
+        (json.dumps(sorted(ids("playlist"))),))}
+    tracks = {t["id"]: t for t in conn.execute(
+        "SELECT id, title, artist FROM tracks WHERE id IN (SELECT value FROM json_each(?))",
+        (json.dumps(sorted(ids("track"))),))}
+    for r in rows:
+        r["artist"] = None
+        if r["type"] == "album":
+            r["artist"], _, r["title"] = r["target"].partition("||")
+        elif r["type"] == "playlist":
+            p = playlists.get(row_id(r["target"]))
+            r["title"] = p["title"] if p else None
+        elif r["type"] == "track":
+            t = tracks.get(row_id(r["target"]))
+            r["title"], r["artist"] = (t["title"], t["artist"]) if t else (None, None)
+        else:
+            r["title"] = r["target"]
 
 
 def _device_usage(conn, user_id: int, device_id: int) -> dict:
@@ -557,6 +746,10 @@ def _device_usage(conn, user_id: int, device_id: int) -> dict:
         "reported_foreign_bytes, foreign_bytes_reported_at "
         "FROM devices WHERE id = ?", (device_id,)
     ).fetchone()
+    if device is None:
+        # Deleted by another request since the access check above: the
+        # same answer as a device that was already gone, not a 500.
+        abort(404, description=_("Device not found"))
     max_size = device["max_size_bytes"] or None  # a 0 stored before it meant null
     free_bytes = device["reported_free_bytes"]
     total_bytes = device["reported_total_bytes"]
@@ -662,6 +855,9 @@ def _send_projection(conn, user_id: int, sel_type: str, targets: list[str]) -> d
 _ALBUM_ARTIST = "COALESCE(album_artist, artist)"
 
 
+_YEAR_MIN, _YEAR_MAX = 1000, 3000
+
+
 def _library_stats(conn) -> dict:
     rows = conn.execute(
         "SELECT relative_path, size, duration, year FROM tracks WHERE deleted_at IS NULL"
@@ -678,7 +874,10 @@ def _library_stats(conn) -> dict:
         codec["tracks"] += 1
         codec["bytes"] += row["size"] or 0
 
-        if row["year"]:
+        # A tag's broken year (such as "0005") is no recording year: below
+        # 1000 it would make a "0s" decade. The bounds are the ones a rule
+        # playlist accepts for a year.
+        if row["year"] and _YEAR_MIN <= row["year"] <= _YEAR_MAX:
             decade = f"{(row['year'] // 10) * 10}s"
             by_decade[decade] = by_decade.get(decade, 0) + 1
 
@@ -690,30 +889,63 @@ def _library_stats(conn) -> dict:
     }
 
 
-def _library_similar_artists(conn, user_id: int, artist: str) -> list[str]:
-    artist = artist.strip()
-    if not artist:
-        return []
-    row = conn.execute("SELECT lastfm_api_key FROM users WHERE id = ?", (user_id,)).fetchone()
-    api_key = (row["lastfm_api_key"] if row else None) or db.get_config(conn, "lastfm_api_key_default") or ""
-    similar = lastfm.similar_artists(artist, api_key, limit=40, api_base=db.get_config(conn, "lastfm_api_base") or "")
-    if not similar:
-        return []
-    library = {r["artist"].lower(): r["artist"] for r in conn.execute(
-        "SELECT DISTINCT artist FROM tracks WHERE deleted_at IS NULL"
-    )}
+_SIMILAR_MAX = 8
+
+
+def _similar_in_library(conn, artist: str, similar: list[dict]) -> list[str]:
+    """The library's own names for the similar artists that are in it, in
+    the order given, at most _SIMILAR_MAX, never the artist itself. An
+    entry matches by MusicBrainz id when it has one the library's tags
+    carry, else by name, case and spacing ignored."""
+    by_name: dict[str, str] = {}
+    by_mbid: dict[str, str] = {}
+    for r in conn.execute(
+        "SELECT artist, artist_mbid FROM tracks WHERE deleted_at IS NULL AND artist IS NOT NULL AND artist != ''"
+    ):
+        by_name.setdefault(matching.normalize(r["artist"]), r["artist"])
+        if r["artist_mbid"]:
+            by_mbid.setdefault(r["artist_mbid"], r["artist"])
+    itself = matching.normalize(artist)
     out: list[str] = []
-    seen: set[str] = set()
-    for name in similar:
-        if name.lower() == artist.lower():
-            continue  # skip the artist itself
-        exact = library.get(name.lower())
-        if exact and exact not in seen:
-            seen.add(exact)
+    for entry in similar:
+        exact = by_mbid.get(entry.get("mbid") or "") or by_name.get(matching.normalize(entry.get("name") or ""))
+        if exact and matching.normalize(exact) != itself and exact not in out:
             out.append(exact)
-        if len(out) >= 8:
+        if len(out) >= _SIMILAR_MAX:
             break
     return out
+
+
+def _similar_artists(conn, user_id: int, artist: str) -> dict:
+    """Similar artists in the library, for an artist page: from
+    ListenBrainz by the artist's MusicBrainz id, else from Last.fm where a
+    key works. {"artists": [...], "source": "listenbrainz" | "lastfm" | "",
+    "reason": "" | "lb_off" | "no_mbid" | "mb_unknown"}; reason says why
+    ListenBrainz gave nothing (not asked on this server, or no MusicBrainz
+    id), and the page shows it only when artists is empty. With ListenBrainz
+    off, neither it nor musicbrainz.org is contacted."""
+    artist = artist.strip()
+    if not artist:
+        return {"artists": [], "source": "", "reason": ""}
+    mbid, reason = None, "lb_off"
+    if listenbrainz.similar_enabled(conn):
+        mbid, reason = artist_mbid_lookup.artist_mbid(conn, artist)
+    if mbid:
+        found = _similar_in_library(conn, artist, listenbrainz.similar_artists(mbid) or [])
+        if found:
+            return {"artists": found, "source": "listenbrainz", "reason": ""}
+    row = conn.execute("SELECT lastfm_api_key FROM users WHERE id = ?", (user_id,)).fetchone()
+    api_key = lastfm_keys.read_key(conn, row["lastfm_api_key"] if row else None).key
+    names = lastfm.similar_artists(artist, api_key, limit=40, api_base=db.get_config(conn, "lastfm_api_base") or "")
+    found = _similar_in_library(conn, artist, [{"name": n} for n in names or []])
+    if found:
+        return {"artists": found, "source": "lastfm", "reason": ""}
+    return {"artists": [], "source": "", "reason": reason}
+
+
+def _library_similar_artists(conn, user_id: int, artist: str) -> list[str]:
+    """Just the names, for the App API, whose answer stays a plain list."""
+    return _similar_artists(conn, user_id, artist)["artists"]
 
 
 def _library_album_artists(conn) -> list[dict]:
@@ -1560,6 +1792,20 @@ def _mirror_overwritten(conn, playlist_ids) -> dict:
     return out
 
 
+def spotify_playlist_url(source_provider, source_playlist_id) -> str | None:
+    """The playlist on Spotify, for a playlist that came from a linked
+    Spotify account or a Spotify public link. None for any other source,
+    and for an id that isn't a Spotify playlist id."""
+    if source_provider not in ("spotify", spotify_public_client.PROVIDER_ID):
+        return None
+    if not isinstance(source_playlist_id, str) or not _SPOTIFY_PLAYLIST_ID.fullmatch(source_playlist_id):
+        return None
+    return "https://open.spotify.com/playlist/" + source_playlist_id
+
+
+_SPOTIFY_PLAYLIST_ID = re.compile(r"[0-9A-Za-z]{22}")
+
+
 def _visible_playlists(conn, user_id: int) -> list:
     """The playlists this user may see, attributed for them: #28 and #81 as the
     browser route's docstring describes. Shared by the browser route and the
@@ -1569,6 +1815,15 @@ def _visible_playlists(conn, user_id: int) -> list:
         "SELECT p.id, p.title, p.source_provider, p.inferred_origin_provider, p.last_synced_at, "
         "p.owner_user_id, u.username AS owner_username, p.shared, "
         "(p.owner_user_id = :uid) AS is_own, "
+        # A Spotify playlist the viewer made, from their linked account: the
+        # one kind they may keep a copy of (spotify_keep.py).
+        "(p.source_provider = 'spotify' AND p.owner_user_id = :uid AND p.source_owner IS NOT NULL "
+        " AND p.source_owner = (SELECT su.spotify_user_id FROM users su WHERE su.id = :uid)) AS spotify_own, "
+        # A Spotify playlist its owner's account didn't make, or can't be
+        # shown to have made: it may not be mirrored (spotify_mirror.refused).
+        "(p.source_provider = 'spotify' AND NOT COALESCE(p.source_owner = "
+        " (SELECT fu.spotify_user_id FROM users fu WHERE fu.id = p.owner_user_id), 0)) AS spotify_followed, "
+        "p.source_playlist_id, "
         "sd.name AS source_device_name, sd.device_type AS source_device_type, "
         "sd.icon AS source_device_icon, "
         "p.mirror_enabled, p.mirror_last_error, p.mirror_last_error_code, "
@@ -1661,6 +1916,11 @@ def _visible_playlists(conn, user_id: int) -> list:
         # API reads these too (a non-JS consumer), and "booleans are
         # booleans" throughout the API is the rule either way.
         d["is_own"] = bool(d["is_own"])
+        d["spotify_own"] = bool(d["spotify_own"])
+        d["spotify_followed"] = bool(d["spotify_followed"])
+        # Spotify's Developer Policy asks that its playlists link back to
+        # Spotify. The page gets the link, not the raw id.
+        d["spotify_url"] = spotify_playlist_url(d["source_provider"], d.pop("source_playlist_id"))
         d["shared"] = bool(d["shared"])
         d["mirror_enabled"] = bool(d["mirror_enabled"])
         d["mirror_folder_configured"] = mirror_folder_configured
@@ -1903,6 +2163,11 @@ def _subscription_row(conn, sub_id: int, user_id: int):
     return row
 
 
+def _spotify_links_refused() -> str:
+    return _("This server has a Spotify app, so Spotify's developer terms apply, and they don't "
+             "allow reading playlists from their links. Connect your Spotify account on Profile instead.")
+
+
 def _subscription_json(row) -> dict:
     return {
         "id": row["id"], "url": row["url"], "provider": row["provider"],
@@ -1922,7 +2187,11 @@ def _own_subscriptions(conn, user_id: int):
         "SELECT * FROM playlist_subscriptions WHERE owner_user_id = ? ORDER BY id",
         (user_id,),
     ).fetchall()
-    return jsonify({"subscriptions": [_subscription_json(r) for r in rows]})
+    # False on an install with a Spotify app, which takes no Spotify links
+    # (spotify_public_removal.py): the page then leaves Spotify out of its
+    # help line.
+    return jsonify({"subscriptions": [_subscription_json(r) for r in rows],
+                    "spotify_links": not spotify_public_removal.applies(conn)})
 
 
 def _add_subscription(conn, user_id: int):
@@ -1940,6 +2209,8 @@ def _add_subscription(conn, user_id: int):
     if external_id is None:
         provider = spotify_public_client.PROVIDER_ID
         external_id = spotify_public_client.parse_playlist_url(raw_url)
+        if external_id is not None and spotify_public_removal.applies(conn):
+            abort(400, description=_spotify_links_refused())
     if external_id is None:
         provider = ytmusic_client.PROVIDER_ID
         external_id = ytmusic_client.parse_playlist_url(raw_url)
@@ -1978,7 +2249,11 @@ def _add_subscription(conn, user_id: int):
 
 def _refresh_subscription(conn, user_id: int, sub_id: int):
     """Re-fetch one subscription, owner or admin; shared by both prefixes."""
-    _subscription_row(conn, sub_id, user_id)
+    row = _subscription_row(conn, sub_id, user_id)
+    if row["provider"] == spotify_public_client.PROVIDER_ID and spotify_public_removal.applies(conn):
+        # Removed at the next playlist sync, or as soon as the job the
+        # admin's save queued runs; never read again before that.
+        abort(400, description=_spotify_links_refused())
     sub = conn.execute(
         "SELECT id, owner_user_id, provider, external_id, title "
         "FROM playlist_subscriptions WHERE id = ?", (sub_id,)
@@ -2245,14 +2520,22 @@ def _basket_fan_out(conn, user_id: int, device_ids: list[int]) -> dict:
     # leave some items converted to real selections while the basket
     # still holds all of them (the natural retry would then recreate
     # the ones that already succeeded).
+    # The devices are recomputed once each, after the last item: every
+    # recompute resolves all of a device's selections, and doing it per
+    # item held the write lock for seconds on a large library.
+    touched: set[int] = set()
     try:
         for item in valid_items:
             item_devices = sorted(requested_devices & set(item["device_ids"]))
             sync_state.create_selection(
-                conn, item["type"], item["target"], user_id, item_devices, commit=False)
+                conn, item["type"], item["target"], user_id, item_devices,
+                commit=False, recompute=False)
+            touched.update(item_devices)
             for device_id in item_devices:
                 sync_state.unstage_basket_item_device(
                     conn, user_id, item["id"], device_id, commit=False)
+        for device_id in sorted(touched):
+            sync_state.recompute_device_state(conn, device_id, commit=False)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -2333,16 +2616,17 @@ def _scrobble_sources(conn, user_id: int) -> tuple:
     (lastfm.top_albums also has its own LASTFM_API_KEY env var as a last
     resort, for deployments that haven't set either yet)."""
     user = conn.execute(
-        "SELECT lastfm_username, lastfm_api_key, listenbrainz_username, maloja_url FROM users WHERE id = ?",
+        "SELECT lastfm_username, lastfm_api_key, listenbrainz_username, maloja_url, koito_url, koito_api_key_enc "
+        "FROM users WHERE id = ?",
         (user_id,)
     ).fetchone()
-    api_key = user["lastfm_api_key"] or db.get_config(conn, "lastfm_api_key_default") or ""
+    api_key = lastfm_keys.read_key(conn, user["lastfm_api_key"]).key
     lastfm_base = db.get_config(conn, "lastfm_api_base") or ""
     listenbrainz_base = db.get_config(conn, "listenbrainz_api_base") or ""
     return user, api_key, lastfm_base, listenbrainz_base
 
 
-_SCROBBLE_SOURCES = ("lastfm", "listenbrainz", "maloja", "device_plays")
+_SCROBBLE_SOURCES = ("lastfm", "listenbrainz", "maloja", "koito", "device_plays")
 
 
 def _add_from(combined: list, sources: dict, name: str, result) -> None:
@@ -2399,6 +2683,12 @@ def _suggestions_for(conn, user_id: int, period: str,
             conn, user["maloja_url"], period, limit=200, user_device_ids=user_device_ids))
         _add_from(combined, sources, "maloja", maloja.recently_played_suggestions(
             conn, user["maloja_url"], limit=100, user_device_ids=user_device_ids))
+    own_koito = _koito_of(conn, user_id, user)
+    if own_koito:
+        _add_from(combined, sources, "koito", koito.suggestions(
+            conn, own_koito[0], period, limit=200, user_device_ids=user_device_ids, api_key=own_koito[1]))
+        _add_from(combined, sources, "koito", koito.recently_played_suggestions(
+            conn, own_koito[0], limit=100, user_device_ids=user_device_ids, api_key=own_koito[1]))
     if device_plays.is_source(conn, user_id):
         _add_from(combined, sources, "device_plays", device_plays.suggestions(
             conn, user_id, period, limit=200, user_device_ids=user_device_ids))
@@ -2439,6 +2729,10 @@ def _most_played_for(conn, user_id: int, period: str, limit: int) -> tuple[list[
         ))
     if user["maloja_url"]:
         _add_from(combined, sources, "maloja", maloja.most_played(conn, user["maloja_url"], period, limit=50))
+    own_koito = _koito_of(conn, user_id, user)
+    if own_koito:
+        _add_from(combined, sources, "koito", koito.most_played(
+            conn, own_koito[0], period, limit=50, api_key=own_koito[1]))
     if device_plays.is_source(conn, user_id):
         _add_from(combined, sources, "device_plays", device_plays.most_played(conn, user_id, period, limit=50))
 

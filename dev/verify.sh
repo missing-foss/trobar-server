@@ -260,6 +260,14 @@ step "vendored guards match their declared versions"
 # nothing reporting it, is why the canonical repository exists.
 dev/guards/verify-vendored.sh || fail=1
 
+step "GitHub workflow actions: allowed, SHA-pinned, Node.js 24"
+python3 dev/guards/check-workflow-actions.py || fail=1
+
+step "npm packages declare no install script"
+# .npmrc turns install scripts off; a package that starts to need one fails
+# here rather than installing broken.
+python3 dev/check_install_scripts.py || fail=1
+
 step "Tracker references in published prose"
 # Public docs must stand alone: an issue number that outlives the tracker it
 # points at is worse than no citation. Excludes fenced blocks, inline code, hex

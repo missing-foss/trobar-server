@@ -10,20 +10,23 @@ followed by link. Session-authenticated: main's before-request gate covers
 these paths.
 """
 
+import contextlib
 import json
 import logging
 import posixpath
 from urllib.parse import quote
 
-from flask import jsonify, request, abort, Response, Blueprint
+from flask import jsonify, request, abort, make_response, Response, Blueprint
 from flask_babel import gettext as _
 
 import db
 import filesystem_client
 import gaps
+import history_rules
 import mirror_sinks
 import playlist_sync
 import rule_playlists
+import spotify_mirror
 import sync_state
 from web_common import (
     _DEVICE_PLAYLIST_ENTRIES_MAX,
@@ -38,6 +41,7 @@ from web_common import (
     _mirror_overwritten,
     _playlist_title,
     _own_subscriptions,
+    _playlist_devices,
     _refresh_subscription,
     _require_playlist_visible_by_id,
     _rule_playlist_for_edit,
@@ -160,13 +164,41 @@ def _rule_of(body: dict) -> dict:
         abort(400, description=str(e))
 
 
+@contextlib.contextmanager
+def _history_answers():
+    """A history rule whose source didn't answer, or whose owner has none it
+    can read, is a 503 with the reason; nothing has been written. A source
+    with more plays than Trobar reads carries code "history_too_much", for
+    the dialog to say so instead of "didn't answer"."""
+    try:
+        yield
+    except history_rules.HistoryTooMuch as e:
+        abort(make_response(jsonify({"error": str(e), "code": "history_too_much"}), 503))
+    except history_rules.HistoryKeyRefused as e:
+        # Whose Last.fm key was refused, for the dialog to grey out the rules
+        # that read Last.fm and say whose key to change.
+        abort(make_response(jsonify({"error": str(e), "code": "lastfm_refused", "whose": e.whose}), 503))
+    except history_rules.HistoryUnavailable as e:
+        abort(503, description=str(e))
+
+
 @bp.route("/api/provider/playlists/rule/count", methods=["POST"])
 def api_rule_playlist_count():
-    """The live count of the rule dialog, nothing saved. Body: {"rule"}.
-    Answers {"matches", "tracks"} (rule_playlists.preview)."""
-    rule = _rule_of(_rule_body())
-    with db.connection() as conn:
-        return jsonify(rule_playlists.preview(conn, rule))
+    """The live count of the rule dialog, nothing saved. Body: {"rule"},
+    and "playlist_id" when an existing rule playlist is being edited: then
+    the history read is its owner's, and its own selections don't count as
+    bringing a track to a device. Answers {"matches", "tracks"}
+    (rule_playlists.preview)."""
+    body = _rule_body()
+    rule = _rule_of(body)
+    playlist_id = body.get("playlist_id")
+    if playlist_id is not None and (isinstance(playlist_id, bool) or not isinstance(playlist_id, int)):
+        abort(400, description=_("playlist_id must be a playlist id."))
+    with db.connection() as conn, _history_answers():
+        user_id = get_current_user_id(conn)
+        if playlist_id is not None:
+            user_id = _rule_playlist_for_edit(conn, user_id, playlist_id)["owner_user_id"]
+        return jsonify(rule_playlists.preview(conn, rule, user_id, playlist_id))
 
 
 @bp.route("/api/provider/playlists/rule", methods=["POST"])
@@ -175,7 +207,7 @@ def api_rule_playlist_create():
     Body: {"title", "rule"}."""
     body = _rule_body()
     title, rule = _playlist_title(body), _rule_of(body)
-    with db.connection() as conn:
+    with db.connection() as conn, _history_answers():
         playlist_id = rule_playlists.create(conn, get_current_user_id(conn), title, rule)
         return jsonify({"id": playlist_id, "title": title}), 201
 
@@ -188,10 +220,19 @@ def api_rule_playlist(playlist_id: int):
     with db.connection() as conn:
         row = _rule_playlist_for_edit(conn, get_current_user_id(conn), playlist_id)
         if request.method == "GET":
-            return jsonify({"title": row["title"], "rule": json.loads(row["rule"])})
+            return jsonify({"title": row["title"], "rule": json.loads(row["rule"]),
+                            "owner_user_id": row["owner_user_id"]})
         body = _rule_body()
         title, rule = _playlist_title(body), _rule_of(body)
-        return jsonify({"status": "ok", "tracks": rule_playlists.update(conn, playlist_id, title, rule)})
+        with _history_answers():
+            return jsonify({"status": "ok", "tracks": rule_playlists.update(conn, playlist_id, title, rule)})
+
+
+@bp.route("/api/provider/playlists/<int:playlist_id>/devices")
+def api_playlist_devices(playlist_id: int):
+    """Where a visible playlist syncs, for its page (_playlist_devices)."""
+    with db.connection() as conn:
+        return jsonify(_playlist_devices(conn, get_current_user_id(conn), playlist_id))
 
 
 @bp.route("/api/provider/playlists/<int:playlist_id>/tracks", methods=["GET", "PUT", "POST"])
@@ -461,6 +502,12 @@ def api_playlist_mirror_toggle(playlist_id: int):
             abort(400, description=_("Unknown mirror sink."))
 
         target = mirror_sinks.BY_KEY[sink]
+        # Spotify's terms allow copying only the member's own playlists to
+        # another service (spotify_mirror.py). Switching off stays possible.
+        if enabled and spotify_mirror.refused(conn, playlist_id):
+            abort(409, description=_("Only playlists you made on Spotify can be mirrored. "
+                                     "Spotify's terms don't allow copying someone else's playlist "
+                                     "to another service."))
         # Waits for a write in progress, so switching off deletes the copy
         # that write made.
         with mirror_sinks.playlist_lock(playlist_id):
@@ -468,6 +515,8 @@ def api_playlist_mirror_toggle(playlist_id: int):
                 f"UPDATE playlists SET {target.enabled_column} = ? WHERE id = ?",
                 (1 if enabled else 0, playlist_id),
             )
+            if enabled:
+                spotify_mirror.clear_stamp(conn, playlist_id)
             conn.commit()  # the sink calls out, and must not hold the write lock
             (target.backend.write_mirror if enabled else target.backend.delete_mirror)(conn, playlist_id)
             conn.commit()

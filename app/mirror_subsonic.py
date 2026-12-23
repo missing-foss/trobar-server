@@ -237,9 +237,12 @@ def write_mirror(conn, playlist_id: int, tag_index_cache: dict | None = None) ->
 
     remote_id = result["remote_id"]
     discarded, restored = mirror_copies.overwritten(conn, playlist_id, "subsonic", current, song_ids)
+    # What the copy holds: the server's own count when it gives one (it can
+    # drop ids it doesn't know), else what was sent.
+    present = result.get("kept", len(song_ids))
     subsonic_client.mirror_set_playlist_metadata(
         remote_id, row["title"],
-        f"Trobar mirror — {len(song_ids)} of {total} present, grows with your library",
+        f"Trobar mirror — {present} of {total} present, grows with your library",
     )
     # A fresh copy is in the mirror account; an old one is where we put it.
     held_by = row["subsonic_mirror_owner"] if row["subsonic_mirror_remote_id"] == remote_id else None

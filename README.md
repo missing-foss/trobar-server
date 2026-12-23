@@ -9,9 +9,15 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/missing-foss/trobar-server/badge)](https://securityscorecards.dev/viewer/?uri=github.com/missing-foss/trobar-server)
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/missingfoss)
 
-A self-hosted, multi-user music library sync: pick artists, albums, or playlists and keep them offline on Android phones, tablets, watches, dedicated audio players (DAPs), or any mass-storage device — an SD card, a USB drive, a laptop's own folder. Files are copied as-is by default — byte-for-byte, no quality loss — with optional per-device MP3 transcoding for space-limited cards.
+The offline and device layer for the music server you already run: pick what goes on each phone, watch, SD card or player, and Trobar keeps it there. It sits next to Jellyfin, Emby, Plex, Navidrome and the others (or simply a folder of music), self-hosted and multi-user, and syncs to Android phones and tablets, watches, dedicated audio players (DAPs) and any mass-storage device: an SD card, a USB drive, a laptop's own folder. Files are copied as-is by default, byte-for-byte with no quality loss, with optional per-device MP3 transcoding for space-limited cards.
 
-📖 **Full documentation: [missing-foss.github.io/trobar-server](https://missing-foss.github.io/trobar-server/)**
+![Demo: in Trobar's web UI an album, then a playlist, is sent to a phone; the Trobar app on the phone syncs both, the files land in its music folder, and another music player plays them with the network off](docs/screenshots/demo-loop.webp)
+
+**Works with:** [![Jellyfin](https://img.shields.io/badge/Jellyfin-555?logo=jellyfin&logoColor=white)](https://missing-foss.org/trobar-server/providers/jellyfin/) [![Emby](https://img.shields.io/badge/Emby-555?logo=emby&logoColor=white)](https://missing-foss.org/trobar-server/providers/emby/) [![Plex](https://img.shields.io/badge/Plex-555)](https://missing-foss.org/trobar-server/providers/plex/) [![Lyrion Music Server](https://img.shields.io/badge/Lyrion%20Music%20Server-555)](https://missing-foss.org/trobar-server/providers/lms/) [![Roon](https://img.shields.io/badge/Roon-555)](https://missing-foss.org/trobar-server/providers/roon/) [![Subsonic-compatible](https://img.shields.io/badge/Subsonic--compatible-555)](https://missing-foss.org/trobar-server/providers/subsonic/) [![Music Assistant](https://img.shields.io/badge/Music%20Assistant-555)](https://missing-foss.org/trobar-server/providers/music-assistant/) [![Tidal](https://img.shields.io/badge/Tidal-555)](https://missing-foss.org/trobar-server/providers/tidal/) [![Spotify](https://img.shields.io/badge/Spotify-555)](https://missing-foss.org/trobar-server/providers/spotify/) [![Filesystem](https://img.shields.io/badge/Filesystem-555)](https://missing-foss.org/trobar-server/providers/filesystem/)
+
+<sub>Names and marks belong to their owners. Trobar is an independent project, not affiliated with or endorsed by any of them.</sub>
+
+📖 **Full documentation: [missing-foss.org/trobar-server](https://missing-foss.org/trobar-server/)**
 
 ## Why
 
@@ -25,7 +31,7 @@ Most "sync your music" tools either lock you into a single streaming service or 
 
 ## Why the name?
 
-*Trobar* is Occitan for "to find" — the verb the troubadours got their name from: musicians who owned their songs and carried them from court to court. That's the whole idea here: find the music you care about, keep it, carry it. The full story (and why the logo is a lute's rosette) is in [Why "Trobar"](https://missing-foss.github.io/trobar-server/project/why-trobar/).
+*Trobar* is Occitan for "to find" — the verb the troubadours got their name from: musicians who owned their songs and carried them from court to court. That's the whole idea here: find the music you care about, keep it, carry it. The full story (and why the logo is a lute's rosette) is in [Why "Trobar"](https://missing-foss.org/trobar-server/project/why-trobar/).
 
 ## Screenshots
 
@@ -39,42 +45,63 @@ Captured against the synthetic, invented test library in `dev/` — no real or c
 
 Trobar runs as a single Docker container (Flask + SQLite) alongside your existing music library, mounted read-only.
 
+To try it, save this as `docker-compose.yaml`, set your music folder and an
+admin name, and run `docker compose up -d`; then open `http://127.0.0.1:5000`:
+
+```yaml
+services:
+  trobar:
+    image: ghcr.io/missing-foss/trobar-server:latest
+    environment:
+      ADMIN_USERNAME: alice              # the first visit claims this account
+    volumes:
+      - trobar-data:/data                # database and caches: back it up
+      - /path/to/your/music:/music:ro    # read-only; Trobar never writes to it
+    ports:
+      - "127.0.0.1:5000:5000"
+volumes:
+  trobar-data:
+```
+
+For a lasting install, use the reference `docker-compose.yaml` and `.env`:
+
 ```bash
 git clone https://github.com/missing-foss/trobar-server
 cd trobar-server
-cp .env.example .env   # set MUSIC_ROOT, DATA_DIR, ADMIN_USERNAME, AUTH_MODE
-docker compose up -d --build
+cp .env.example .env   # set MUSIC_VOLUME, ADMIN_USERNAME at least
+docker compose pull && docker compose up -d
 ```
 
 Two things to get right up front: **set `ADMIN_USERNAME` before first launch** (in `local` mode the first visit claims the admin account), and **run it behind a TLS-terminating reverse proxy** — never expose the container port directly.
 
 Everything else — the full environment-variable reference, the auth modes (local / OIDC / forward), the first-run wizard, reverse-proxy and `DATA_DIR` ownership, and upgrading — lives in the docs:
 
-- [Installation & Deployment](https://missing-foss.github.io/trobar-server/getting-started/installation/) · [Authentication Modes](https://missing-foss.github.io/trobar-server/getting-started/authentication/) · [Environment Variables](https://missing-foss.github.io/trobar-server/reference/environment/) · [Upgrading](https://missing-foss.github.io/trobar-server/operations/upgrading/)
+- [Installation & Deployment](https://missing-foss.org/trobar-server/getting-started/installation/) · [Authentication Modes](https://missing-foss.org/trobar-server/getting-started/authentication/) · [Environment Variables](https://missing-foss.org/trobar-server/reference/environment/) · [Upgrading](https://missing-foss.org/trobar-server/operations/upgrading/)
 
 ## Features
 
 - Browse the library by artist/album, batch-select, and sync to any combination of devices.
 - Suggestions from recently-added, top-played, and recently-played — filtered to what's in your library and not already synced.
-- Optional playlist providers (Roon, Jellyfin, Emby, Plex, LMS, any Subsonic server) plus per-user Tidal accounts (and Spotify, experimental — off by default, see [the provider docs](https://missing-foss.github.io/trobar-server/providers/spotify/)); playlists land as ordered `.m3u8` files.
+- Optional playlist providers (Roon, Jellyfin, Emby, Plex, LMS, any Subsonic server) plus per-user Tidal accounts (and Spotify, experimental — off by default, see [the provider docs](https://missing-foss.org/trobar-server/providers/spotify/)); playlists land as ordered `.m3u8` files.
 - Import playlists from an exported iTunes / Apple Music `Library.xml` — works alongside any provider.
 - Per-device storage limits, auto-fit from listening history, and optional MP3 transcoding (320/256/192/128 kbit/s) with honest storage accounting.
 - Multi-user with delegated management; admin panel with live provider/API-key config and light/dark/system theming.
-- No telemetry — see the [documentation](https://missing-foss.github.io/trobar-server/) for the full picture.
+- No telemetry — see the [documentation](https://missing-foss.org/trobar-server/) for the full picture.
 
 ## Clients
 
 - **Android** ([trobar-android](https://github.com/missing-foss/trobar-android)) — QR pairing, background sync, network-type restrictions.
 - **Desktop** ([trobar-desktop](https://github.com/missing-foss/trobar-desktop), Flutter — Linux/macOS/Windows) — syncs any mass-storage target (DAP SD cards, USB drives, a folder on the computer).
 - **Garmin** ([trobar-garmin](https://github.com/missing-foss/trobar-garmin), Connect IQ / Monkey C) — plays through the watch's own native Music player, sideload-only for now.
+- **iPhone:** no Trobar app; [iPhones in the household](https://missing-foss.org/trobar-server/clients/iphone/) shows how one follows the same playlists offline.
 
-Pairing and usage walkthroughs are in the [Clients guide](https://missing-foss.github.io/trobar-server/clients/).
+Pairing and usage walkthroughs are in the [Clients guide](https://missing-foss.org/trobar-server/clients/).
 
 Want a household dashboard instead of another sync target? See the
 **[Home Assistant integration](https://github.com/missing-foss/trobar-ha)**
 — not a client (it doesn't sync music anywhere), a monitoring/automation
 surface over sync status. Details in the
-[Home Assistant Integration reference](https://missing-foss.github.io/trobar-server/reference/home-assistant/).
+[Home Assistant Integration reference](https://missing-foss.org/trobar-server/reference/home-assistant/).
 
 ## Security
 
@@ -83,15 +110,15 @@ See [SECURITY.md](SECURITY.md) for the threat model, the hardening in place, and
 ## Documentation
 
 Full documentation is published at
-**[missing-foss.github.io/trobar-server](https://missing-foss.github.io/trobar-server/)**
+**[missing-foss.org/trobar-server](https://missing-foss.org/trobar-server/)**
 (built from [`docs/`](docs/) in this repo):
 
-- [Getting Started](https://missing-foss.github.io/trobar-server/getting-started/installation/) — install & deploy, first-run wizard, authentication modes
-- [Providers](https://missing-foss.github.io/trobar-server/providers/) — Roon (incl. the pairing dance), Jellyfin, Emby, Plex, LMS, the Subsonic ecosystem, Filesystem (incl. iTunes/Apple Music import), personal Tidal accounts, and personal Spotify accounts (experimental)
-- [Using Trobar](https://missing-foss.github.io/trobar-server/using/library-selections/) — library & selections, suggestions, playlists, devices & storage, delegation
-- [Clients](https://missing-foss.github.io/trobar-server/clients/) — Android, desktop, and Garmin
-- [Administration](https://missing-foss.github.io/trobar-server/administration/) · [Operations](https://missing-foss.github.io/trobar-server/operations/networking/) · [Troubleshooting](https://missing-foss.github.io/trobar-server/troubleshooting/) · [Reference](https://missing-foss.github.io/trobar-server/reference/environment/)
-- Contributing a translation? See [Translating Trobar](https://missing-foss.github.io/trobar-server/project/translations/)
+- [Getting Started](https://missing-foss.org/trobar-server/getting-started/installation/) — install & deploy, first-run wizard, authentication modes
+- [Providers](https://missing-foss.org/trobar-server/providers/) — Roon (incl. the pairing dance), Jellyfin, Emby, Plex, LMS, the Subsonic ecosystem, Filesystem (incl. iTunes/Apple Music import), personal Tidal accounts, and personal Spotify accounts (experimental)
+- [Using Trobar](https://missing-foss.org/trobar-server/using/library-selections/) — library & selections, suggestions, playlists, devices & storage, delegation
+- [Clients](https://missing-foss.org/trobar-server/clients/) — Android, desktop, and Garmin
+- [Administration](https://missing-foss.org/trobar-server/administration/) · [Operations](https://missing-foss.org/trobar-server/operations/networking/) · [Troubleshooting](https://missing-foss.org/trobar-server/troubleshooting/) · [Reference](https://missing-foss.org/trobar-server/reference/environment/)
+- Contributing a translation? See [Translating Trobar](https://missing-foss.org/trobar-server/project/translations/)
 
 ## Support
 

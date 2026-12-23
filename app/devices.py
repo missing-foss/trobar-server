@@ -17,6 +17,7 @@ from flask_babel import gettext as _
 
 import artist_images
 import db
+import device_store
 import playlist_sync
 import selection_store
 import sync_state
@@ -25,6 +26,7 @@ from web_common import (
     VALID_SELECTION_TYPES,
     _RankingUnavailable,
     _device_list,
+    _device_contents,
     _device_usage,
     _is_admin,
     _ranked_album_keys_for_user,
@@ -35,6 +37,7 @@ from web_common import (
     _validated_device_name,
     _validated_device_type,
     _validated_max_size_bytes,
+    _validated_player_profile,
     _validated_source_of_truth,
     _validated_transcode_format,
     get_current_user_id,
@@ -202,6 +205,11 @@ def api_device_update(device_id: int):
         if "play_playlist_id" in body:
             updates.append("play_playlist_id = ?")
             params.append(_validated_play_playlist(conn, device_id, body.get("play_playlist_id")))
+        # Where and how playlists are written; the clients replace the old
+        # files at their next sync, from the new filenames.
+        if "player_profile" in body:
+            updates.append("player_profile = ?")
+            params.append(_validated_player_profile(body.get("player_profile")))
         transcode_changed = False
         if "transcode_format" in body:
             fmt = _validated_transcode_format(body.get("transcode_format"))
@@ -329,6 +337,17 @@ def api_device_unknown_tracks(device_id: int):
         return jsonify(sync_state.list_device_unknown_tracks(conn, device_id))
 
 
+@bp.route("/api/devices/<int:device_id>/gone-tracks")
+def api_device_gone_tracks(device_id: int):
+    """The tracks this device holds whose files left the library, by their
+    names on the device: read-only, the device decides. Owner/admin/delegate
+    only (session)."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        _require_device_access(conn, user_id, device_id)
+        return jsonify(device_store.list_device_gone_tracks(conn, device_id))
+
+
 @bp.route("/api/devices/<int:device_id>/unknown-tracks/adopt", methods=["POST"])
 def api_device_unknown_tracks_adopt(device_id: int):
     """#161: {"paths": [...], "adopted": true|false} — acknowledge the given
@@ -345,6 +364,14 @@ def api_device_unknown_tracks_adopt(device_id: int):
         adopted = bool(body.get("adopted", True))
         count = sync_state.set_device_unknown_adopted(conn, device_id, paths, adopted)
         return jsonify({"unknown_track_count": count})
+
+
+@bp.route("/api/devices/<int:device_id>/contents")
+def api_device_contents(device_id: int):
+    """What the device gets, item by item, for the Synchro tab's By device
+    view (web_common._device_contents)."""
+    with db.connection() as conn:
+        return jsonify(_device_contents(conn, get_current_user_id(conn), device_id))
 
 
 @bp.route("/api/devices/<int:device_id>/usage")
@@ -395,12 +422,23 @@ def api_device_autofit(device_id: int):
         # Rank by the device OWNER's Last.fm taste (it's their device/library).
         try:
             ranked = _ranked_album_keys_for_user(conn, device["owner_user_id"], period)
-        except _RankingUnavailable:
+        except _RankingUnavailable as unavailable:
             # Keep the set and what the device holds as they are, and say why
             # nothing changed; the UI merges this into the device's status.
-            current_app.logger.warning("device %d: auto-fit refresh skipped: Last.fm didn't answer", device_id)
+            current_app.logger.warning("device %d: auto-fit refresh skipped: %s didn't answer",
+                                       device_id, unavailable.source)
             status: dict = dict(sync_state.autofit_status(conn, device_id))
-            status["reason"] = "lastfm_unavailable"
+            # "lastfm_refused" names whose key was refused, so the page can
+            # say whose to change; otherwise the source simply didn't answer,
+            # and "source" names it.
+            if unavailable.refused:
+                status["reason"] = "lastfm_refused"
+            elif unavailable.source == "lastfm":
+                status["reason"] = "lastfm_unavailable"
+            else:
+                status["reason"] = "history_unavailable"
+            status["refused"] = unavailable.refused
+            status["source"] = unavailable.source
             status["period"] = period
             return jsonify(status)
         # dict(...) rather than autofit.AutofitSummary directly: the

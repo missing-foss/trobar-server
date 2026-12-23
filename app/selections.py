@@ -14,7 +14,10 @@ import logging
 from flask import jsonify, request, abort, Blueprint
 from flask_babel import gettext as _
 
+import autofit
+import basket_store
 import db
+import selection_store
 import sync_state
 from web_common import (
     VALID_SELECTION_TYPES,
@@ -85,14 +88,16 @@ def api_selection_delete(selection_id: int):
 @bp.route("/api/selections/removal-count", methods=["POST"])
 def api_selections_removal_count():
     """What unticking a Selections cell would delete from that device:
-    {"tracks": n}, for the confirmation the page asks first."""
+    {"tracks": n, "bytes": what they take there}, for the confirmation the
+    page asks first."""
     with db.connection() as conn:
         user_id = get_current_user_id(conn)
         body = request.get_json(force=True)
         device_id = int(body["device_id"])
         _require_device_access(conn, user_id, device_id)
-        return jsonify({"tracks": sync_state.removal_count(
-            conn, user_id, body["type"], body["target"], device_id)})
+        ids = selection_store.removal_track_ids(conn, user_id, body["type"], body["target"], device_id)
+        fmt = conn.execute("SELECT transcode_format FROM devices WHERE id = ?", (device_id,)).fetchone()["transcode_format"]
+        return jsonify({"tracks": len(ids), "bytes": autofit._sum_device_bytes(conn, ids, device_id, fmt)})
 
 
 @bp.route("/api/selections/toggle-device", methods=["POST"])
@@ -142,6 +147,25 @@ def api_basket():
             sync_state.clear_basket(conn, user_id)
             return jsonify({"status": "ok"})
         return jsonify(sync_state.list_basket(conn, user_id))
+
+
+@bp.route("/api/basket/sent")
+def api_basket_sent():
+    """What the caller sent to a device that isn't all on it yet, for the
+    basket's "Sent" part (basket_store.sent_items). `also` lists the
+    selection_id:device_id pairs the page showed last time, comma-separated,
+    so an entry that has just arrived comes back once, with nothing pending."""
+    also = set()
+    for pair in (request.args.get("also") or "").split(","):
+        sel, _, dev = pair.partition(":")
+        # int(), not isdigit(): a digit isdigit() allows, such as "²", int()
+        # refuses, and a malformed pair is ignored, never a 500.
+        try:
+            also.add((int(sel), int(dev)))
+        except ValueError:
+            continue
+    with db.connection() as conn:
+        return jsonify(basket_store.sent_items(conn, get_current_user_id(conn), also))
 
 
 @bp.route("/api/basket/<int:item_id>", methods=["DELETE"])

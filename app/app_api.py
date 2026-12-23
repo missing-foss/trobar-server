@@ -16,6 +16,9 @@ from flask_babel import gettext as _
 
 import db
 import device_plays
+import notification_text
+import notifications
+import play_forward
 import playlist_sync
 import sync_state
 from web_common import (
@@ -25,6 +28,7 @@ from web_common import (
     PLAYLISTS_WIDGET_LIMIT_RANGE,
     VALID_SELECTION_TYPES,
     _playlists_to_sync,
+    _is_admin,
     _require_device_access,
     _add_subscription,
     _admin_counts,
@@ -113,7 +117,8 @@ def _scrobble_configured(conn, user_id: int) -> bool:
     App API returns it beside the items rather than leaving an empty list
     to mean two different things."""
     user, _, _, _ = _scrobble_sources(conn, user_id)
-    return (bool(user["lastfm_username"] or user["listenbrainz_username"] or user["maloja_url"])
+    return (bool(user["lastfm_username"] or user["listenbrainz_username"] or user["maloja_url"]
+                 or user["koito_url"])
             or device_plays.is_source(conn, user_id))
 
 
@@ -306,7 +311,37 @@ def api_app_basket_last_destination():
 def api_app_selections():
     with db.connection() as conn:
         _, user_id, _ = _authenticated_app_user(conn)
-        return jsonify(_with_titles(conn, _selections_for(conn, user_id)))
+        return jsonify(_with_excluded(conn, user_id, _with_titles(conn, _selections_for(conn, user_id))))
+
+
+def _with_excluded(conn, user_id: int, selections: list[dict]) -> list[dict]:
+    """Each selection with how many of its tracks each of its devices left
+    deleted (the missing files question's "remove from sync"), as
+    {"<device id>": n}, only the devices with any. The selection itself
+    still names those tracks, so without this a phone lists the whole
+    album under a selection it no longer gets.
+
+    Only for devices this user may manage (_require_device_access: owner,
+    admin, delegate), the ones the browser's By device view answers for: a
+    selection shared with someone else's device never tells what they
+    removed from theirs."""
+    excluded: dict[str, set[int]] = {}
+    for row in conn.execute(
+            "SELECT s.device_id, s.track_id FROM device_track_state s JOIN devices d ON d.id = s.device_id "
+            "WHERE s.status = 'excluded' AND (d.owner_user_id = :uid OR :admin OR EXISTS ("
+            "  SELECT 1 FROM device_delegations g WHERE g.grantee_user_id = :uid AND g.target_user_id = d.owner_user_id))",
+            {"uid": user_id, "admin": int(_is_admin(conn, user_id))}):
+        excluded.setdefault(str(row["device_id"]), set()).add(row["track_id"])
+    for sel in selections:
+        sel["excluded_by_device"] = {}
+        devices = [d for d in (sel["device_ids"] or "").split(",") if d in excluded]
+        if not devices:
+            continue
+        tracks = sync_state._resolve_selection_track_ids(conn, sel["type"], sel["target"], sel["id"])
+        for device in devices:
+            if n := len(tracks & excluded[device]):
+                sel["excluded_by_device"][device] = n
+    return selections
 
 
 def _with_titles(conn, selections: list[dict]) -> list[dict]:
@@ -589,3 +624,90 @@ def api_app_admin_counts():
         _, _, is_admin = _authenticated_app_user(conn)
         _require_app_admin(is_admin)
         return jsonify(_admin_counts(conn))
+
+
+@bp.route("/api/app/notifications")
+def api_app_notifications():
+    """What the web bell shows this account, with its title and detail
+    already in the request's language (Accept-Language) and each time in
+    the phone's zone (?tz=, an IANA name; UTC otherwise). "server" holds the
+    server-wide group, for an admin; it is empty for a member. Since App API
+    9."""
+    with db.connection() as conn:
+        _, user_id, is_admin = _authenticated_app_user(conn)
+        groups = notifications.for_user(conn, user_id, is_admin)
+    return jsonify(notification_text.with_text(groups, notification_text.zone(request.args.get("tz"))))
+
+
+@bp.route("/api/app/notifications/dismiss", methods=["POST"])
+def api_app_notifications_dismiss():
+    """Body {"key", "instance"}, as the list gave them. The same dismissal
+    as the web bell's: hidden on the page too."""
+    with db.connection() as conn:
+        _, user_id, _ = _authenticated_app_user(conn)
+        key, instance = notifications.dismissal_from(request.get_json(silent=True))
+        notifications.dismiss(conn, user_id, key, instance)
+    return jsonify({"ok": True})
+
+
+def _plays_reply(conn, user_id: int) -> dict:
+    status = play_forward.status(conn, user_id)
+    return {"keep": device_plays.is_enabled(conn, user_id),
+            "services": {t: {k: s[k] for k in ("on", "ready", "error")} for t, s in status.items()}}
+
+
+def _plays_patch_from(body) -> tuple:
+    """(keep or None, {target: on}) from a PATCH body, or a 400: only "keep"
+    (a bool) and "services" ({target: {"on": bool}}), and at least one
+    change."""
+    if not isinstance(body, dict) or not body or set(body) - {"keep", "services"}:
+        abort(400, description=_("That value can't be used."))
+    keep = body.get("keep")
+    if "keep" in body and not isinstance(keep, bool):
+        abort(400, description=_("That value can't be used."))
+    services = body.get("services", {})
+    if not isinstance(services, dict) or ("services" in body and not services):
+        abort(400, description=_("That value can't be used."))
+    changes = {}
+    for target, value in services.items():
+        if (target not in play_forward.TARGETS or not isinstance(value, dict) or set(value) != {"on"}
+                or not isinstance(value["on"], bool)):
+            abort(400, description=_("That value can't be used."))
+        changes[target] = value["on"]
+    return keep, changes
+
+
+@bp.route("/api/app/plays")
+def api_app_plays():
+    """Where this account's plays go, for the phone that sends them: "keep",
+    whether it keeps plays from its devices (without it the server stores
+    none), and "services", each send target's {"on", "ready", "error"}: on
+    when plays go there, ready when its account is set up, and the last
+    error, if any. The account's own settings, no credentials. Since App API
+    10; PATCH below switches them."""
+    with db.connection() as conn:
+        _, user_id, _ = _authenticated_app_user(conn)
+        return jsonify(_plays_reply(conn, user_id))
+
+
+@bp.route("/api/app/plays", methods=["PATCH"])
+def api_app_plays_patch():
+    """Switches the caller's own "keep" and services: {"keep": bool} and/or
+    {"services": {target: {"on": bool}}}, by the web Profile's rules. A
+    service turns on only once it is ready (409 otherwise: its details are
+    set up on the web Profile); "keep" off keeps what is stored. All or
+    nothing: everything is checked before anything is written. Answers as
+    GET does. Since App API 11."""
+    with db.connection() as conn:
+        # Not "_": that would hide gettext for the refusals below.
+        user_id = _authenticated_app_user(conn)[1]
+        keep, changes = _plays_patch_from(request.get_json(force=True, silent=True))
+        status = play_forward.status(conn, user_id)
+        if any(on and not status[target]["ready"] for target, on in changes.items()):
+            abort(409, description=_("Add its details under Scrobbler accounts first."))
+        if keep is not None:
+            device_plays.set_enabled(conn, user_id, keep, commit=False)
+        for target, on in changes.items():
+            play_forward.set_enabled(conn, user_id, target, on, commit=False)
+        conn.commit()
+        return jsonify(_plays_reply(conn, user_id))

@@ -36,9 +36,9 @@ Tracks that exist only on a streaming service are flagged and skipped by design.
 |---|---|---|
 | [Filesystem](filesystem.md) | Library browsing + sync, zero dependencies | Nothing — just the music folder |
 | [Roon](roon.md) | Playlists, live pairing status | A Roon Core on the LAN |
-| [Jellyfin](jellyfin.md) | Playlists | Server URL + API key + username |
+| [Jellyfin](jellyfin.md) | Playlists | Server URL + your approval with Quick Connect (or an API key and username) |
 | [Emby](emby.md) | Playlists | Server URL + API key + username |
-| [Plex](plex.md) | Playlists; also a mirror target | Server URL + token |
+| [Plex](plex.md) | Playlists; also a mirror target | Server URL + your approval at plex.tv (or a token) |
 | [Lyrion Music Server](lms.md) | Playlists | Server URL (+ user/password if secured) |
 | [Subsonic ecosystem](subsonic.md) | Playlists | Server URL + user + password |
 | [Music Assistant](music-assistant.md) | Playlists, artist images where it has them; also a mirror target | Server URL + long-lived token |

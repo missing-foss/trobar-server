@@ -8,7 +8,9 @@
 Optional and per person, and only while they keep plays: each target has its own
 switch. One row per person and target holds the last play sent, so a play goes
 once, a failed send is tried again from there when more plays arrive, and turning
-a target on starts at the newest play, so old history is never replayed. Plays
+a target on starts at the newest play, so old history is never replayed. A send
+that stops on something that may pass (the service unreachable, busy or failing)
+is also tried again a little later, by the job runner's retry. Plays
 go oldest first. A play a service rejects is passed over and counted.
 """
 
@@ -36,6 +38,9 @@ _LASTFM_LATER_ERRORS = (8, 11, 16, 29)
 _TIMEOUT_S = 15
 
 ERROR_REFUSED = "refused"
+# Last.fm refused the install's API key (lastfm.REFUSED_CODES), not the
+# person's session: the admin's to fix, so the Profile says whose key it is.
+ERROR_KEY_REFUSED = "key_refused"
 ERROR_UNREACHABLE = "unreachable"
 _RETRY_LATER = (408, 425, 429)
 
@@ -43,6 +48,15 @@ _RETRY_LATER = (408, 425, 429)
 class _Rejected(Exception):
     """The service refused what was sent, not the sender: sending it again
     gets the same answer."""
+
+
+class NotSent(jobs.RetryLater):
+    """Raised by run_job once every target has had its turn, when a send
+    stopped on something that may pass, so the job runner tries again after
+    its backoff. Once the runner's attempts are spent the job ends done: the
+    person's own target already shows it unreachable, and the play goes with
+    their next one. A refusal is not raised: sending again would get the same
+    answer until someone changes a credential."""
 
 
 class _SendFailed(Exception):
@@ -220,7 +234,10 @@ def _post_scrobbles(conn, cred: dict, plays: list) -> int:
         raise _SendFailed(ERROR_UNREACHABLE) from e
     except ValueError as e:
         raise _SendFailed(ERROR_UNREACHABLE) from e
+    lastfm._note_answer(cred["key"], answer)
     error = answer.get("error") if isinstance(answer, dict) else None
+    if lastfm.refusal_code(answer) is not None:
+        raise _SendFailed(ERROR_KEY_REFUSED)
     if error in _LASTFM_CREDENTIAL_ERRORS:
         raise _SendFailed(ERROR_REFUSED)
     if error in _LASTFM_LATER_ERRORS or resp.status_code >= 500 or resp.status_code in _RETRY_LATER:
@@ -262,10 +279,15 @@ def _send_lastfm(conn, user_id: int, cred: dict, plays: list) -> tuple[int, int,
 _SENDERS = {"maloja": _send_maloja, "listenbrainz": _send_listenbrainz, "lastfm": _send_lastfm}
 
 
-def _forward(conn, user_id: int, target: str, cred: dict, after: int) -> None:
+def _forward(conn, user_id: int, target: str, cred: dict, after: int, report=None) -> str | None:
     """Sends everything after play `after`, a batch at a time, recording how
     far it got, so what went is never sent again. Stops if the person turns
-    this target or keeping plays off. Commits."""
+    this target or keeping plays off. Returns the error that stopped it, if
+    any. Commits.
+
+    `report` (the job's) is told after each batch: a long backlog is a job
+    making progress, and one that reports nothing for long looks stuck."""
+    sent = 0
     while _still_on(conn, user_id, target):
         plays = conn.execute(
             "SELECT id, artist, title, album, CAST(strftime('%s', played_at) AS INTEGER) AS played_unix "
@@ -275,28 +297,36 @@ def _forward(conn, user_id: int, target: str, cred: dict, after: int) -> None:
             with db.write(conn):
                 conn.execute("UPDATE play_sends SET last_error = NULL WHERE user_id = ? AND target = ?",
                              (user_id, target))
-            return
+            return None
         done, rejected, error = _SENDERS[target](conn, user_id, cred, plays)
         if done:
             after = plays[done - 1]["id"]
         with db.write(conn):
             conn.execute("UPDATE play_sends SET last_play_id = ?, rejected = rejected + ?, last_error = ? "
                          "WHERE user_id = ? AND target = ?", (after, rejected, error, user_id, target))
+        sent += done
+        if report is not None:
+            report(sent, None, target)
         if error:
-            return
+            return error
+    return None
 
 
 def run_job(payload: dict, report) -> dict:
     """Job handler: one person's targets that are on, ready, and while they
-    keep plays."""
+    keep plays. Raises NotSent after the last target if one stopped on
+    something that may pass."""
     user_id = int(payload["user_id"])
     with db.connection() as conn:
         if not device_plays.is_enabled(conn, user_id):
             return {"sent_to": []}
         creds = _credentials(conn, user_id)
-        sent_to = []
+        sent_to, later = [], []
         for target, row in _rows(conn, user_id).items():
             if row["enabled"] and creds.get(target) is not None:
-                _forward(conn, user_id, target, creds[target], row["last_play_id"])
+                if _forward(conn, user_id, target, creds[target], row["last_play_id"], report) == ERROR_UNREACHABLE:
+                    later.append(target)
                 sent_to.append(target)
+        if later:
+            raise NotSent(f"not reachable, tried again later: {', '.join(later)}")
         return {"sent_to": sent_to}

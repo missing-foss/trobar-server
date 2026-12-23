@@ -205,10 +205,19 @@ class MediaBrowserClient:
         to scope the artist listing below to just that library."""
         with self.m._music_library_id_lock:
             if self.m._music_library_id is None:
-                url, api_key, _user_id = self.m._current_config()
-                folders = self.m._get("/Library/VirtualFolders", api_key, url) or []
-                music = next((f for f in folders if f.get("CollectionType") == "music"), None)
-                self.m._music_library_id = music.get("ItemId", "") if music else ""
+                url, api_key, user_id = self.m._current_config()
+                folders = self.m._get("/Library/VirtualFolders", api_key, url)
+                if folders is not None:
+                    music = next((f for f in folders if f.get("CollectionType") == "music"), None)
+                    self.m._music_library_id = music.get("ItemId", "") if music else ""
+                else:
+                    # Refused to a signed-in user who is not an administrator
+                    # (Jellyfin's Quick Connect, measured): the user's own
+                    # views name the same library.
+                    views = self.m._get(f"/Users/{user_id}/Views", api_key, url) if user_id else None
+                    items = views.get("Items") or [] if isinstance(views, dict) else []
+                    music = next((v for v in items if v.get("CollectionType") == "music"), None)
+                    self.m._music_library_id = music.get("Id", "") if music else ""
             return self.m._music_library_id or None
 
     def _build_artist_image_key_map(self) -> dict[str, str]:

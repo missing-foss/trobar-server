@@ -49,14 +49,14 @@ Authorization: Bearer <device token>
 
 ```json
 {"user_id": 1, "username": "alice", "is_admin": false,
- "device_id": 3, "device_name": "Phone", "app_api": 7}
+ "device_id": 3, "device_name": "Phone", "app_api": 11}
 ```
 
 ## Versioning: the `app_api` level
 
 `GET /api/device/info` carries `"app_api": <integer>` beside the fields it
 always had. It is the level of this contract the server speaks —
-**7** today. A server from before the App API sends no such field.
+**11** today. A server from before the App API sends no such field.
 
 | level | brought |
 |---|---|
@@ -67,6 +67,10 @@ always had. It is the level of this contract the server speaks —
 | 5 | an album's tracks |
 | 6 | the library by album artist |
 | 7 | the Home album widgets (suggestions, recently added, recently released) leave out an album already selected for the calling device, by album or whole artist |
+| 8 | `POST /api/device/plays` also takes a play by its metadata, for music another app played (see the architecture reference) |
+| 9 | the account's notifications, as the web bell shows them |
+| 10 | where the account's plays go: whether it keeps them, and which services they are sent to |
+| 11 | switching where the account's plays go: keeping them, and each service |
 
 The rule for a client: read it as an integer and as nothing else — absent,
 `0` or anything that is not a number means *no App API*, and the screens
@@ -264,7 +268,7 @@ what are one rule for both, not two.
 
 | Route | Returns |
 |---|---|
-| `GET /api/app/playlists` | the playlists the owner may see, as the browser lists them for that user, **without the mirror fields**, plus `can_share`: whether the owner may change `shared` (the playlist has an owner, and it is them or they are an admin) |
+| `GET /api/app/playlists` | the playlists the owner may see, as the browser lists them for that user, **without the mirror fields**, plus `can_share`: whether the owner may change `shared` (the playlist has an owner, and it is them or they are an admin). `spotify_url` is the playlist's page on Spotify for a playlist from a linked Spotify account or a Spotify public link, and `null` for any other |
 | `GET /api/app/playlists/<id>/tracks` | `[{entry_id, position, artist, title, album, matched, track_id, library_artist, library_album}]` in playlist order; `matched` is whether the entry resolved to a track in the library, and `track_id` is that library track, `null` when there is none or it has since left the library. `entry_id` names the entry for a write that keeps it. `entry_id` and `track_id` arrived with level 3. `403`/`404` as for the playlist itself |
 | `POST /api/app/playlists/sync` | starts a provider playlist sync in the background: `202`, or `409` while one runs |
 | `GET /api/app/playlists/sync/status` | `{"running": bool, "last_result": …}` |
@@ -305,6 +309,44 @@ holds at most 20,000 entries. A track id that names no library track is
 `400` with `"unknown": [ids]`, and an entry id from another playlist is
 `400` with `"unknown_entries": [ids]`; nothing is written either way.
 
+## Notifications
+
+What the header's bell shows this account, for a client to show in its own
+way. Level 9.
+
+| route | does |
+|---|---|
+| `GET /api/app/notifications?tz=<zone>` | `{"mine": [...], "server": [...]}`. `mine` is what concerns this account; `server` is the server-wide group (a failed task, a disconnected source), for an admin only, and empty for a member |
+| `POST /api/app/notifications/dismiss` | body `{"key", "instance"}`, as the list gave them: hides that notification here and on the web bell, until its problem comes back |
+
+Each notification is `{"key", "instance", "severity", "since", "title",
+"detail", "url"}`:
+
+- `title` and `detail` are already words, in the language the request's
+  `Accept-Language` asks for, as the bell says them; a client shows them
+  as they are, so a kind the server adds later needs no client release.
+  Times in them are in the zone `tz` names (an IANA name such as
+  `Europe/Zurich`), or in UTC without one. `detail` can be empty.
+- `severity` is `error`, `warning` or `info`; `since` is when the
+  problem began (UTC, as `2026-12-05 08:00:00`), or `null`.
+- `url` is the page that fixes it, as a path on the server (`/#/profile`):
+  the client opens it in the browser. It opens the right tab; the field
+  inside it is the person's to find.
+- `key` and `instance` identify it for a dismissal and are otherwise
+  opaque. The list is computed when asked, so a notification whose
+  problem has ended is simply gone the next time.
+
+## Where plays go
+
+Level 10 reads, level 11 switches. For a client that sends plays
+(`POST /api/device/plays`), so it can say where they end up before anyone
+relies on it, and change it.
+
+| Route | |
+|---|---|
+| `GET /api/app/plays` | `{keep, services}`: `keep` is whether the account keeps plays from its devices (without it, sent plays are not stored); `services` holds `maloja`, `listenbrainz` and `lastfm`, each `{on, ready, error}`: `on` when plays are sent there, `ready` when its account is set up, `error` the last send's error or `null`. The account's own settings, no credentials |
+| `PATCH /api/app/plays` | `{"keep": bool}` and/or `{"services": {"<service>": {"on": bool}}}`, for one or more services; any other key or value is a `400`. The web Profile's rules: a service turns on only once it is `ready` (`409` otherwise, with the Profile's message), turning `keep` off keeps the plays already stored, and a service turned on sends only plays stored from then on. All or nothing: a `400` or `409` writes nothing, `keep` included. Answers as `GET` does |
+
 ## What the browser has that the phone does not
 
 Listed so a client author does not assume them away:
@@ -319,3 +361,5 @@ Listed so a client author does not assume them away:
   phone must accept both shapes, above.
 - Mirroring: no App API route turns a playlist's mirror on or off, and the
   playlist list leaves the mirror fields out.
+- Connecting a scrobbling service: its account details are entered on the
+  web Profile. The phone switches a service once it is `ready`, above.

@@ -16,11 +16,21 @@
 # tag re-checks exactly the tagged tree, and an input naming some other tag
 # would have checked VERSION on one commit and run the gates on another.
 #
-# NO IMAGE, NO ARTIFACT FROM CI. Releases of this server are built and
-# signed by the release process outside this workflow; what this does is
-# prove the tag is honest, run every gate a pull request runs, and open a
-# DRAFT release for a human to finish and publish. The draft is the
-# handoff point -- nothing is public until a human publishes it.
+# TWO TRIGGERS, TWO JOBS. On the tag push this proves the tag is honest,
+# runs every gate a pull request runs, and opens a DRAFT release for a human
+# to finish and publish. The draft is the handoff point: nothing is public
+# until a human publishes it.
+#
+# THE IMAGE, ONLY ON PUBLISH. When a human publishes the release
+# (`release: published`), the image jobs build ghcr.io/missing-foss/
+# trobar-server for linux/amd64 and linux/arm64 from the release's tag, push
+# it, tag it X.Y.Z, X.Y and latest, sign it with cosign keyless and attach a
+# build provenance attestation. A tag push or a draft never puts an image
+# out. A dispatch builds both architectures without pushing anything, so a
+# build can be checked before a release. No third-party action is used (the
+# organisation's allow-list, dev/guards/check-workflow-actions.py): the
+# runner's docker buildx, cosign as a sha256-pinned binary, and the token
+# GitHub gives the workflow.
 #
 # Modelled on the equivalent workflow in the organisation's watch app,
 # with one difference: the version of record here is the VERSION file.
@@ -29,6 +39,8 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -37,6 +49,8 @@ jobs:
   # Runs BEFORE the gates. A tag that disagrees with VERSION is wrong no
   # matter how green the tests are, and finding that out first is cheaper.
   version-check:
+    # The tag push and its re-runs only: a publish builds the image instead.
+    if: github.event_name != 'release'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -128,6 +142,24 @@ jobs:
           printf '\n%s\n' "$SUPPORT_LINE" >> "$notes"
           echo "--- release notes for $TAG ---"
           cat "$notes"
+      - name: SBOM and SHA256SUMS, from this tag's files
+        # The release carries trobar-server-<version>.cdx.json and a
+        # SHA256SUMS listing it (the handbook's release convention). The SBOM
+        # comes from this tag's own lockfile and files, made here and never
+        # afterwards. Trivy is the convention's tool: a sha256-pinned
+        # download, as cosign is below, checked against the checksum file
+        # its release publishes. dev/sbom.py fails closed, and so does this
+        # step, so a draft is never made without its SBOM.
+        run: |
+          set -euo pipefail
+          v=0.77.0
+          sha=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${v}/trivy_${v}_Linux-64bit.tar.gz"
+          echo "${sha}  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$RUNNER_TEMP" trivy
+          out="$RUNNER_TEMP/release-files"
+          python3 dev/sbom.py "$out" --trivy "$RUNNER_TEMP/trivy"
+          (cd "$out" && sha256sum -- *.cdx.json > SHA256SUMS && cat SHA256SUMS)
       - name: Create the draft release, or leave an existing one alone
         # `gh` in a run: step rather than a third-party release action — the
         # organisation's Actions policy allows GitHub-owned and
@@ -140,14 +172,144 @@ jobs:
             echo "release $TAG already exists — leaving it alone"
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --draft \
-              --notes-file "$RUNNER_TEMP/release-notes.md"
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              "$RUNNER_TEMP"/release-files/*
           fi
           cat >> "$GITHUB_STEP_SUMMARY" <<SUMMARY
           ### $TAG — draft release created
 
-          Tag matches \`VERSION\`, and every gate passed.
+          Tag matches \`VERSION\`, and every gate passed. The SBOM and
+          \`SHA256SUMS\` are attached to the draft.
 
-          Nothing is published by this workflow: the draft is the handoff
-          point, finished and published by a human as part of the release
-          process.
+          Nothing is published by this run: the draft is the handoff point,
+          finished and published by a human as part of the release process.
+          Publishing it builds, signs and pushes the image.
           SUMMARY
+
+  # Each architecture builds natively on its own runner (no emulation) and,
+  # on publish, is pushed by digest only; image-publish names and signs it.
+  image-build:
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Tag must match VERSION
+        env:
+          REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "::error::'$REF' is a $GITHUB_REF_TYPE, not a tag -- the image is built from the release's tag"
+            exit 1
+          fi
+          if [ "${REF#v}" != "$(cat VERSION)" ]; then
+            echo "::error::tag '$REF' does not match VERSION '$(cat VERSION)'"
+            exit 1
+          fi
+      - name: BuildKit, pinned by digest
+        # The runner's default builder can't push by digest; this one can.
+        run: >-
+          docker buildx create --use --driver docker-container
+          --driver-opt image=moby/buildkit:v0.35.0@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb
+      - name: Log in to ghcr.io
+        if: github.event_name == 'release'
+        # The token reaches docker on stdin, never on a command line.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build, and on publish push by digest
+        env:
+          ARCH: ${{ matrix.arch }}
+          PUSH: ${{ github.event_name == 'release' }}
+        run: |
+          set -euo pipefail
+          docker buildx build --platform "linux/$ARCH" --provenance=false --sbom=false \
+            --output "type=image,name=ghcr.io/missing-foss/trobar-server,push-by-digest=true,name-canonical=true,push=$PUSH" \
+            --metadata-file meta.json .
+          digest=$(python3 -c 'import json; print(json.load(open("meta.json"))["containerimage.digest"])')
+          echo "linux/$ARCH $digest"
+          mkdir -p digests
+          echo "$digest" > "digests/$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'release'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          retention-days: 1
+          if-no-files-found: error
+
+  image-publish:
+    if: github.event_name == 'release'
+    needs: [image-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write       # cosign keyless and the attestation sign with the job's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Tag the multi-arch image
+        id: index
+        env:
+          REF: ${{ github.ref_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          img=ghcr.io/missing-foss/trobar-server
+          v="${REF#v}"
+          srcs=()
+          for f in digests/*; do srcs+=("$img@$(cat "$f")"); done
+          if [ "${#srcs[@]}" -ne 2 ]; then
+            echo "::error::expected 2 architecture digests, got ${#srcs[@]}"
+            exit 1
+          fi
+          tags=(-t "$img:$v")
+          # A pre-release gets its own version tag only: X.Y and latest stay
+          # on the last full release.
+          if [ "$PRERELEASE" != "true" ]; then
+            tags+=(-t "$img:${v%.*}" -t "$img:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" "${srcs[@]}"
+          digest=$(docker buildx imagetools inspect "$img:$v" --format '{{json .Manifest}}' \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$img:$v $digest"
+      - name: Sign with cosign, keyless
+        # The binary is downloaded to a file and its sha256 checked before it
+        # runs, as ci.yml does for gitleaks. The pin is computed from the real
+        # upstream artifact and matches cosign_checksums.txt of the release.
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          set -euo pipefail
+          v=3.1.4
+          sha=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa
+          curl -sSL -o cosign "https://github.com/sigstore/cosign/releases/download/v${v}/cosign-linux-amd64"
+          echo "${sha}  cosign" | sha256sum -c -
+          chmod +x cosign
+          ./cosign sign --yes "ghcr.io/missing-foss/trobar-server@${DIGEST}"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/missing-foss/trobar-server
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true

@@ -17,11 +17,11 @@ function sub(overrides) {
   };
 }
 
-async function gotoWithSubscriptions(page, subscriptions, playlists) {
+async function gotoWithSubscriptions(page, subscriptions, playlists, extra = {}) {
   if (playlists) await page.route("**/api/provider/playlists", (route) => route.fulfill({ json: playlists }));
   await page.route("**/api/playlist-subscriptions", (route) => {
     if (route.request().method() !== "GET") return route.continue();
-    return route.fulfill({ json: { subscriptions } });
+    return route.fulfill({ json: { subscriptions, ...extra } });
   });
   await page.goto("/#/playlists");
   await page.waitForFunction(
@@ -30,9 +30,30 @@ async function gotoWithSubscriptions(page, subscriptions, playlists) {
     window.Alpine.$data(document.querySelector("[x-data]")).goToTab("playlists"));
 }
 
+const HELP_WITH_SPOTIFY = "Public YouTube Music, Spotify and Tidal playlists only";
+const HELP_WITHOUT_SPOTIFY = "Public YouTube Music and Tidal playlists only";
+const NO_SPOTIFY_LINKS = "Spotify links aren't taken on this server: it has a Spotify app";
+
 const AT_LIMIT = "Spotify shares only the first 100 tracks of a playlist, so this one may be longer.";
 
 test.describe("Public playlists by link", () => {
+  test("a server with a Spotify app leaves Spotify out of the box and says why", async ({ page }) => {
+    await gotoWithSubscriptions(page, [], null, { spotify_links: false });
+    await expect(page.getByText(HELP_WITHOUT_SPOTIFY)).toBeVisible();
+    await expect(page.getByText(NO_SPOTIFY_LINKS)).toBeVisible();
+    await expect(page.getByText(HELP_WITH_SPOTIFY)).toBeHidden();
+    await expect(page.locator("#playlist-subscription-url")).toHaveAttribute(
+      "placeholder", /music\.youtube\.com/);
+  });
+
+  test("a server with no Spotify app offers Spotify links as before", async ({ page }) => {
+    await gotoWithSubscriptions(page, [], null, { spotify_links: true });
+    await expect(page.getByText(HELP_WITH_SPOTIFY)).toBeVisible();
+    await expect(page.getByText(NO_SPOTIFY_LINKS)).toBeHidden();
+    await expect(page.locator("#playlist-subscription-url")).toHaveAttribute(
+      "placeholder", /open\.spotify\.com/);
+  });
+
   test("a Spotify playlist at the limit says it may be longer; others don't", async ({ page }) => {
     await gotoWithSubscriptions(page, [
       sub({ id: 1, title: "E2E Spotify Full", track_count: 100, matched_count: 40 }),

@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 missing-foss
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Dev/CI-only tooling: not needed at runtime, so kept out of requirements.in
+# (which the Docker image installs from). Compiled, hash-pinned, into
+# requirements-dev.txt; see that file's header for the command.
+#
+# Constrained by the runtime lockfile, so a package both need (reuse's
+# click and jinja2, for one) has one version, the one the app ships with.
+-c requirements.txt
+
+mypy>=2.4.1
+coverage>=7.17.5
+reuse>=6.3.0

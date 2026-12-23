@@ -5,7 +5,7 @@
 // @ts-check
 const { test, expect } = require("@playwright/test");
 const { trackFetches, settled } = require("../support/settle");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // #304: guards for the cover-grid extraction, and for the #284 widget-ordering
 // property it has to preserve.
@@ -302,11 +302,11 @@ test.describe("background jobs panel (#333)", () => {
     // the first run of these tests failed: the assertions found the right element
     // with the right text and it simply wasn't visible.
     await trackFetches(page);
-    await page.goto("/#/admin");
+    await page.goto("/#/status");
     await page.evaluate(() => {
       const app = window.Alpine.$data(document.querySelector("[x-data]"));
-      app.goToTab("admin");
-      app.setSubTab("admin", "jobs");
+      app.goToTab("status");
+      app.setSubTab("status", "jobs");
       app.jobsLoading = false;
     });
     await settled(page);
@@ -460,11 +460,11 @@ test.describe("Library health panel (#364/#365)", () => {
 
   async function gotoHealth(page) {
     await trackFetches(page);
-    await page.goto("/#/admin");
+    await page.goto("/#/status");
     await page.evaluate(() => {
       const app = window.Alpine.$data(document.querySelector("[x-data]"));
-      app.goToTab("admin");
-      app.setSubTab("admin", "health");
+      app.goToTab("status");
+      app.setSubTab("status", "health");
     });
     await settled(page);
   }
@@ -539,6 +539,101 @@ test.describe("Library health panel (#364/#365)", () => {
     await settled(page);
     const pill = page.locator("span", {hasText: /^1$/}).last();
     await expect(pill).not.toHaveClass(/bg-yellow-100/);
+  });
+
+  // #847: each file the fingerprint pass couldn't read, with why, since
+  // when and what's next; the files the scan couldn't read, counted with
+  // them; damaged files that got a fingerprint under them.
+  const FP_FAILED = {count: 3, items: [
+    {artist: "Alice Moreau", title: "Rain Count", album: "Small Hours",
+     relative_path: "Alice Moreau/Small Hours/01 - Rain Count.flac",
+     reason: "Not enough audio data", reason_kind: "no_audio",
+     first_at: "2026-01-01 10:00:00", last_at: "2026-01-03 10:00:00",
+     tried_again: true, waits_for_change: true},
+    {artist: "The Quiet Ferns", title: "Glasshouse", album: "Glasshouse",
+     relative_path: "The Quiet Ferns/Glasshouse/04 - Glasshouse.mp3",
+     reason: "Could not open the input file (Permission denied)", reason_kind: "cant_open",
+     first_at: "2026-01-02 10:00:00", last_at: "2026-01-02 10:00:00",
+     tried_again: false, waits_for_change: false}],
+    unreadable: {count: 1, items: [
+      {relative_path: "Carol Lind/North Shore/03 - Tidewater.flac", reason: "Input/output error",
+       first_at: "2026-01-01 10:00:00", last_at: "2026-01-03 10:00:00", tried_again: true}]},
+    damaged: {count: 1, items: [
+      {artist: "Bob Marsh", title: "Lantern Song", album: "Lanterns",
+       relative_path: "Bob Marsh/Lanterns/02 - Lantern Song.flac",
+       reason: "Error decoding the audio source (Invalid data found when processing input)",
+       reason_kind: "damaged", first_at: "2026-01-02 10:00:00"}]}};
+
+  async function openFpFailed(page) {
+    await gotoHealth(page);
+    await seedHealth(page, {fingerprint_failed: FP_FAILED});
+    await settled(page);
+    await page.getByRole("button", {name: /^Files that couldn't be read or fingerprinted/}).click();
+    await settled(page);
+  }
+
+  test("a file the fingerprint pass couldn't read says why, since when and what's next", async ({page}) => {
+    await openFpFailed(page);
+    const rows = page.locator("[data-fp-failed]");
+    await expect(rows).toHaveCount(2);
+    const still = rows.nth(0);
+    await expect(still.getByText("Still fails", {exact: true})).toBeVisible();
+    await expect(still.getByText("No audio could be decoded from it", {exact: true})).toBeVisible();
+    await expect(still.getByText("· fpcalc: Not enough audio data", {exact: true})).toBeVisible();
+    await expect(still.getByText(/^First seen .+ · last try .+$/)).toBeVisible();
+    await expect(still.getByText("Next try: when the file changes, or at a full rescan", {exact: true})).toBeVisible();
+    const once = rows.nth(1);
+    await expect(once.getByText("Failed once", {exact: true})).toBeVisible();
+    await expect(once.getByText("Couldn't open the file", {exact: true})).toBeVisible();
+    await expect(once.getByText(/^First seen /)).toBeVisible();
+    await expect(once.getByText(/last try/)).toHaveCount(0);
+    await expect(once.getByText("Next try: at the next scan", {exact: true})).toBeVisible();
+    await expect(page.getByText("A file leaves this list as soon as it reads again.")).toBeVisible();
+  });
+
+  test("a file the scan couldn't read is listed by its name, with the system's reason", async ({page}) => {
+    await openFpFailed(page);
+    const row = page.locator("[data-scan-unreadable]");
+    await expect(row).toHaveCount(1);
+    await expect(row.getByText("03 - Tidewater.flac", {exact: true})).toBeVisible();
+    await expect(row.getByText("Carol Lind/North Shore/03 - Tidewater.flac", {exact: true})).toBeVisible();
+    await expect(row.getByText("Still fails", {exact: true})).toBeVisible();
+    await expect(row.getByText("Couldn't read the file", {exact: true})).toBeVisible();
+    await expect(row.getByText("· Input/output error", {exact: true})).toBeVisible();
+    await expect(row.getByText(/^First seen .+ · last try .+$/)).toBeVisible();
+    await expect(row.getByText("Next try: at the next scan", {exact: true})).toBeVisible();
+    // After the fingerprint failures.
+    const order = await page.locator("[data-fp-failed], [data-scan-unreadable]").evaluateAll(
+      (els) => els.map((e) => e.hasAttribute("data-scan-unreadable")));
+    expect(order).toEqual([false, false, true]);
+  });
+
+  test("a damaged file that got a fingerprint is listed under them, not counted, with a neutral pill",
+    async ({page}) => {
+      await openFpFailed(page);
+      const row = page.locator("[data-fp-damaged]");
+      await expect(row).toHaveCount(1);
+      await expect(row.getByText("Damaged partway: fingerprinted from the part that reads", {exact: true})).toBeVisible();
+      await expect(row.getByText(/^First seen /)).toBeVisible();
+      await expect(row.getByText(/Next try/)).toHaveCount(0);
+      const pill = row.getByText("Fingerprinted", {exact: true});
+      await expect(pill).not.toHaveClass(/bg-yellow-100|bg-red|bg-pink|bg-blue/);
+      // The count is the failures alone (the server's, files the scan
+      // couldn't read included).
+      await expect(page.getByRole("button", {name: /^Files that couldn't be read or fingerprinted/}))
+        .toHaveAccessibleName("Files that couldn't be read or fingerprinted 3");
+      // It comes after the failures.
+      const order = await page.locator("[data-fp-failed], [data-scan-unreadable], [data-fp-damaged]")
+        .evaluateAll((els) => els.map((e) => e.hasAttribute("data-fp-damaged")));
+      expect(order).toEqual([false, false, false, true]);
+    });
+
+  test("the opened list of files that couldn't be read has no WCAG A/AA violations", async ({page}) => {
+    await openFpFailed(page);
+    await expect(page.locator("[data-fp-damaged]")).toBeVisible();
+    const results = await new AxeBuilder({page}).withTags(
+      ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+    expect(results.violations).toEqual([]);
   });
 
   test("the DATA_DIR alert and the populated panel have no WCAG A/AA violations",
@@ -642,6 +737,9 @@ test.describe("Library list view (#415)", () => {
   });
 
   test("an album row's one button opens the picker and Add & keep browsing stages it (#415/#501)", async ({ page }) => {
+    // Opens the artist page, the picker and the basket in one flow: on a
+    // loaded host it ran past the default budget, so it gets three times it.
+    test.slow();
     // #415: this was the one openDevicePicker() trigger in the app with no
     // basket equivalent — every other surface got one from #348. #501 later
     // collapsed the separate "Select" + "Add to basket" pair every OTHER

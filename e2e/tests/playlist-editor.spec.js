@@ -11,7 +11,7 @@ async function action(row, name) {
   await row.getByRole("button", { name: "Actions" }).click();
   await row.getByRole("menuitem", { name }).click();
 }
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // Playlists made in Trobar: New playlist, the editor (rename, reorder,
 // remove, delete) and the Library's "Add to playlist…" on an album row.

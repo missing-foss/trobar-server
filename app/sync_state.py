@@ -94,10 +94,12 @@ from device_store import (  # noqa: F401
     record_device_manifest,
     redeem_enrollment_grant,
     resolve_card_entry,
+    keep_gone_tracks,
     resolve_missing_tracks,
     set_device_unknown_adopted,
     sync_status,
     TRANSCODE_FORMATS,
+    transcode_kbps,
     transfer_device,
     wants_transcode,
 )

@@ -16,6 +16,20 @@ This is separate from [linking a Spotify account](spotify.md). A linked
 account brings in **your own** playlists, in full. A link brings in **any
 public playlist**, up to its first 100 tracks, and needs no account.
 
+!!! note "Only on a server with no Spotify app"
+    A server whose admin registered a Spotify app, for
+    [linked accounts](spotify.md), takes no Spotify links. Registering the
+    app accepts Spotify's developer terms, and they don't allow reading
+    playlists this way. There, **Add** refuses a Spotify link and says why,
+    and the box's help line leaves Spotify out.
+
+    Links added before the app was set up are removed as soon as the admin
+    saves the app's Client ID and secret, or at the next playlist sync. Each
+    goes with its playlist, the same way **Remove** takes it: from devices
+    and mirrors too. Each member who lost one is told once, on the bell.
+    Connecting your own Spotify account on **Profile** brings in your own
+    playlists instead.
+
 !!! warning "Read this before you rely on it"
     Spotify's API doesn't serve this. Its playlist endpoint returns the
     tracks only to the playlist's owner or a collaborator, whatever token
@@ -94,5 +108,11 @@ shows as *"Couldn't read this playlist from Spotify"*. Either way:
 Nothing to configure, and no dependency beyond what the server already
 uses. With no Spotify links added, nothing is contacted. Each link costs one
 request per sync.
+
+Entering a Spotify app's Client ID and secret under Administration turns
+the links off for everyone and removes those already added (see the note at
+the top). Turning the Enable Spotify switch off doesn't bring them back: the
+app is still registered. Clearing the credentials does, and that also ends
+every member's linked account.
 
 Verified in October 2026 against Spotify's live embed page.

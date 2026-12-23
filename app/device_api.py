@@ -25,6 +25,7 @@ import db
 import device_plays
 import jobs
 import play_forward
+import player_profiles
 import playlist_sync
 import provenance
 import sync_state
@@ -86,6 +87,23 @@ def _validated_missing_track_ids(value) -> list[int]:
     return value
 
 
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validated_ack(body) -> tuple[int, str, int | None]:
+    """An ack body: {"track_id": int, "status": "downloaded" | "removed",
+    "bytes_on_device": non-negative int, optional}. Anything else is a 400
+    (it used to surface as a 500 from the KeyError or ValueError)."""
+    if (not isinstance(body, dict) or not _is_int(body.get("track_id"))
+            or body.get("status") not in ("downloaded", "removed")):
+        abort(400, description=_("An ack needs a track id and a status of downloaded or removed."))
+    size = body.get("bytes_on_device")
+    if size is not None and not (_is_int(size) and size >= 0):
+        abort(400, description=_("bytes_on_device must be a number of bytes."))
+    return body["track_id"], body["status"], size
+
+
 @bp.route("/api/device/info")
 def api_device_info():
     """Lets the client show its own server-side identity (name as set in
@@ -99,6 +117,10 @@ def api_device_info():
                          "max_size_bytes": device["max_size_bytes"],
                          "transcode_format": device["transcode_format"],
                          "artist_images": device["artist_images"],
+                         # The folders a client looks for at the top of the
+                         # card and reports back with its storage, so the
+                         # web page can suggest a player profile.
+                         "profile_markers": player_profiles.all_markers(),
                          # #63: so the client can show/reflect the current
                          # source_of_truth (single field, no client-local drift).
                          "source_of_truth": device["source_of_truth"],
@@ -170,20 +192,30 @@ def api_device_storage():
                 current_app.logger.warning(
                     "[storage] device %s reported an unusable reserve_bytes: %r",
                     device["id"], raw)
+        # Which of profile_markers the client found at the top of the card:
+        # a suggestion for the web page, never applied by itself. Absent (an
+        # older client) leaves the last one as it was.
+        if "found_markers" in body:
+            conn.execute("UPDATE devices SET detected_profile = ? WHERE id = ?",
+                         (player_profiles.detected(body.get("found_markers")), device["id"]))
         conn.commit()
         return jsonify({"status": "ok"})
 
 
 @bp.route("/api/device/sync-completed", methods=["POST"])
 def api_device_sync_completed():
-    """The client says one sync finished with no error. It only adds one to
-    the server-wide count (db.record_device_sync), which is what the web
-    UI's thank-you card for admins counts; nothing about the device is
-    stored. Clients call it best-effort and ignore a 404 from an older
-    server."""
+    """The client says one sync finished with no error. It adds one to the
+    server-wide count (db.record_device_sync), which is what the web UI's
+    thank-you card for admins counts, and stores the time as the device's
+    last_sync_completed_at. A sync with nothing to download sends no ack,
+    so the card's last-sync time is the later of this and the device's
+    last applied ack (device_store.sync_status). Clients call it
+    best-effort and ignore a 404 from an older server."""
     with db.connection() as conn:
-        _authenticated_device(conn)
+        device = _authenticated_device(conn)
         db.record_device_sync(conn)
+        conn.execute("UPDATE devices SET last_sync_completed_at = datetime('now') WHERE id = ?",
+                     (device["id"],))
         conn.commit()
         return jsonify({"status": "ok"})
 
@@ -249,29 +281,73 @@ def api_device_manifest():
     paths it already holds — and the server marks those tracks 'downloaded' so
     they aren't re-fetched after a server-DB loss (pair with
     source_of_truth='device', set before the first sync). Device Bearer token.
-    Returns {"matched": n, "unmatched": n}."""
+
+    Optional "tagged": [{"path", "artist", "album", "title", "duration"}],
+    the tags the client read from files among `paths`. One whose path
+    matches nothing is matched by them instead (device_store._match_by_tags),
+    so a library copied by hand under another layout isn't downloaded
+    again. A client that sends none gets path matching only, as before.
+    Returns {"matched": n, "unmatched": n}, matched counting both kinds,
+    and "by_tags": n when "tagged" was sent."""
     with db.connection() as conn:
         device = _authenticated_device(conn)
         body = request.get_json(force=True)
         paths = body.get("paths")
         if not isinstance(paths, list):
             abort(400, description=_("paths must be a list of relative paths."))
-        return jsonify(sync_state.record_device_manifest(conn, device["id"], paths))
+        tagged = body.get("tagged", [])
+        if not isinstance(tagged, list) or not all(_valid_tagged(e) for e in tagged):
+            abort(400, description=_(
+                "tagged must be a list of entries with a path, an artist, an album and a title "
+                "as text, and a duration in seconds."))
+        return jsonify(sync_state.record_device_manifest(conn, device["id"], paths, tagged))
+
+
+@bp.route("/api/device/held", methods=["POST"])
+def api_device_held():
+    """Files a device holds that Trobar didn't put there, sent before it
+    downloads: {"paths": [...], "tagged": [{path, artist, album, title,
+    duration}]}, as for /api/device/manifest. A file that is a track the
+    device is about to download is matched, by its path or by its tags, and
+    that track isn't downloaded again; nothing else changes
+    (device_store.record_held_wanted). Device Bearer token. Returns
+    {"matched": n, "paths": [...]}."""
+    with db.connection() as conn:
+        device = _authenticated_device(conn)
+        body = request.get_json(force=True)
+        paths = body.get("paths")
+        if not isinstance(paths, list):
+            abort(400, description=_("paths must be a list of relative paths."))
+        tagged = body.get("tagged", [])
+        if not isinstance(tagged, list) or not all(_valid_tagged(e) for e in tagged):
+            abort(400, description=_(
+                "tagged must be a list of entries with a path, an artist, an album and a title "
+                "as text, and a duration in seconds."))
+        return jsonify(device_store.record_held_wanted(conn, device["id"], paths, tagged))
+
+
+def _valid_tagged(e) -> bool:
+    return (isinstance(e, dict) and all(isinstance(e.get(k), str) for k in ("path", "artist", "album", "title"))
+            and (e.get("duration") is None
+                 or (isinstance(e["duration"], (int, float)) and not isinstance(e["duration"], bool)
+                     and e["duration"] >= 0)))
 
 
 @bp.route("/api/device/plays", methods=["POST"])
 def api_device_plays():
     """Plays on this device: {"plays": [{"track_id": n, "played_at": unix
-    seconds}]}, at most device_plays.PLAYS_MAX. Stored only if the device's
-    owner keeps a play history (device_plays.py); a retry stores nothing
-    twice. Device Bearer token. Returns {"enabled", "stored", "duplicates",
-    "unknown", "bad_time"}."""
+    seconds}]}, at most device_plays.PLAYS_MAX. A play another app made has no
+    track id and goes by its metadata instead: {"artist", "title", "album"?,
+    "source"?, "played_at"} (App API 8). Stored only if the device's owner
+    keeps a play history (device_plays.py); a retry stores nothing twice.
+    Device Bearer token. Returns {"enabled", "stored", "duplicates",
+    "unknown", "bad_time", "outside_library"}."""
     with db.connection() as conn:
         device = _authenticated_device(conn)
         body = request.get_json(force=True, silent=True)
         plays = body.get("plays") if isinstance(body, dict) else None
         if not isinstance(plays, list) or not device_plays.valid_plays(plays):
-            abort(400, description=_("plays must be a list of at most %(n)d track_id and played_at pairs.",
+            abort(400, description=_("plays must be a list of at most %(n)d plays, each a track_id or an artist and title, with played_at.",
                                      n=device_plays.PLAYS_MAX))
         result = device_plays.record(conn, device["id"], device["owner_user_id"], plays)
         if result["stored"]:
@@ -310,7 +386,11 @@ def api_device_playlists():
 def api_device_changes():
     with db.connection() as conn:
         device = _authenticated_device(conn)
-        changes = sync_state.get_changes(conn, device["id"])
+        # `playlist_profiles`: the player profiles this client writes
+        # (player_profiles.writable); a client that says nothing gets the
+        # standard playlist format.
+        changes = sync_state.get_changes(
+            conn, device["id"], player_profiles.writable(request.args.get("playlist_profiles")))
         # What each download will take on the device, for its space check
         # before downloading: a transcoded file's size is only known once
         # written, so it gets the estimate the usage figures use.
@@ -419,7 +499,7 @@ def api_device_fingerprints():
 
         fmt = device["transcode_format"]
         query = (
-            "SELECT t.id, t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, "
+            "SELECT t.id, t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, t.disc_total, "
             "t.relative_path, t.lossless, t.fingerprint, t.fingerprint_seq, dts.status, dts.delivered_path "
             "FROM device_track_state dts "
             "JOIN tracks t ON t.id = dts.track_id "
@@ -531,7 +611,8 @@ def api_device_file(track_id: int):
         if allowed is None:
             abort(404, description=_("Track not found (removed from the library?)"))
         row = conn.execute(
-            "SELECT relative_path, lossless FROM tracks WHERE id = ? AND deleted_at IS NULL", (track_id,)
+            "SELECT relative_path, lossless, size, duration FROM tracks WHERE id = ? AND deleted_at IS NULL",
+            (track_id,)
         ).fetchone()
         if row is None:
             abort(404, description=_("Track not found (removed from the library?)"))
@@ -570,7 +651,8 @@ def api_device_file(track_id: int):
             return send_file(cached, mimetype="audio/mpeg", conditional=True)
         try:
             proc, out_path, err_path = transcode.start(
-                abs_path, fmt, nice_level, out_dir=cached.parent if cached is not None else None)
+                abs_path, fmt, nice_level, out_dir=cached.parent if cached is not None else None,
+                kbps=sync_state.transcode_kbps(row, fmt))
         except transcode.TranscodeStartError:
             transcode.release_slot()
             abort(500, description=_("Transcoding failed to start"))
@@ -671,11 +753,27 @@ def api_device_artist_image():
 def api_device_ack():
     with db.connection() as conn:
         device = _authenticated_device(conn)
-        body = request.get_json(force=True)
-        raw_bytes = body.get("bytes_on_device")
-        sync_state.ack(conn, device["id"], int(body["track_id"]), body["status"],
-                       int(raw_bytes) if raw_bytes is not None else None)
+        body = request.get_json(force=True, silent=True)
+        track_id, status, bytes_on_device = _validated_ack(body)
+        sync_state.ack(conn, device["id"], track_id, status, bytes_on_device)
         return jsonify({"status": "ok"})
+
+
+@bp.route("/api/device/gone", methods=["POST"])
+def api_device_gone():
+    """The device's choice for tracks whose files left the server's library
+    (`gone` in /changes). Body {"keep": [track ids]}: the device keeps its
+    copies as its own files and the server forgets them. Deleting one is an
+    ack of "removed" instead, after the device deleted the file."""
+    with db.connection() as conn:
+        device = _authenticated_device(conn)
+        body = request.get_json(force=True, silent=True)
+        if not isinstance(body, dict):
+            abort(400, description=_("keep must be a list of track ids."))
+        keep = body.get("keep", [])
+        if not isinstance(keep, list) or not all(isinstance(i, int) and not isinstance(i, bool) for i in keep):
+            abort(400, description=_("keep must be a list of track ids."))
+        return jsonify({"status": "ok", "kept": sync_state.keep_gone_tracks(conn, device["id"], keep)})
 
 
 @bp.route("/api/device/missing-tracks", methods=["POST"])

@@ -9,7 +9,7 @@
 # base-image security fixes, so it has to be refreshed deliberately rather than
 # left alone — a bare digest nobody updates is worse than a tag.
 # Re-resolve with: docker inspect --format='{{index .RepoDigests 0}}' python:3.14-slim
-FROM python:3.14-slim@sha256:930e1abba7c4e8f96ed93e8012c35d174d7732752731bbd5e8e757d7ec6f3966
+FROM python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 
 WORKDIR /app
 

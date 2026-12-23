@@ -176,6 +176,24 @@ class WriteContentTests(_MirrorSubsonicTestBase):
             comment = client.mirror_set_playlist_metadata.call_args.args[2]
         self.assertIn("1 of 2 present", comment)
 
+    def test_the_description_counts_what_the_server_kept(self):
+        # Two tracks found on the target and sent; the server kept one.
+        pid = self._make_playlist("Kept")
+        for i, title in enumerate(("One", "Two", "Three")):
+            self._add_playlist_track(pid, i, self._make_track("Artist", "Album", title))
+
+        with mock.patch("mirror_subsonic.subsonic_client") as client:
+            client.mirror_build_tag_index.return_value = {
+                _key("Artist", "Album", "One"): [{"id": "s1", "track_no": None}],
+                _key("Artist", "Album", "Two"): [{"id": "s2", "track_no": None}],
+            }
+            client.mirror_create_or_replace_playlist.return_value = {
+                "status": "ok", "remote_id": "1", "kept": 1}
+            mirror_subsonic.write_mirror(self.conn, pid)
+            self.assertEqual(client.mirror_create_or_replace_playlist.call_args.args[1], ["s1", "s2"])
+            comment = client.mirror_set_playlist_metadata.call_args.args[2]
+        self.assertIn("1 of 3 present", comment)
+
     def test_unmatched_local_tracks_are_excluded_before_the_target_lookup(self):
         # A playlist_tracks row with matched_track_id NULL never reaches
         # the target-tag comparison at all (the JOIN drops it) — same

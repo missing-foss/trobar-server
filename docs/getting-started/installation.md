@@ -16,8 +16,12 @@ its container port and expects to sit behind a TLS-terminating reverse proxy.
 git clone https://github.com/missing-foss/trobar-server
 cd trobar-server
 cp .env.example .env   # set MUSIC_VOLUME, ADMIN_USERNAME at minimum
-docker compose up -d --build
+docker compose pull && docker compose up -d
 ```
+
+This runs the published image, `ghcr.io/missing-foss/trobar-server`. To build
+it from the checkout instead, swap `image:` for the commented `build: .` in
+`docker-compose.yaml` and run `docker compose up -d --build`.
 
 The container serves via the [waitress](https://pypi.org/project/waitress/)
 WSGI server and runs as an **unprivileged user (uid 10001)**, not root.

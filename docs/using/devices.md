@@ -16,10 +16,12 @@ for its app — see [Clients overview](../clients/index.md#device-tokens).
 Each device's card shows its type, when it was last seen and its sync state,
 with these actions:
 
-- **Edit** — its name, type, icon, transcode format and artist pictures.
+- **Edit** — its name, type, icon, transcode format, artist pictures and
+  playlist format (see [Playlists → Players that want their own playlist
+  format](playlists.md#players-that-want-their-own-playlist-format)).
 - **Re-pair in app** — a new pairing code for this same device, keeping its
   selections and settings (a reinstalled app, a reformatted card).
-- **Replaces…** — see [Replacing a device](#replacing-a-device) below.
+- **Replaces a device…** — see [Replacing a device](#replacing-a-device) below.
 - **Delete** — removes the device after asking: its token stops working at
   once, and its selections stay but no longer go to it.
 
@@ -43,9 +45,14 @@ with these actions:
     limit is being enforced against everything there. An older app that never
     reports it keeps the previous behaviour — the limit applies to Trobar's
     own files alone.
-- **Auto-fit** — optionally fills the device with the owner's Last.fm
-  most-played albums, whole albums at a time, frozen until refreshed. A
-  compilation Last.fm ranks under "Various Artists" (its album artist) is
+- **Auto-fit** — optionally fills the device with the owner's most-played
+  albums, whole albums at a time, frozen until refreshed. It ranks by every
+  listening history source the owner has (Last.fm, ListenBrainz, Maloja, and
+  plays kept from their devices); an album counts once, at its highest count
+  in any of them. When one of them doesn't answer, a refresh keeps what the
+  device has rather than ranking from the others, and when Last.fm refuses
+  the key, the card says whose key it was. A
+  compilation ranked under "Various Artists" (its album artist) is
   fitted whole; one ranked under a single performer fits that performer's
   tracks on it. A **fill
   percentage** (default 100%, i.e. fill it all) caps auto-fit's own share of
@@ -73,7 +80,28 @@ with these actions:
   kept after leaving the library). Click that note to review them; **Adopt**
   marks one as the device's own, so it stops being counted. Switching it off
   asks first and says how many tracks on the device no selection includes:
-  those are removed from it at its next sync.
+  those are removed from it at its next sync. The files that were on the
+  device when it was paired, and that the server recognised as library
+  tracks, aren't among them: Trobar didn't put them there, so they stay on
+  the device and the server stops tracking them. That holds whether it
+  recognised them by their folder and file name or by their tags. A device
+  paired again after losing its `.trobar` folder keeps the files Trobar had
+  put there before, for the same reason: clearing them is then up to you.
+  On a device paired before this version, files recognised by their folder
+  and file name are still removed.
+- **When a file leaves the library** — if a track's file disappears from
+  the music folder while a device holds it, Trobar does not delete it from
+  the device. The device is told the track is **no longer on the server**,
+  and the device keeps its copy until someone decides there: an app that
+  shows this offers to keep the file as the device's own (Trobar then
+  forgets it and never syncs or deletes it again) or to delete it. A device
+  whose app doesn't show it yet, such as a watch, simply keeps the file. If
+  the file comes back to the library, the device's copy counts as synced
+  again. Unselecting the track's artist, album or playlist still removes
+  it from the device, as for any other track. While a device holds such
+  tracks, its card shows **N no longer on the server**: click it to see
+  their names on the device. The list is read-only, since the choice is
+  made on the device.
 - **Play** (watches only) — what the watch plays: **Everything**, every
   playlist on it as one queue followed by the rest of its music, or one of
   the playlists selected for it. It shows once at least one playlist is
@@ -81,7 +109,8 @@ with these actions:
   unselected.
 
 **On the device**, music lands as `Album artist/Album/NN - Title.ext` (with
-`CDn-` before the number on a disc-tagged album): a compilation goes under
+`CDn-` before the number on an album whose tags say it has several discs;
+disc 1 of a single-disc album has no prefix): a compilation goes under
 **Various Artists**, and a guest track sits with the rest of its album. A
 track already on a device keeps the name it was delivered under, so changing
 how files are named never moves or re-downloads what a device already holds.
@@ -92,7 +121,7 @@ not-yet-synced music.
 
 ## Replacing a device
 
-**"Replaces…"** on a device reassigns everything an old device held —
+**"Replaces a device…"** on a device reassigns everything an old device held —
 synced tracks, selections, settings and the playlists made on it
 ([Playlists made on a device](playlists.md#playlists-made-on-a-device)) —
 onto it, then deletes the old device. Pair the replacement first, then use this action on it and pick the
@@ -106,8 +135,9 @@ allowed to do it.
 When a device's format is MP3 320/256/192/128 kbit/s, the **server** transcodes
 on demand for **every** device type — Android and desktop alike. At
 `GET /api/device/file/<id>`, when the format is set and the source is lossless
-(FLAC, WAV, AIFF, or ALAC in an `.m4a`; see
-[Supported formats](library-selections.md#supported-formats)), the track is
+(FLAC, WAV, AIFF, WavPack, Monkey's Audio, or ALAC in an `.m4a`; see
+[Supported formats](library-selections.md#supported-formats)), or an Opus file,
+the track is
 transcoded to a temporary file server-side,
 streamed once the transcode finishes, then deleted — nothing is
 *persistently* cached, and the client just downloads whatever it's served.

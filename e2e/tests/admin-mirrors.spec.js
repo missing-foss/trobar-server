@@ -4,7 +4,7 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // Administration > Playlist mirrors: only configured targets, each with a
 // state; one explanation when nothing is configured; Lidarr apart from the

@@ -4,7 +4,7 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // Rule playlists: the dialog, its live count, and saving to the real server.
 // The e2e library is empty, so a count with matches is a mocked answer whose
@@ -13,6 +13,15 @@ const AxeBuilder = require("@axe-core/playwright").default;
 const COUNT = "**/api/provider/playlists/rule/count";
 
 async function openTab(page) {
+  // playlists.spec.js saves "Hide playlists with no local tracks" for the
+  // shared e2e user while it tests that the setting persists, and files run in
+  // parallel. A rule playlist saved here matches nothing in the empty library,
+  // so it would be hidden: show zero-match playlists whatever is saved.
+  await page.route("**/api/profile", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const resp = await route.fetch();
+    return route.fulfill({ response: resp, json: { ...(await resp.json()), hide_zero_match_playlists: false } });
+  });
   await page.goto("/");
   await page.getByRole("button", { name: "Playlists", exact: true }).first().click();
 }
@@ -32,8 +41,11 @@ test.afterEach(async ({ page }) => { await deleteAll(page); });
 test("the count follows the rule, and what is sent is what the dialog shows", async ({ page }) => {
   const sent = [];
   await page.route(COUNT, (route) => {
-    sent.push(route.request().postDataJSON().rule);
-    route.fulfill({ json: { matches: 176, tracks: 100 } });
+    const rule = route.request().postDataJSON().rule;
+    sent.push(rule);
+    // The answer follows the request, so "Would hold 100 tracks" can only
+    // come from one that carries the limit typed below.
+    route.fulfill({ json: { matches: 176, tracks: rule.limit ?? 176 } });
   });
   await openTab(page);
   await page.locator("[data-new-rule-playlist]").click();
@@ -53,7 +65,8 @@ test("the count follows the rule, and what is sent is what the dialog shows", as
 
   await expect(count(page)).toContainText("Would hold 100 tracks");
   await expect(count(page)).toContainText("176 match; the limit keeps the most recently added.");
-  expect(sent.at(-1)).toEqual({
+  // The dialog's request for its final state may still be on its way.
+  await expect.poll(() => sent.at(-1)).toEqual({
     match: "all", sort: "added", limit: 100,
     conditions: [{ field: "year", op: "between", value: [2010, 2019] },
                  { field: "duration", op: "at_least", value: 150 }],
@@ -75,7 +88,9 @@ test("the buttons stay put when the count comes in", async ({ page }) => {
   expect((await button.boundingBox()).y).toBe(before.y);
 });
 
-test("a rule saves, reopens with what was saved, and deletes", async ({ page }) => {
+test("a rule saves and reopens with what was saved", async ({ page }) => {
+  // Create, reopen and edit: many steps, each slower on a shared CI runner.
+  test.slow();
   await openTab(page);
   await page.locator("[data-new-rule-playlist]").click();
   await page.locator("[data-rule-name]").fill("Odd rule");
@@ -92,8 +107,7 @@ test("a rule saves, reopens with what was saved, and deletes", async ({ page }) 
 
   const row = page.locator("section").getByText("Odd rule").first();
   await expect(row).toBeVisible();
-  const card = page.locator("[data-testid^=playlist], li, div").filter({ has: page.getByRole("button", { name: "Actions" }) })
-    .filter({ hasText: "Odd rule" }).last();
+  const card = page.locator("[data-playlist-row]", { hasText: "Odd rule" });
   await card.getByRole("button", { name: "Actions" }).click();
   await card.getByRole("menuitem", { name: "Edit rule…" }).click();
   await expect(dialog(page).getByRole("heading")).toHaveText("Edit rule playlist");
@@ -106,7 +120,8 @@ test("a rule saves, reopens with what was saved, and deletes", async ({ page }) 
   await page.locator("[data-rule-name]").fill("Renamed rule");
   await page.locator("[data-rule-save]").click();
   await expect(dialog(page)).toBeHidden();
-  await expect(page.locator("section").getByText("Renamed rule").first()).toBeVisible();
+  const renamed = page.locator("[data-playlist-row]", { hasText: "Renamed rule" });
+  await expect(renamed).toBeVisible();
 });
 
 test("a year range needs both years, and reopens with both", async ({ page }) => {
@@ -123,8 +138,7 @@ test("a year range needs both years, and reopens with both", async ({ page }) =>
   await page.locator("[data-rule-save]").click();
   await expect(dialog(page)).toBeHidden();
 
-  const row = page.locator("div").filter({ has: page.getByRole("button", { name: "Actions" }) })
-    .filter({ hasText: "Range rule" }).last();
+  const row = page.locator("[data-playlist-row]", { hasText: "Range rule" });
   await row.getByRole("button", { name: "Actions" }).click();
   await row.getByRole("menuitem", { name: "Edit rule…" }).click();
   await expect(years.nth(0)).toHaveValue("1990");

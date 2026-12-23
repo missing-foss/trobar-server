@@ -28,7 +28,7 @@ from web_common import (
     _library_album_tracks,
     _library_appears_on,
     _library_cover_row,
-    _library_similar_artists,
+    _similar_artists,
     _library_stats,
     _recently_added_for,
     _recently_released_for,
@@ -79,13 +79,16 @@ def api_library_stats():
 
 @bp.route("/api/library/similar-artists")
 def api_library_similar_artists():
-    """Artists similar to `artist` (Last.fm artist.getSimilar) that are actually
-    in the local library — so they're selectable/syncable, not
-    external discovery. Returns up to 8 library-cased names, most-similar first.
-    [] if Last.fm isn't configured or nothing similar is in the library."""
+    """Artists similar to `artist` that are actually in the local library,
+    so they're selectable and syncable, not external discovery: from
+    ListenBrainz by the artist's MusicBrainz id, else from Last.fm. Up to 8
+    library-cased names, most similar first, with where they came from and,
+    when there are none, why ({"artists", "source", "reason"}; see
+    web_common._similar_artists). The App API's route answers the names
+    alone."""
     with db.connection() as conn:
         user_id = get_current_user_id(conn)
-        return jsonify(_library_similar_artists(conn, user_id, request.args.get("artist", "")))
+        return jsonify(_similar_artists(conn, user_id, request.args.get("artist", "")))
 
 
 @bp.route("/api/library/cover")

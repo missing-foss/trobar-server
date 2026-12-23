@@ -39,7 +39,7 @@ Runs only while Lidarr requests are configured: without Lidarr nothing
 reads the result."""
 
 import logging
-import time
+import re
 
 import requests
 
@@ -47,18 +47,18 @@ import db
 import jobs
 import lidarr_requests
 import matching
+import musicbrainz_pace
 
 _log = logging.getLogger(__name__)
 
 #: Queued after every playlist sync and whenever the Lidarr settings are
 #: saved; registered in main.py on the long lane, the same lane as the
-#: fingerprint backfill -- jobs in one lane run one at a time, so the two
-#: never query MusicBrainz at once and its 1 request/second policy holds
-#: across both.
+#: fingerprint backfill -- jobs in one lane run one at a time. Every request
+#: to MusicBrainz, these and the similar-artists lookup alike, also waits on
+#: musicbrainz_pace, so its 1 request/second policy holds across all of them.
 JOB_TYPE = "musicbrainz_album_lookup"
 
 _SEARCH_URL = "https://musicbrainz.org/ws/2/recording"
-_RATE_LIMIT_SECONDS = 1.0
 # MusicBrainz blocks generic User-Agents; same identifying string as
 # fingerprint.py's lookups.
 _USER_AGENT = "Trobar-Server (+https://github.com/missing-foss/trobar-server; missing_foss@etik.com)"
@@ -74,19 +74,47 @@ def _quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+# " feat. ", " ft. ", " featuring ", also opening a bracket: "A (feat. B)".
+_FEATURING = re.compile(r"\s+[(\[]?(?:feat\.?|ft\.?|featuring)\s+", re.IGNORECASE)
+
+# Ends the cache key of a gap with a featuring credit. Lookups made before
+# the lead was tried cached such gaps' misses under the bare key, and a
+# cached key is never asked again: the marked key asks each of them once.
+_LEAD_KEY_MARK = "\x1flead"
+
+
+def _lookup_artists(artist: str) -> list[str]:
+    """The library matcher's artist candidates, then the lead artist of a
+    featuring credit: "A feat. B" also tries "A", since a source often
+    names fewer or other guests than MusicBrainz ("A feat. B & C") while
+    the lead is the same. Only the album lookup takes the lead: a match
+    here still needs the exact title and a credited name, and a miss only
+    leaves the album empty. The search asks by the last candidate."""
+    candidates = matching._artist_candidates(artist)
+    lead = _FEATURING.split(candidates[-1], 1)[0].strip()
+    if lead and lead != candidates[-1]:
+        candidates.append(lead)
+    return candidates
+
+
 def lookup_key(artist: str, title: str, isrc: str | None) -> str | None:
     """The cache key for a gap: its ISRC when it has one, else its
-    normalized artist and title. None when neither route can run."""
+    normalized artist and title; either one marked when the artist has a
+    featuring credit. None when neither route can run."""
     if isrc:
-        return "isrc:" + isrc.strip().upper()
-    if artist and title:
-        return "at:" + matching.normalize(artist) + "\x1f" + matching.normalize(title)
-    return None
+        key = "isrc:" + isrc.strip().upper()
+    elif artist and title:
+        key = "at:" + matching.normalize(artist) + "\x1f" + matching.normalize(title)
+    else:
+        return None
+    if artist and len(_lookup_artists(artist)) > len(matching._artist_candidates(artist)):
+        key += _LEAD_KEY_MARK
+    return key
 
 
 def _search(query: str) -> list | None:
     """The recordings a search returns, or None when the request failed."""
-    time.sleep(_RATE_LIMIT_SECONDS)  # MusicBrainz's own 1 request/second policy
+    musicbrainz_pace.wait()  # MusicBrainz's own 1 request/second policy, shared by every caller
     params: dict[str, str | int] = {"query": query, "fmt": "json", "limit": _SEARCH_LIMIT}
     try:
         resp = requests.get(
@@ -113,7 +141,8 @@ def _matches(recording: dict, artist: str, title: str) -> bool:
     """Exact title and artist match, normalized. The artist may be the full
     credit ("A feat. B") or any one credited name; a credits-list artist
     ("Songwriter, Performer") matches on its last segment, as in the
-    library matcher."""
+    library matcher, and a featuring credit on its lead ("A" for
+    "A feat. B", against "A feat. B & C")."""
     # The gap's title as given or without its trailing "(...)" tags (a
     # streaming service's "(2009 Remaster)"), against MusicBrainz's title
     # as it is: stripping that side too would let "Song (Karaoke Version)"
@@ -123,7 +152,7 @@ def _matches(recording: dict, artist: str, title: str) -> bool:
         return False
     credited = {matching.normalize(_credited_artist(recording))}
     credited |= {matching.normalize(c.get("name") or "") for c in recording.get("artist-credit") or []}
-    return any(matching.normalize(a) in credited for a in matching._artist_candidates(artist))
+    return any(matching.normalize(a) in credited for a in _lookup_artists(artist))
 
 
 def pick_album(recordings: list) -> str | None:
@@ -166,7 +195,7 @@ def find_album(artist: str, title: str, isrc: str | None) -> tuple[bool, str | N
     # hundreds of live recordings, enough to push the studio one past the
     # first page. pick_album still applies the full rule.
     query = ("recording:" + _quote(matching._strip_annotations(title))
-             + " AND artist:" + _quote(matching._artist_candidates(artist)[-1])
+             + " AND artist:" + _quote(_lookup_artists(artist)[-1])
              + " AND status:official AND primarytype:album")
     recordings = _search(query)
     if recordings is None:

@@ -13,8 +13,12 @@ path = [
     "renovate.json",
     "dev/testlib.json",
     "dev/testlib-showcase.json",
+    "app/static/vendored.cdx.json",
+    "app/testdata/*.ape",
+    "app/testdata/*.mpc",
     "VERSION",
     "docs/screenshots/*.png",
+    "docs/screenshots/*.webp",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 missing-foss"

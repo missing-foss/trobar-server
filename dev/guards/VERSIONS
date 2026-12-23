@@ -11,5 +11,7 @@
 # To release a change: edit the guard, bump its version, update its hash here
 # (./rehash.sh in missing-foss/dev-guards), then open the vendoring pull request in each
 # repository. Nothing here reaches a repository until that PR is merged.
-check-tracker-refs.py 1.0.1 b4e036fa92fd8d350d2c2a586ba1c88044a13bf0ccbda3e59a19cabf1bad74a1
+check-tracker-refs.py 1.1.1 4a1af101fde48c4d87e8ba7b8eb9b0252e8b076e98104f6df89875d361c259dc
 verify-vendored.sh 1.0.0 d7ff84d86e48e1b5e06359f172a1ffa88b4debbd406c35a921c1fd3edd3e9889
+check-workflow-actions.py 1.0.1 852e12e2700252738194b08a0f50143ff6c888a295a3f5a1e0690591425bb78f
+tested-tree.py 1.1.0 45a59b72c7f85d17b03cb95b4263dbba9b36765d72e94a3e999f387fbc5d3971

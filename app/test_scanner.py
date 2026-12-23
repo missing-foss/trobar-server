@@ -27,6 +27,7 @@ import fingerprint
 import jobs
 import provenance
 import scanner
+import selection_store  # noqa: E402
 import sync_state
 
 
@@ -99,6 +100,41 @@ class BackgroundScanTests(unittest.TestCase):
         self.assertFalse(st["running"])
         self.assertEqual(st["last_result"], counts)
         self.enqueue_mock.assert_called_once()
+
+    def test_a_queued_scan_says_queued_and_since_when(self):
+        # #846: behind another long-lane job a scan is pending with no
+        # progress at all; the page needs to tell that from a stuck scan.
+        scanner.start_scan(Path("/music"))
+        st = scanner.scan_status()
+        self.assertTrue(st["running"])
+        self.assertEqual(st["state"], "queued")
+        self.assertRegex(st["queued_at"] or "", r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+        self.assertIsNone(st["started_at"])
+        self.assertIsNone(st["progress"])
+
+    def test_a_running_scan_says_running_and_when_it_started(self):
+        seen = {}
+
+        def inner(root, force, report, confirm_mass_removal):
+            report(0, None, "counting files")
+            seen.update(scanner.scan_status())
+            return {"added": 0}
+
+        scanner.start_scan(Path("/music"))
+        with mock.patch.object(scanner, "_scan_library", side_effect=inner):
+            self.assertTrue(self._run_queued())
+        self.assertEqual(seen["state"], "running")
+        self.assertRegex(seen["started_at"] or "", r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+        self.assertIsNotNone(seen["queued_at"])
+        self.assertEqual(seen["progress"]["label"], "counting files")
+
+    def test_no_state_or_times_when_no_scan_is_pending(self):
+        scanner.start_scan(Path("/music"))
+        with mock.patch.object(scanner, "_scan_library", return_value={"added": 1}):
+            self._run_queued()
+        st = scanner.scan_status()
+        self.assertFalse(st["running"])
+        self.assertEqual((st["state"], st["queued_at"], st["started_at"]), (None, None, None))
 
     def test_last_scan_at_is_none_before_any_scan_has_run(self):
         self.assertIsNone(scanner.scan_status()["last_scan_at"])
@@ -579,6 +615,16 @@ class ScanProgressTests(unittest.TestCase):
         self.assertEqual(seen[0], (0, None, "counting files"))
         self.assertEqual(seen[1], (0, 3, None), "the total must be known before work starts")
 
+    def test_counting_reports_as_it_goes(self):
+        # Seven files, a report every two: the count alone says it is alive.
+        for n in range(3, 7):
+            _make_tagged_mp3(self.music / "A" / "B" / f"{n}.mp3", title=f"T{n}")
+        seen = []
+        with mock.patch.object(scanner, "_REPORT_EVERY", 2):
+            scanner._scan_library(self.music, report=lambda d, t=None, label=None: seen.append((d, t, label)))
+        counting = seen[:seen.index((0, 7, None))]
+        self.assertEqual(counting, [(0, None, "counting files")] * 4)
+
     def test_no_counting_pre_pass_when_nobody_is_watching(self):
         # The CLI and the synchronous path pay nothing for progress.
         with mock.patch.object(scanner, "_iter_audio_files",
@@ -632,7 +678,8 @@ class ScanProgressTests(unittest.TestCase):
         with mock.patch.object(scanner, "_REPORT_EVERY", 1):
             counts = scanner._scan_library(self.music, report=report)
         self.assertEqual((counts["updated"], counts["unchanged"]), (1, 2))
-        self.assertEqual(seen, [0, 0, 1, 2, 3])
+        # "counting files", one per file counted, the total, then each file.
+        self.assertEqual(seen, [0, 0, 0, 0, 0, 1, 2, 3])
 
     def test_set_progress_writes_json_and_finishing_clears_it(self):
         conn = db.get_conn()
@@ -1058,13 +1105,132 @@ class RescanReachesDevicesTests(unittest.TestCase):
         scanner.scan_library(self.root)
         self.assertEqual(self._changes(), ({self._id("01 New Song")}, set()))
 
-    def test_a_file_deleted_from_disk_is_removed_from_the_device(self):
+    # -- a file leaving the server never deletes it from a device on its own
+
+    def _gone(self):
+        changes = sync_state.get_changes(self.conn, self.device)
+        return ({t["track_id"] for t in changes["gone"]}, {t["track_id"] for t in changes["downloaded"]})
+
+    def _status(self, track_id):
+        row = self.conn.execute("SELECT status FROM device_track_state WHERE device_id = ? AND track_id = ?",
+                                (self.device, track_id)).fetchone()
+        return row["status"] if row else None
+
+    def _vanish(self, title="02 Song 2"):
+        (self.root / "Glass Meridian" / "Latitude" / f"{title}.mp3").unlink()
+        scanner.scan_library(self.root)
+
+    def test_a_file_deleted_from_disk_is_gone_on_the_device_not_deleted(self):
         sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
         self._all_downloaded()
         gone = self._id("02 Song 2")
-        (self.root / "Glass Meridian" / "Latitude" / "02 Song 2.mp3").unlink()
+        self._vanish()
+        # Never in to_delete; still in downloaded, so a client that doesn't
+        # know `gone` keeps the file; named in `gone` for those that do.
+        self.assertEqual(self._changes(), (set(), set()))
+        self.assertEqual(({gone}, {gone, self._id("01 Song 1"), self._id("03 Song 3")}), self._gone())
+
+    def test_a_gone_track_keeps_the_name_it_was_delivered_under(self):
+        # A retag or a format change since delivery: the device holds the
+        # old name, and looks for the file by it.
+        sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
+        self._all_downloaded()
+        gone = self._id("02 Song 2")
+        self.conn.execute("UPDATE device_track_state SET delivered_path = 'Old Name/02 Song 2.mp3' "
+                          "WHERE device_id = ? AND track_id = ?", (self.device, gone))
+        self.conn.commit()
+        self._vanish()
+        changes = sync_state.get_changes(self.conn, self.device)
+        self.assertEqual(["Old Name/02 Song 2.mp3"], [t["relative_path"] for t in changes["gone"]])
+        self.assertEqual(["Old Name/02 Song 2.mp3"],
+                         [t["relative_path"] for t in changes["downloaded"] if t["track_id"] == gone])
+
+    def test_a_gone_track_stays_until_the_device_decides_and_the_library_keeps_its_row(self):
+        sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
+        self._all_downloaded()
+        gone = self._id("02 Song 2")
+        self._vanish()
+        scanner.scan_library(self.root)  # a second scan: still gone, row kept
+        self.assertEqual("gone", self._status(gone))
+        self.assertIsNotNone(self.conn.execute("SELECT 1 FROM tracks WHERE id = ?", (gone,)).fetchone())
+
+    def test_keep_forgets_the_device_copy_and_lets_the_library_row_go(self):
+        sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
+        self._all_downloaded()
+        gone = self._id("02 Song 2")
+        self._vanish()
+        self.assertEqual(1, sync_state.keep_gone_tracks(self.conn, self.device, [gone, self._id("01 Song 1")]))
+        self.assertIsNone(self._status(gone))
+        self.assertEqual("downloaded", self._status(self._id("01 Song 1")))  # only gone tracks are kept
         scanner.scan_library(self.root)
-        self.assertEqual(self._changes(), (set(), {gone}))
+        self.assertIsNone(self.conn.execute("SELECT 1 FROM tracks WHERE id = ?", (gone,)).fetchone())
+
+    def test_delete_is_an_ack_of_removed(self):
+        sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
+        self._all_downloaded()
+        gone = self._id("02 Song 2")
+        self._vanish()
+        self.assertTrue(sync_state.ack(self.conn, self.device, gone, "removed"))
+        self.assertIsNone(self._status(gone))
+
+    def test_a_file_back_in_the_library_is_downloaded_again(self):
+        sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
+        self._all_downloaded()
+        gone = self._id("02 Song 2")
+        self._vanish()
+        self._add("Glass Meridian", "Latitude", "02 Song 2")
+        scanner.scan_library(self.root)
+        self.assertEqual("downloaded", self._status(gone))
+        self.assertEqual((set(), set()), self._changes())
+
+    def test_deselecting_still_removes_a_gone_track(self):
+        sid = sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
+        self._all_downloaded()
+        gone = self._id("02 Song 2")
+        self._vanish()
+        sync_state.delete_selection(self.conn, sid)
+        self.assertIn(gone, self._changes()[1])
+
+    def test_a_track_never_delivered_is_not_gone(self):
+        sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
+        gone = self._id("02 Song 2")  # still pending
+        self._vanish()
+        self.assertNotEqual("gone", self._status(gone))
+        self.assertNotIn(gone, self._changes()[0])  # never offered for download
+
+    def test_a_device_that_keeps_its_content_is_told_too(self):
+        sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
+        self.conn.execute("UPDATE devices SET source_of_truth = 'device' WHERE id = ?", (self.device,))
+        self._all_downloaded()
+        self._vanish()
+        self.assertEqual("gone", self._status(self._id("02 Song 2")))
+
+    def test_sync_now_never_queues_a_track_whose_file_left(self):
+        sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
+        self._all_downloaded()
+        gone, live = self._id("02 Song 2"), self._id("01 Song 1")
+        self._vanish()
+        sync_state.resolve_missing_tracks(self.conn, self.device, [gone, live], [])
+        self.assertEqual(("gone", "pending"), (self._status(gone), self._status(live)))
+        self.assertEqual({live}, self._changes()[0])
+
+    def test_forget_on_a_gone_track_with_no_copy_forgets_it(self):
+        sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
+        self._all_downloaded()
+        gone = self._id("02 Song 2")
+        self._vanish()
+        sync_state.resolve_missing_tracks(self.conn, self.device, [], [gone])
+        self.assertIsNone(self._status(gone))
+
+    def test_the_removal_previews_count_gone_tracks(self):
+        sync_state.create_selection(self.conn, "album", "Glass Meridian||Latitude", self.user, [self.device])
+        self._all_downloaded()
+        self._vanish()
+        self.assertEqual(3, sync_state.removal_count(
+            self.conn, self.user, "album", "Glass Meridian||Latitude", self.device))
+        self.conn.execute("DELETE FROM selection_devices")
+        self.conn.commit()
+        self.assertEqual(3, selection_store.prune_preview_count(self.conn, self.device))
 
     def test_a_deleted_track_a_playlist_still_points_at_stays_until_it_is_rematched(self):
         # Removing it now would lose the track when the file only moved: the
@@ -1084,6 +1250,9 @@ class RescanReachesDevicesTests(unittest.TestCase):
         self._add("Glass Meridian", "Latitude", "04 Song 4")
         scanner.scan_library(self.root)
         self.assertEqual(self._changes(), (set(), set()))
+        # Reached only through a playlist, it is gone like any other, not
+        # left 'downloaded' (or, undelivered, queued for a 404) for ever.
+        self.assertEqual("gone", self._status(self._id("03 Song 3")))
 
 
 class ScanRobustnessTests(unittest.TestCase):
@@ -1152,6 +1321,119 @@ class ScanRobustnessTests(unittest.TestCase):
             conn.close()
         self.assertEqual(live, ["Song 1", "Song 2", "Song 3"])
 
+    def _scan_with_unreadable(self, *locked, folders=()):
+        """A scan where looking at each of `locked` fails with an I/O error,
+        and the walk reports each of `folders` as not listable."""
+        real_stat, real_iter = Path.stat, scanner._iter_audio_files
+
+        def stat(path, *args, **kwargs):
+            if path in locked:
+                raise OSError(5, "Input/output error", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        def walk(root, unreadable=None):
+            if unreadable is not None:
+                unreadable.extend(str(f) for f in folders)
+            for path in real_iter(root, unreadable):
+                if not any(path.is_relative_to(f) for f in folders):
+                    yield path
+
+        with mock.patch.object(Path, "stat", stat), \
+                mock.patch.object(scanner, "_iter_audio_files", walk):
+            return scanner.scan_library(self.root)
+
+    def _unreadable_rows(self):
+        conn = db.get_conn()
+        try:
+            return [tuple(r) for r in conn.execute(
+                "SELECT relative_path, reason, first_at = last_at FROM scan_unreadable_files "
+                "ORDER BY relative_path")]
+        finally:
+            conn.close()
+
+    def test_a_file_that_cannot_be_read_is_listed_with_its_reason(self):
+        # #847: a new file that can't be read never becomes a track, so the
+        # health page lists it from its own table.
+        new = self.album / "04 Song 4.mp3"
+        _make_tagged_mp3(new, artist="Glass Meridian", album="Latitude", title="Song 4")
+        counts = self._scan_with_unreadable(new)
+        self.assertEqual(counts["unreadable_files"], 1)
+        self.assertEqual(self._unreadable_rows(),
+                         [("Glass Meridian/Latitude/04 Song 4.mp3", "Input/output error", 1)])
+
+    def test_an_unreadable_file_keeps_when_it_was_first_seen(self):
+        new = self.album / "04 Song 4.mp3"
+        _make_tagged_mp3(new, artist="Glass Meridian", album="Latitude", title="Song 4")
+        self._scan_with_unreadable(new)
+        conn = db.get_conn()
+        try:
+            conn.execute("UPDATE scan_unreadable_files SET first_at = '2026-01-01 00:00:00', "
+                         "last_at = '2026-01-01 00:00:00'")
+            conn.commit()
+        finally:
+            conn.close()
+        self._scan_with_unreadable(new)
+        conn = db.get_conn()
+        try:
+            row = conn.execute("SELECT first_at, last_at > first_at FROM scan_unreadable_files").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(tuple(row), ("2026-01-01 00:00:00", 1))
+
+    def test_an_unreadable_file_leaves_the_list_once_it_reads(self):
+        new = self.album / "04 Song 4.mp3"
+        _make_tagged_mp3(new, artist="Glass Meridian", album="Latitude", title="Song 4")
+        self._scan_with_unreadable(new)
+        counts = scanner.scan_library(self.root)
+        self.assertEqual((counts["unreadable_files"], counts["added"]), (0, 1))
+        self.assertEqual(self._unreadable_rows(), [])
+
+    def test_an_unreadable_file_leaves_the_list_once_it_is_gone(self):
+        new = self.album / "04 Song 4.mp3"
+        _make_tagged_mp3(new, artist="Glass Meridian", album="Latitude", title="Song 4")
+        self._scan_with_unreadable(new)
+        new.unlink()
+        scanner.scan_library(self.root)
+        self.assertEqual(self._unreadable_rows(), [])
+
+    def test_an_unreadable_file_stays_listed_while_its_folder_cant_be_listed(self):
+        # Not looked at, so not known to read: it stays as it was.
+        new = self.album / "04 Song 4.mp3"
+        _make_tagged_mp3(new, artist="Glass Meridian", album="Latitude", title="Song 4")
+        self._scan_with_unreadable(new)
+        counts = self._scan_with_unreadable(folders=(self.album,))
+        self.assertEqual(counts["skipped_dirs"], 1)
+        self.assertEqual(self._unreadable_rows(),
+                         [("Glass Meridian/Latitude/04 Song 4.mp3", "Input/output error", 1)])
+
+    def test_a_refused_scan_keeps_the_unreadable_list(self):
+        # An unmounted music folder: the scan refuses to remove anything, so
+        # the list and its first-seen times stay too; a confirmed scan clears it.
+        new = self.album / "04 Song 4.mp3"
+        _make_tagged_mp3(new, artist="Glass Meridian", album="Latitude", title="Song 4")
+        self._scan_with_unreadable(new)
+        conn = db.get_conn()
+        try:
+            conn.execute("UPDATE scan_unreadable_files SET first_at = '2026-01-01 00:00:00', "
+                         "last_at = '2026-01-01 00:00:00'")
+            conn.commit()
+        finally:
+            conn.close()
+        away = Path(self._tmp) / "away"
+        self.root.rename(away)
+        self.root.mkdir()
+        with self.assertRaises(scanner.MassRemovalRefused):
+            scanner.scan_library(self.root)
+        conn = db.get_conn()
+        try:
+            rows = [tuple(r) for r in conn.execute(
+                "SELECT relative_path, first_at FROM scan_unreadable_files")]
+        finally:
+            conn.close()
+        self.assertEqual(rows, [("Glass Meridian/Latitude/04 Song 4.mp3", "2026-01-01 00:00:00")])
+        scanner.scan_library(self.root, confirm_mass_removal=True)
+        self.assertEqual(self._unreadable_rows(), [])
+
     def test_files_read_from_folder_names_are_counted(self):
         (self.album / "04 No Tags.mp3").write_bytes(b"not really an mp3")
         counts = scanner.scan_library(self.root)
@@ -1187,6 +1469,7 @@ class _FakeTag:
     def __init__(self, title, bitdepth=None):
         self.artist, self.album, self.title, self.albumartist = "Aphelion", "Event Horizon", title, None
         self.duration, self.track, self.disc, self.year = 60.0, None, None, None
+        self.disc_total = None
         self.other: dict = {}
         self.bitdepth = bitdepth
 
@@ -1443,7 +1726,11 @@ class FingerprintInvalidationTests(unittest.TestCase):
         scanner.scan_library(self.root)
         conn = db.get_conn()
         try:
-            conn.execute("UPDATE tracks SET fingerprint_failed_at = '2026-01-01'")
+            conn.execute("UPDATE tracks SET fingerprint_failed_at = '2026-01-01', "
+                         "fingerprint_failed_content = 1, fingerprint_failed_first_at = '2025-12-01', "
+                         "fingerprint_failed_reason = 'Empty fingerprint', "
+                         "fingerprint_damage = 'Error decoding the audio source', "
+                         "fingerprint_damaged_at = '2025-11-01'")
             conn.commit()
         finally:
             conn.close()
@@ -1456,10 +1743,15 @@ class FingerprintInvalidationTests(unittest.TestCase):
 
         conn = db.get_conn()
         try:
-            failed_at = conn.execute("SELECT fingerprint_failed_at FROM tracks").fetchone()[0]
+            failed_at, content, *detail = conn.execute(
+                "SELECT fingerprint_failed_at, fingerprint_failed_content, fingerprint_failed_first_at, "
+                "fingerprint_failed_reason, fingerprint_damage, fingerprint_damaged_at FROM tracks").fetchone()
         finally:
             conn.close()
         self.assertIsNone(failed_at)
+        self.assertEqual(content, 0, "new bytes are tried again, whatever the old failure was")
+        # #847: what the health page said about the old bytes goes with them.
+        self.assertEqual(detail, [None, None, None, None])
 
     def test_an_unchanged_file_is_skipped_entirely(self):
         _make_tagged_mp3(self.track_path, title="Test Title")

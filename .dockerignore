@@ -27,6 +27,7 @@ SECURITY.md
 # Dockerfile installs from it.
 app/test_*.py
 app/requirements-dev.txt
+app/requirements-dev.in
 app/requirements.in
 app/tailwind-input.css
 app/tailwind.config.js

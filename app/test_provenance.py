@@ -573,6 +573,35 @@ class RematchTests(_RematchTestBase):
         self.assertEqual(self._unknown_paths(), [])
         self.assertEqual(self._dts(track), "downloaded")
 
+    def test_a_track_still_waiting_for_its_download_stays_pending(self):
+        # A sync without enough room leaves a track out. The device was given
+        # its fingerprint all the same, and pushes it back.
+        track = self._add_track("Artist/Album/left-out.flac", fingerprint="FPOUT")
+        self._hold(track, status="pending")
+        self._push("Artist/Album/01 - Left out.flac", "FPOUT", track_id=track)
+
+        with mock.patch("provenance.acoustid.fingerprint_file", return_value=(180.0, b"FPOUT")):
+            result = provenance.rematch_device({"device_id": self.device})
+
+        self.assertEqual(self._dts(track), "pending")
+        # Resolved all the same: it isn't decoded again at every sync.
+        self.assertEqual((result["matched"], result["remaining"]), (1, 0))
+        self.assertEqual(self._prov("Artist/Album/01 - Left out.flac")["matched_track_id"], track)
+
+    def test_a_waiting_track_the_device_listed_is_held(self):
+        # The device's own list of its files names this one, under a path the
+        # server didn't recognise: the file is there, so it isn't downloaded.
+        track = self._add_track("Artist/Album/real.flac", fingerprint="FPLISTED")
+        self._hold(track, status="pending")
+        self._add_unknown("Old/Naming/Scheme.flac")
+        self._push("Old/Naming/Scheme.flac", "FPLISTED")
+
+        with mock.patch("provenance.acoustid.fingerprint_file", return_value=(180.0, b"FPLISTED")):
+            provenance.rematch_device({"device_id": self.device})
+
+        self.assertEqual(self._dts(track), "downloaded")
+        self.assertEqual(self._unknown_paths(), [])
+
     def test_a_stale_server_fingerprint_is_rejected_by_re_verification(self):
         # The case that justifies re-verification existing at all: the DB row
         # says FPOLD, but the file on disk now hashes to something else. The

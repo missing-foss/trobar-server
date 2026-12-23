@@ -56,7 +56,7 @@ human read your PR, ask in the PR and one will.
 
 ## Contributing a translation
 
-See [Translating Trobar](https://missing-foss.github.io/trobar-server/project/translations/)
+See [Translating Trobar](https://missing-foss.org/trobar-server/project/translations/)
 — covers all five apps (server, Android, desktop, Garmin, Home Assistant
 integration), each with its own i18n system and CI completeness gate.
 

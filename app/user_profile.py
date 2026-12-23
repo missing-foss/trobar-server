@@ -19,10 +19,19 @@ from flask_babel import gettext as _
 import credential_store
 import db
 import device_plays
+import history_cache
 import play_forward
+import jellyfin_link
+import jellyfin_member
+import plex_link
+import plex_member
 import settings
 import subsonic_client
 import time
+import spotify_forget
+import spotify_expiry
+import spotify_keep
+import spotify_token
 import tidal_client
 import tidal_token
 import url_guard
@@ -40,7 +49,6 @@ from web_common import (
     _rate_limited,
     _record_failure,
     _session_user_id,
-    _spotify_experimental_enabled,
     get_current_user_id,
 )
 
@@ -126,18 +134,58 @@ def _subsonic_profile(conn, user_id: int, username: str | None) -> dict:
             "subsonic_playlists_owned": owned}
 
 
+def _plex_profile(conn, user_id: int) -> dict:
+    """The Profile's Plex block: whether the library source is Plex, the
+    member's own connection (plex_member.state(), no token in it), and how
+    many of their Plex playlists are theirs."""
+    owned = conn.execute(
+        "SELECT COUNT(*) FROM playlists WHERE owner_user_id = ? AND source_provider = 'plex'",
+        (user_id,)).fetchone()[0]
+    return {"plex_available": bool(plex_member.source_url(conn)), "plex_link": plex_member.state(conn, user_id),
+            "plex_playlists_owned": owned}
+
+
+def _jellyfin_profile(conn, user_id: int) -> dict:
+    """The Profile's Jellyfin block: whether a member can confirm a Jellyfin
+    account now, their confirmation (jellyfin_member.state(), no secret in
+    it), and how many of their Jellyfin playlists are theirs."""
+    owned = conn.execute(
+        "SELECT COUNT(*) FROM playlists WHERE owner_user_id = ? AND source_provider = 'jellyfin'",
+        (user_id,)).fetchone()[0]
+    return {"jellyfin_available": bool(jellyfin_member.source_url(conn)),
+            "jellyfin_member": jellyfin_member.state(conn, user_id), "jellyfin_playlists_owned": owned}
+
+
 _SUBSONIC_USERNAME_MAX = 200
 _SUBSONIC_PASSWORD_MAX = 1000
 _SUBSONIC_CLAIM_FAILURES = 5
 _SUBSONIC_CLAIM_WINDOW_S = 15 * 60
 
 
+# Profile's collapsible sections, as the page names them.
+PROFILE_SECTIONS = ("signin", "streaming", "scrobblers", "plays")
+
+
+def _profile_sections_dict(raw: str | None) -> dict | None:
+    """The stored open/closed state, known sections only; None when this
+    user has never opened or closed one (or what is stored is unreadable)."""
+    if raw is None:
+        return None
+    try:
+        stored = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(stored, dict):
+        return None
+    return {k: v for k, v in stored.items() if k in PROFILE_SECTIONS and isinstance(v, bool)}
+
+
 def _profile_dict(conn: sqlite3.Connection, user_id: int) -> dict:
     row = conn.execute(
-        "SELECT username, lastfm_username, lastfm_api_key, listenbrainz_username, maloja_url, "
+        "SELECT username, lastfm_username, lastfm_api_key, listenbrainz_username, maloja_url, koito_url, "
         "cover_view_mode, show_reissue_year, dashboard_widgets, basket_last_destinations, "
-        "hide_zero_match_playlists, thanks_card_dismissed, device_plays_enabled, "
-        "maloja_api_key_enc, listenbrainz_token_enc, lastfm_session_enc, lastfm_session_name, "
+        "hide_zero_match_playlists, thanks_card_dismissed, device_plays_enabled, profile_sections, "
+        "maloja_api_key_enc, listenbrainz_token_enc, lastfm_session_enc, lastfm_session_name, koito_api_key_enc, "
         "is_admin, email, avatar_path, tidal_refresh_token, tidal_display_name, tidal_scopes, "
         "spotify_refresh_token, spotify_display_name, subsonic_username, "
         "(password_hash IS NOT NULL) AS has_local_password FROM users WHERE id = ?",
@@ -157,10 +205,12 @@ def _profile_dict(conn: sqlite3.Connection, user_id: int) -> dict:
     # Their state only: these values never leave the server.
     for column, name in _SEND_CREDENTIALS.items():
         result[f"{name}_state"] = credential_store.state(result.pop(column), user_id, name)
+    result["koito_api_key_state"] = credential_store.state(result.pop("koito_api_key_enc"), user_id, "koito_api_key")
     dismissed = bool(result.pop("thanks_card_dismissed"))
     result["thanks_card"] = (bool(result["is_admin"]) and not dismissed
                              and db.device_syncs_completed(conn) >= THANKS_CARD_SYNCS)
     result["dashboard_widgets"] = _dashboard_widgets_dict(result["dashboard_widgets"])
+    result["profile_sections"] = _profile_sections_dict(result["profile_sections"])
     result["basket_last_destinations"] = _basket_last_destinations_dict(
         result["basket_last_destinations"])
     avatar_path = result.pop("avatar_path")
@@ -182,13 +232,31 @@ def _profile_dict(conn: sqlite3.Connection, user_id: int) -> dict:
     sharing = db.get_config(conn, "tidal_playlists_write") == "1"
     result["tidal_can_share"] = sharing and result["tidal_connected"] and write_ok
     result["tidal_needs_reconnect"] = sharing and result["tidal_connected"] and not write_ok
-    result["spotify_connected"] = result.pop("spotify_refresh_token") is not None
+    # Whether Connect Tidal can work: the admin has set up the Tidal app. The
+    # Profile offers Tidal only then (Connect answers 400 otherwise).
+    result["tidal_available"] = bool(db.get_config(conn, "tidal_client_id") and db.get_config(conn, "tidal_client_secret"))
+    # The same rule for Spotify: a token that can't be decrypted isn't
+    # connected; with a key file that can't be used it is still linked.
+    stored_spotify = result.pop("spotify_refresh_token")
+    try:
+        result["spotify_connected"] = spotify_token.unseal(stored_spotify, user_id) is not None
+    except credential_store.CredentialKeyError:
+        result["spotify_connected"] = True
+    # How long the link lasts, and an ended one's deadline (spotify_expiry.py).
+    # A link left without the app's credentials keeps its token but isn't
+    # connected: nothing can use it.
+    result["spotify_link"] = spotify_expiry.state(conn, user_id)
+    if result["spotify_link"]["ended"]:
+        result["spotify_connected"] = False
+    result["spotify_available"] = spotify_expiry.app_configured(conn)
     # #398: Spotify is experimental (unverified against a live account,
     # #146) and off by default -- the frontend uses this to hide the whole
     # "Connect Spotify" block rather than just leaving it there advertising
     # a feature the routes below will refuse.
     result["spotify_experimental_enabled"] = db.get_config(conn, "experimental_spotify_enabled") == "1"
     result.update(_subsonic_profile(conn, user_id, result["subsonic_username"]))
+    result.update(_plex_profile(conn, user_id))
+    result.update(_jellyfin_profile(conn, user_id))
     # See get_current_user_id: a local session (AUTH_MODE=local, or the
     # admin's break-glass login) always takes precedence over Authentik
     # headers when both are present, so this is the same check that decides
@@ -231,6 +299,26 @@ def _blocked_url_message(kind: str, field_label: str) -> str:
     return f"{reasons[kind]} ({field_label})"
 
 
+def _checked_history_url(value, label: str, field: str) -> str | None:
+    """A history service's URL from the Profile, or None when blank; a 400
+    naming the field when it isn't a URL or leads somewhere the guard
+    refuses, as for the Maloja URL."""
+    url = (value or "").strip() if isinstance(value, str) else ""
+    if not url:
+        return None
+    error: str | None
+    if not _is_valid_url(url):
+        error = _invalid_url_message(label)
+    else:
+        blocked = url_guard.check_url(url)
+        error = _blocked_url_message(blocked, label) if blocked else None
+    if error:
+        resp = jsonify({"error": error, "field": field})
+        resp.status_code = 400
+        abort(resp)
+    return url
+
+
 @bp.route("/api/profile", methods=["GET", "PUT"])
 def api_profile():
     with db.connection() as conn:
@@ -255,13 +343,14 @@ def api_profile():
                     resp = jsonify({"error": error, "field": "maloja_url"})
                     resp.status_code = 400
                     abort(resp)
+            koito_url = _checked_history_url(body.get("koito_url"), "Koito URL", "koito_url")
             conn.execute(
                 "UPDATE users SET lastfm_username = ?, lastfm_api_key = ?, listenbrainz_username = ?, "
-                "maloja_url = ?, "
+                "maloja_url = ?, koito_url = ?, "
                 "cover_view_mode = ?, show_reissue_year = ?, dashboard_widgets = ?, "
                 "hide_zero_match_playlists = ? WHERE id = ?",
                 (body.get("lastfm_username") or None, body.get("lastfm_api_key") or None,
-                 body.get("listenbrainz_username") or None, maloja_url,
+                 body.get("listenbrainz_username") or None, maloja_url, koito_url,
                  body.get("cover_view_mode", "list"), 1 if body.get("show_reissue_year") else 0,
                  json.dumps(widgets), 1 if body.get("hide_zero_match_playlists") else 0, user_id),
             )
@@ -294,6 +383,32 @@ def api_profile_send_credentials():
             if stored is None:
                 play_forward.set_enabled(conn, user_id, _SEND_CREDENTIAL_TARGETS[name], False, commit=False)
         conn.commit()
+        return jsonify(_profile_dict(conn, user_id))
+
+
+@bp.route("/api/profile/koito-key", methods=["PUT"])
+def api_profile_koito_key():
+    """The caller's own Koito API key, which reads a Koito whose login gate is
+    on, stored encrypted and never returned, only whether it is set.
+    {"api_key": "..."}; an empty one removes it. Trobar never takes a Koito
+    password. Returns the profile."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        body = request.get_json(force=True, silent=True)
+        value = body.get("api_key") if isinstance(body, dict) else None
+        if not isinstance(value, str) or len(value) > _SEND_CREDENTIAL_MAX:
+            abort(400, description=_("That value can't be used."))
+        value = value.strip()
+        try:
+            stored = credential_store.encrypt(value, user_id, "koito_api_key") if value else None
+        except credential_store.CredentialKeyError as e:
+            conn.rollback()
+            _log.error("Can't store a credential: %s", e)
+            abort(503, description=_("The server's credential key can't be used."))
+        conn.execute("UPDATE users SET koito_api_key_enc = ? WHERE id = ?", (stored, user_id))
+        conn.commit()
+        # Koito's answers were read with the old key, or none.
+        history_cache.clear()
         return jsonify(_profile_dict(conn, user_id))
 
 
@@ -428,36 +543,183 @@ def api_profile_dashboard_widgets():
         return jsonify(_apply_dashboard_widgets_patch(conn, get_current_user_id(conn), request.get_json(force=True, silent=True)))
 
 
+@bp.route("/api/profile/sections", methods=["PATCH"])
+def api_profile_sections():
+    """Open or close Profile's sections, for this user: {section: bool, ...},
+    merged into what is stored. Only this column changes, like the dashboard
+    widgets' PATCH. Unknown sections or non-boolean values are refused.
+    Returns the stored state."""
+    body = request.get_json(force=True, silent=True)
+    if not isinstance(body, dict) or not body or any(
+            k not in PROFILE_SECTIONS or not isinstance(v, bool) for k, v in body.items()):
+        return jsonify({"error": "expected {section: true|false}, sections "
+                        + ", ".join(PROFILE_SECTIONS)}), 400
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        with db.write(conn):
+            row = conn.execute("SELECT profile_sections FROM users WHERE id = ?", (user_id,)).fetchone()
+            state = {**(_profile_sections_dict(row["profile_sections"]) or {}), **body}
+            conn.execute("UPDATE users SET profile_sections = ? WHERE id = ?", (json.dumps(state), user_id))
+        return jsonify(state)
+
+
+@bp.route("/api/profile/plex/connect", methods=["POST"])
+def api_profile_plex_connect():
+    """Asks plex.tv for a PIN for the signed-in member; answers
+    plex_member.state() with the address to allow Trobar at."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        try:
+            return jsonify(plex_member.request_pin(conn, user_id))
+        except plex_member.Unavailable:
+            return jsonify({"error": _("The library source isn't Plex any more.")}), 409
+        except plex_link.LinkError as e:
+            _log.warning("Plex Connect failed: %s", e)
+            return jsonify({"error": _("plex.tv did not answer. Try again in a moment.")}), 502
+
+
+@bp.route("/api/profile/plex/link", methods=["GET"])
+def api_profile_plex_link():
+    """The member's connection. While a PIN is pending, asks plex.tv first:
+    coming back from plex.tv shows the outcome at once."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        plex_member.check_pending(conn, user_id)
+        return jsonify(plex_member.state(conn, user_id))
+
+
+@bp.route("/api/profile/plex", methods=["DELETE"])
+def api_profile_plex_disconnect():
+    """Forgets the member's key, a pending PIN and the last outcome."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        plex_member.disconnect(conn, user_id)
+        return jsonify(_profile_dict(conn, user_id))
+
+
+@bp.route("/api/profile/jellyfin/confirm", methods=["POST"])
+def api_profile_jellyfin_confirm():
+    """Asks the library's Jellyfin server for a Quick Connect code for the
+    signed-in member; answers jellyfin_member.state() with the code."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        try:
+            return jsonify(jellyfin_member.request_code(conn, user_id))
+        except jellyfin_member.Unavailable:
+            return jsonify({"error": _("Members can't confirm a Jellyfin account on this server now.")}), 409
+        except jellyfin_link.QuickConnectOff:
+            return jsonify({"error": _(
+                "Quick Connect is turned off on the Jellyfin server. Ask an administrator to turn it on.")}), 409
+        except jellyfin_link.LinkError as e:
+            _log.warning("Jellyfin confirmation failed: %s", e)
+            return jsonify({"error": _("The Jellyfin server did not answer. Try again in a moment.")}), 502
+
+
+@bp.route("/api/profile/jellyfin/confirm", methods=["GET", "DELETE"])
+def api_profile_jellyfin_confirmation():
+    """GET: the member's confirmation; while a code is pending, asks the
+    server first. DELETE: drops the pending code and the last refusal."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        if request.method == "DELETE":
+            return jsonify(jellyfin_member.cancel(conn, user_id))
+        jellyfin_member.check_pending(conn, user_id)
+        return jsonify(jellyfin_member.state(conn, user_id))
+
+
+@bp.route("/api/profile/jellyfin", methods=["DELETE"])
+def api_profile_jellyfin_remove():
+    """Forgets the member's Jellyfin user and its confirmation."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        jellyfin_member.remove(conn, user_id)
+        return jsonify(_profile_dict(conn, user_id))
+
+
 @bp.route("/api/profile/tidal", methods=["DELETE"])
 def api_profile_tidal_disconnect():
     with db.connection() as conn:
         user_id = get_current_user_id(conn)
         conn.execute(
             "UPDATE users SET tidal_refresh_token = NULL, tidal_user_id = NULL, tidal_display_name = NULL, "
-            "tidal_scopes = NULL WHERE id = ?",
+            "tidal_scopes = NULL, tidal_link_rejected_at = NULL WHERE id = ?",
             (user_id,),
         )
         conn.commit()
         return jsonify(_profile_dict(conn, user_id))
 
 
-@bp.route("/api/profile/spotify", methods=["DELETE"])
-def api_profile_spotify_disconnect():
+def _keep_missing(body: dict) -> bool:
+    """`keep_missing` of a request body: whether entries not in the library
+    stay in a copy as missing entries. Kept unless the body says false."""
+    value = body.get("keep_missing", True)
+    if not isinstance(value, bool):
+        abort(400, description=_("keep_missing must be true or false."))
+    return value
+
+
+@bp.route("/api/profile/spotify/keep", methods=["GET"])
+def api_profile_spotify_keep_summary():
+    """What the Keep a copy and Disconnect dialogs count (spotify_keep.summary)."""
+    with db.connection() as conn:
+        return jsonify(spotify_keep.summary(conn, get_current_user_id(conn)))
+
+
+@bp.route("/api/profile/spotify/keep", methods=["POST"])
+def api_profile_spotify_keep():
+    """Keeps a copy of one of the member's own Spotify playlists
+    ({"playlist_id": n}), or of all of them (no playlist_id), as new
+    playlists of their own beside the Spotify ones, which go on syncing.
+    {"keep_missing": false} leaves out entries not in the library. Works
+    with the admin's switch off: it reads nothing from Spotify."""
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        abort(400, description=_("The request needs a JSON object."))
+    keep_missing = _keep_missing(body)
+    playlist_id = body.get("playlist_id")
+    if playlist_id is not None and (isinstance(playlist_id, bool) or not isinstance(playlist_id, int)):
+        abort(400, description=_("playlist_id must be a playlist's id."))
     with db.connection() as conn:
         user_id = get_current_user_id(conn)
-        # #398: same toggle as connect/callback -- the Profile panel this
-        # button lives on is hidden entirely when the feature is off, so
-        # reaching here means a stale bookmark/direct call, not a real
-        # in-UI action. Refusing keeps the "off" state honest rather than
-        # leaving one route quietly still live.
-        if not _spotify_experimental_enabled(conn):
-            abort(400, description=_("Spotify is an experimental feature and isn't enabled on this server."))
+        if playlist_id is None:
+            ids = spotify_keep.copy_own(conn, user_id, keep_missing)
+        elif spotify_keep.is_own(conn, user_id, playlist_id):
+            ids = [spotify_keep.copy_playlist(conn, user_id, playlist_id, keep_missing)]
+        else:
+            abort(400, description=_("Only a Spotify playlist you made can be kept: Spotify's terms "
+                                     "let you move your own playlists, not other people's."))
+        return jsonify({"kept": len(ids), "playlist_ids": ids})
+
+
+@bp.route("/api/profile/spotify", methods=["DELETE"])
+def api_profile_spotify_disconnect():
+    """Ends the member's link. {"keep_copies": true} first turns their own
+    Spotify playlists into playlists of their own (spotify_keep.convert_own);
+    everything else read from Spotify is deleted."""
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict) or not isinstance(body.get("keep_copies", False), bool):
+        abort(400, description=_("keep_copies must be true or false."))
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        # In the same transaction as the end of the link below: a sync
+        # never sees the link gone with the copies not yet made.
+        if body.get("keep_copies"):
+            spotify_keep.convert_own(conn, user_id, keep_missing=True)
+        # Works with the admin's Spotify switch off too: Spotify's terms
+        # require a way to disconnect at any time, and the switch only
+        # pauses syncing. The member's Spotify playlists, with their device
+        # copies and mirrors, are deleted in the background.
         conn.execute(
-            "UPDATE users SET spotify_refresh_token = NULL, spotify_user_id = NULL, spotify_display_name = NULL "
-            "WHERE id = ?",
+            "UPDATE users SET spotify_refresh_token = NULL, spotify_user_id = NULL, spotify_display_name = NULL, "
+            "spotify_linked_at = NULL, spotify_link_rejected_at = NULL WHERE id = ?",
             (user_id,),
         )
         conn.commit()
+        spotify_forget.queue(conn)
         return jsonify(_profile_dict(conn, user_id))
 
 

@@ -4,7 +4,7 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // A playlist made on a device: an entry whose file Trobar didn't put on the
 // card, but whose name fits a library track, is offered as a guess with

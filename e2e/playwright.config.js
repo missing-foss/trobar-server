@@ -6,7 +6,7 @@
 const path = require("path");
 const { defineConfig } = require("@playwright/test");
 
-const BASKET = /(staging-basket|cover-grid)\.spec\.js$/;
+const BASKET = /(staging-basket|cover-grid|basket-sent)\.spec\.js$/;
 const ADMIN_CONFIG = /(admin-config-sections|admin-provider-switch|proxy-headers)\.spec\.js$/;
 
 // Runs against an already-running trobar-server instance (started by CI or
@@ -27,8 +27,8 @@ module.exports = defineConfig({
     trace: "retain-on-failure",
   },
   globalSetup: require.resolve("./global-setup.js"),
-  // staging-basket and cover-grid both stage into the e2e user's one
-  // server-side basket, so a stage from one landing mid-test in the other
+  // staging-basket, cover-grid and basket-sent all stage into the e2e user's one
+  // server-side basket, so a stage from one landing mid-test in another
   // breaks its counts. Their own project runs them one test at a time, never
   // alongside each other; every other file runs in parallel as before.
   //

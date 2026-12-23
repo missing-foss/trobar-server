@@ -34,7 +34,10 @@ test.describe("device pairing", () => {
     await page.getByRole("button", { name: "Create device" }).click();
 
     const dialog = codeDialog(page);
-    await expect(dialog.getByRole("heading")).toHaveText(`Pair "${name}"`);
+    // The code dialog opens after the device list and every device's usage
+    // have been read again, one device at a time. Parallel specs leave dozens
+    // of devices on this server, so under load that alone can take 5 s.
+    await expect(dialog.getByRole("heading")).toHaveText(`Pair "${name}"`, { timeout: 15_000 });
     await expect(dialog.locator(".tracking-widest")).toHaveText(CODE);
     await expect(dialog.getByText(new URL(page.url()).origin)).toBeVisible();
     // The token isn't on screen until asked for.

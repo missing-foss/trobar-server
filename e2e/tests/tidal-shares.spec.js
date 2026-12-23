@@ -4,8 +4,9 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
+const { openProfileSections } = require("../support/profile");
 const { trackFetches, settled } = require("../support/settle");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // Tidal playlist shares: "Share with…" on your own Tidal playlist, the
 // invitation and the share's controls on the Profile, and deleting the
@@ -85,6 +86,7 @@ test("sharing off: no Share with…, no share blocks on the Profile", async ({ p
   await page.goto("/#/profile");
   await settled(page);
   await page.getByRole("button", { name: "Accounts", exact: true }).click();
+  await openProfileSections(page);
   await expect(page.getByRole("heading", { name: "Streaming accounts" })).toBeVisible();
   await expect(page.locator("[data-tidal-shares-incoming]")).toBeHidden();
   await expect(page.locator("[data-tidal-shares-outgoing]")).toBeHidden();
@@ -168,6 +170,7 @@ async function openProfile(page, state) {
   await settled(page);
   // Both lists sit under Profile → Accounts, beside Streaming accounts.
   await page.getByRole("button", { name: "Accounts", exact: true }).click();
+  await openProfileSections(page);
   return writes;
 }
 

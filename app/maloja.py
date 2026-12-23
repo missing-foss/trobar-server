@@ -135,6 +135,41 @@ def album_charts(base: str, period: str = "6month") -> list[dict] | None:
         return None
 
 
+@history_cache.cached("maloja.track_charts")
+def track_charts(base: str, start: date, end: date | None = None) -> list[dict] | None:
+    """The raw track chart from `start` to `end`, both days included; to
+    today when `end` is None. Maloja takes any window (measured on 3.2.6:
+    `from`/`to` by day; `to` alone gives nothing, since `from` defaults to
+    today). Same contract as album_charts(): [] for no URL, None on any
+    failure."""
+    if not base:
+        return []
+    params = {"from": start.strftime("%Y/%m/%d")}
+    if end is not None:
+        params["to"] = end.strftime("%Y/%m/%d")
+    try:
+        return _get(base, "charts/tracks", params).get("list", [])
+    except Exception as e:
+        _log_failure(e)
+        return None
+
+
+def track_plays(chart: list[dict]) -> list[dict]:
+    """A track chart as {"artists", "title", "plays"}, most played first.
+    Maloja hands the credits over already split ("X feat. Y" is two
+    artists); an entry without a title or an artist is left out."""
+    out: list[dict] = []
+    for entry in chart:
+        track = entry.get("track") or {}
+        artists = [a for a in track.get("artists") or [] if isinstance(a, str) and a]
+        title = track.get("title")
+        if not artists or not isinstance(title, str) or not title:
+            continue
+        out.append({"artists": artists, "title": title, "plays": int(entry.get("scrobbles", 0))})
+    out.sort(key=lambda t: -t["plays"])
+    return out
+
+
 @history_cache.cached("maloja.recent_scrobbles")
 def recent_scrobbles(base: str, limit: int = 50) -> list[dict] | None:
     """The latest scrobbles, newest first. [] for none or missing config,

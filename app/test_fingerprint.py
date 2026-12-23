@@ -5,8 +5,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 """Tests for fingerprint.py's AcoustID/MusicBrainz local-track ISRC
-backfill (#200 step 3). Mocks acoustid.fingerprint_file/acoustid.lookup
-and requests.get — same convention every other provider client's tests in
+backfill (#200 step 3). Mocks acoustid.fingerprint_file, fingerprint._lookup
+and requests.get/post — same convention every other provider client's tests in
 this codebase already use (see test_lms_client.py's _resp helper); this
 never hits a real external service.
 
@@ -124,10 +124,10 @@ class ConfidentMatchTests(_FingerprintTestBase):
             {"score": 0.95, "recordings": [{"id": "mbid-123", "title": "Track", "artists": []}]},
         ]}
         with mock.patch("fingerprint.acoustid.fingerprint_file", return_value=(180.0, "FPDATA")), \
-             mock.patch("fingerprint.acoustid.lookup", return_value=lookup_response), \
+             mock.patch("fingerprint._lookup", return_value=lookup_response), \
              mock.patch("fingerprint.requests.get",
                         return_value=_resp(json_body={"isrcs": ["USRC17607839", "USRC00000000"]})), \
-             mock.patch("fingerprint.time.sleep") as sleep_mock:
+             mock.patch("fingerprint.musicbrainz_pace.wait") as pace_mock:
             result = fingerprint.resolve_pending_fingerprints()
         self.assertEqual(result, {"checked": 1, "resolved": 1})
         row = self._track_row(track_id)
@@ -135,7 +135,7 @@ class ConfidentMatchTests(_FingerprintTestBase):
         self.assertEqual(row["acoustid_isrc"], "USRC17607839")  # first of several — documented limitation
         self.assertEqual(row["acoustid_mbid"], "mbid-123")
         self.assertIsNotNone(row["fingerprint_checked_at"])
-        sleep_mock.assert_called_once()  # MusicBrainz's 1 req/sec pacing
+        pace_mock.assert_called_once_with()  # MusicBrainz's 1 req/sec pacing, shared
 
     def test_this_module_no_longer_decodes_audio_at_all(self):
         # #334: the bytes-to-str decode guard that used to live here is gone with
@@ -155,14 +155,15 @@ class ConfidentMatchTests(_FingerprintTestBase):
         self.assertEqual(calls, [], "fingerprint.py decodes audio again — that is "
                                     "provenance.py's job (#334)")
 
-    def test_acoustid_lookup_is_not_separately_paced(self):
-        # pyacoustid's own _rate_limit decorator already paces AcoustID
-        # calls — fingerprint.py must not add a redundant sleep for it,
-        # only for the MusicBrainz hop.
+    def test_the_caller_adds_no_pacing_of_its_own_for_acoustid(self):
+        # AcoustID's pacing lives inside _lookup (see
+        # AcoustidLookupRequestTests.test_a_second_lookup_waits_out_the_interval),
+        # so with _lookup mocked nothing else here may sleep: the only sleep
+        # this loop adds is for the MusicBrainz hop.
         self._set_key()
         self._add_track()
         with mock.patch("fingerprint.acoustid.fingerprint_file", return_value=(180.0, "FPDATA")), \
-             mock.patch("fingerprint.acoustid.lookup", return_value={"status": "ok", "results": []}), \
+             mock.patch("fingerprint._lookup", return_value={"status": "ok", "results": []}), \
              mock.patch("fingerprint.time.sleep") as sleep_mock:
             fingerprint.resolve_pending_fingerprints()
         sleep_mock.assert_not_called()
@@ -176,7 +177,7 @@ class BelowThresholdTests(_FingerprintTestBase):
             {"score": 0.4, "recordings": [{"id": "mbid-weak", "title": "Track", "artists": []}]},
         ]}
         with mock.patch("fingerprint.acoustid.fingerprint_file", return_value=(180.0, "FPDATA")), \
-             mock.patch("fingerprint.acoustid.lookup", return_value=lookup_response), \
+             mock.patch("fingerprint._lookup", return_value=lookup_response), \
              mock.patch("fingerprint.requests.get") as get_mock:
             result = fingerprint.resolve_pending_fingerprints()
         self.assertEqual(result, {"checked": 1, "resolved": 0})
@@ -193,7 +194,7 @@ class NoAcoustidMatchTests(_FingerprintTestBase):
         self._set_key()
         track_id = self._add_track()
         with mock.patch("fingerprint.acoustid.fingerprint_file", return_value=(180.0, "FPDATA")), \
-             mock.patch("fingerprint.acoustid.lookup", return_value={"status": "ok", "results": []}):
+             mock.patch("fingerprint._lookup", return_value={"status": "ok", "results": []}):
             result = fingerprint.resolve_pending_fingerprints()
         self.assertEqual(result, {"checked": 1, "resolved": 0})
         row = self._track_row(track_id)
@@ -217,7 +218,7 @@ class FingerprintFailureTests(_FingerprintTestBase):
             conn.commit()
         finally:
             conn.close()
-        with mock.patch("fingerprint.acoustid.lookup") as lookup_mock:
+        with mock.patch("fingerprint._lookup") as lookup_mock:
             result = fingerprint.resolve_pending_fingerprints()
         self.assertEqual(result, {"checked": 0, "resolved": 0})
         lookup_mock.assert_not_called()
@@ -228,7 +229,7 @@ class AcoustidLookupFailureTests(_FingerprintTestBase):
         self._set_key()
         track_id = self._add_track()
         with mock.patch("fingerprint.acoustid.fingerprint_file", return_value=(180.0, "FPDATA")), \
-             mock.patch("fingerprint.acoustid.lookup", side_effect=RuntimeError("network down")):
+             mock.patch("fingerprint._lookup", side_effect=RuntimeError("network down")):
             result = fingerprint.resolve_pending_fingerprints()
         self.assertEqual(result, {"checked": 1, "resolved": 0})
         row = self._track_row(track_id)
@@ -245,7 +246,7 @@ class MusicBrainzFailureTests(_FingerprintTestBase):
             {"score": 0.95, "recordings": [{"id": "mbid-123", "title": "Track", "artists": []}]},
         ]}
         with mock.patch("fingerprint.acoustid.fingerprint_file", return_value=(180.0, "FPDATA")), \
-             mock.patch("fingerprint.acoustid.lookup", return_value=lookup_response), \
+             mock.patch("fingerprint._lookup", return_value=lookup_response), \
              mock.patch("fingerprint.requests.get", return_value=_resp(status_code=503)), \
              mock.patch("fingerprint.time.sleep"):
             result = fingerprint.resolve_pending_fingerprints()
@@ -260,7 +261,7 @@ class PersistOnceTests(_FingerprintTestBase):
         self._set_key()
         self._add_track()
         with mock.patch("fingerprint.acoustid.fingerprint_file", return_value=(180.0, "FPDATA")), \
-             mock.patch("fingerprint.acoustid.lookup", return_value={"status": "ok", "results": []}):
+             mock.patch("fingerprint._lookup", return_value={"status": "ok", "results": []}):
             first = fingerprint.resolve_pending_fingerprints()
         self.assertEqual(first, {"checked": 1, "resolved": 0})
 
@@ -318,7 +319,7 @@ class ReusesProvenanceFingerprintTests(_FingerprintTestBase):
         self._set_key()
         track_id = self._add_track_with_fingerprint()
         with mock.patch("fingerprint.acoustid.fingerprint_file") as fp_mock, \
-             mock.patch("fingerprint.acoustid.lookup",
+             mock.patch("fingerprint._lookup",
                         return_value=self._lookup_response()) as lookup_mock, \
              mock.patch("fingerprint.requests.get",
                         return_value=_resp(json_body={"isrcs": ["USRC17607839"]})), \
@@ -329,8 +330,8 @@ class ReusesProvenanceFingerprintTests(_FingerprintTestBase):
         # ...but the lookup still happened, with the cached fingerprint and the
         # track's own tagged duration.
         lookup_mock.assert_called_once()
-        self.assertEqual(lookup_mock.call_args[0][1], "CACHEDFP")
-        self.assertEqual(lookup_mock.call_args[0][2], 180.0)
+        self.assertEqual(lookup_mock.call_args[0][2], "CACHEDFP")
+        self.assertEqual(lookup_mock.call_args[0][3], 180.0)
         self.assertEqual(result, {"checked": 1, "resolved": 1})
         row = self._track_row(track_id)
         self.assertEqual(row["fingerprint"], "CACHEDFP")
@@ -347,7 +348,7 @@ class ReusesProvenanceFingerprintTests(_FingerprintTestBase):
         self._set_key()
         self._add_track_with_fingerprint(duration=None)
         with mock.patch("fingerprint.acoustid.fingerprint_file") as fp_mock, \
-             mock.patch("fingerprint.acoustid.lookup") as lookup_mock:
+             mock.patch("fingerprint._lookup") as lookup_mock:
             result = fingerprint.resolve_pending_fingerprints()
         fp_mock.assert_not_called()
         lookup_mock.assert_not_called()
@@ -362,7 +363,7 @@ class ReusesProvenanceFingerprintTests(_FingerprintTestBase):
         self._set_key()
         track_id = self._add_track(fingerprint=None, duration=None)
         with mock.patch("fingerprint.acoustid.fingerprint_file") as fp_mock, \
-             mock.patch("fingerprint.acoustid.lookup") as lookup_mock:
+             mock.patch("fingerprint._lookup") as lookup_mock:
             result = fingerprint.resolve_pending_fingerprints()
         fp_mock.assert_not_called()
         lookup_mock.assert_not_called()
@@ -398,7 +399,7 @@ class BatchCapTests(_FingerprintTestBase):
         # HTTP); what changed is that it keeps going until nothing is claimable.
         # #334: this job no longer decodes, so the work is counted in LOOKUPS.
         with mock.patch("fingerprint.acoustid.fingerprint_file") as fp_mock, \
-             mock.patch("fingerprint.acoustid.lookup",
+             mock.patch("fingerprint._lookup",
                         return_value={"status": "ok", "results": []}) as lookup_mock:
             result = fingerprint.resolve_pending_fingerprints()
         self.assertEqual(result["checked"], fingerprint._BATCH_LIMIT + 20)
@@ -423,7 +424,7 @@ class BatchCapTests(_FingerprintTestBase):
         finally:
             conn.close()
         with mock.patch("fingerprint.acoustid.fingerprint_file", return_value=(1.0, "FP")), \
-             mock.patch("fingerprint.acoustid.lookup", return_value={"status": "ok", "results": []}), \
+             mock.patch("fingerprint._lookup", return_value={"status": "ok", "results": []}), \
              mock.patch.object(fingerprint, "_resolve_one_batch",
                                wraps=fingerprint._resolve_one_batch) as batch:
             fingerprint.resolve_pending_fingerprints()
@@ -449,7 +450,7 @@ class ProgressReportingTests(_FingerprintTestBase):
             conn.close()
         seen = []
         with mock.patch("fingerprint.acoustid.fingerprint_file"), \
-             mock.patch("fingerprint.acoustid.lookup", return_value={"status": "ok", "results": []}):
+             mock.patch("fingerprint._lookup", return_value={"status": "ok", "results": []}):
             fingerprint.resolve_pending_fingerprints(
                 lambda done, total=None, label=None: seen.append((done, total)))
         total = fingerprint._BATCH_LIMIT + 20
@@ -469,6 +470,114 @@ class OverlapGuardTests(_FingerprintTestBase):
             fingerprint._FINGERPRINT_LOCK.release()
         self.assertTrue(result.get("already_running"))
         fp_mock.assert_not_called()
+
+
+
+class AcoustidLookupRequestTests(unittest.TestCase):
+    """_lookup is our own call now (pyacoustid 1.3.1 can't send a user key):
+    what it sends and how it reads AcoustID's error answers."""
+
+    def setUp(self):
+        sleep = mock.patch("fingerprint.time.sleep")
+        self.sleep_mock = sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def _post(self, body):
+        return mock.patch("fingerprint.requests.post", return_value=_resp(
+            status_code=400 if body.get("status") == "error" else 200, json_body=body))
+
+    def test_both_keys_go_in_headers_not_in_the_body(self):
+        with self._post({"status": "ok", "results": []}) as post:
+            result = fingerprint._lookup("app-key", "user-key", "FPDATA", 180.4)
+        self.assertEqual(result, {"status": "ok", "results": []})
+        kwargs = post.call_args.kwargs
+        self.assertEqual(kwargs["headers"]["Acoustid-App-Key"], "app-key")
+        self.assertEqual(kwargs["headers"]["Acoustid-User-Key"], "user-key")
+        self.assertEqual(kwargs["data"], {"format": "json", "duration": 180,
+                                          "fingerprint": "FPDATA", "meta": "recordings"})
+
+    def test_a_second_lookup_waits_out_the_interval(self):
+        # AcoustID allows 3 requests a second; pyacoustid's _rate_limit used to
+        # enforce it, and now _lookup must. Two calls 0.1 s apart: the first
+        # goes at once, the second sleeps the rest of the interval.
+        sleep_mock = self.sleep_mock
+        clock = iter([1000.0, 1000.0, 1000.1, 1000.34])
+        with mock.patch.object(fingerprint, "_last_lookup_at", 0.0), \
+             mock.patch("fingerprint.time.monotonic", side_effect=lambda: next(clock)), \
+             self._post({"status": "ok", "results": []}):
+            fingerprint._lookup("app-key", "user-key", "FPDATA", 180.0)
+            sleep_mock.assert_not_called()
+            fingerprint._lookup("app-key", "user-key", "FPDATA", 180.0)
+        sleep_mock.assert_called_once()
+        self.assertAlmostEqual(sleep_mock.call_args[0][0],
+                               fingerprint._ACOUSTID_REQUEST_INTERVAL - 0.1, places=6)
+
+    def test_no_user_key_header_without_a_user_key(self):
+        with self._post({"status": "ok", "results": []}) as post:
+            fingerprint._lookup("app-key", None, "FPDATA", 180.0)
+        self.assertNotIn("Acoustid-User-Key", post.call_args.kwargs["headers"])
+
+    def test_key_error_codes_raise_key_refused(self):
+        # 4 and 6 measured against AcoustID; 21 is the documented answer to a
+        # lookup without a user key from 1 January 2027.
+        for code in (4, 6, 21):
+            with self.subTest(code=code), \
+                 self._post({"status": "error", "error": {"code": code, "message": "m"}}):
+                with self.assertRaises(fingerprint.KeyRefused) as ctx:
+                    fingerprint._lookup("app-key", "user-key", "FPDATA", 180.0)
+                self.assertEqual(ctx.exception.code, code)
+
+    def test_other_error_codes_are_ordinary_failures(self):
+        # 3 is "invalid fingerprint": about the track, so it is stamped like any
+        # other failed lookup, not treated as a key problem.
+        with self._post({"status": "error", "error": {"code": 3, "message": "invalid fingerprint"}}):
+            with self.assertRaises(RuntimeError) as ctx:
+                fingerprint._lookup("app-key", "user-key", "FPDATA", 180.0)
+        self.assertNotIsInstance(ctx.exception, fingerprint.KeyRefused)
+
+
+class AcoustidUserKeyTests(_FingerprintTestBase):
+    def _set_user_key(self, key):
+        conn = db.get_conn()
+        try:
+            db.set_config(conn, "acoustid_user_key", key)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_the_configured_user_key_is_sent(self):
+        self._set_key("app-key")
+        self._set_user_key("user-key")
+        self._add_track()
+        with mock.patch("fingerprint._lookup", return_value={"status": "ok", "results": []}) as lookup_mock:
+            fingerprint.resolve_pending_fingerprints()
+        self.assertEqual(lookup_mock.call_args[0][:2], ("app-key", "user-key"))
+
+    def test_a_refused_key_stops_the_run_and_stamps_nothing(self):
+        self._set_key()
+        first = self._add_track("A/A/1.flac")
+        second = self._add_track("A/A/2.flac")
+        with mock.patch("fingerprint._lookup", side_effect=fingerprint.KeyRefused(21, "user key required")) as lookup_mock:
+            with self.assertRaises(fingerprint.KeyRefused) as ctx:
+                fingerprint.resolve_pending_fingerprints()
+        # One refusal is enough: the keys are the same for every track.
+        self.assertEqual(lookup_mock.call_count, 1)
+        for track_id in (first, second):
+            self.assertIsNone(self._track_row(track_id)["fingerprint_checked_at"])
+        self.assertIn("a user key is required", str(ctx.exception))
+        # The lock is free again, so the queue's retry can run.
+        self.assertFalse(fingerprint._FINGERPRINT_LOCK.locked())
+
+    def test_after_a_refusal_the_tracks_are_looked_up_once_the_key_works(self):
+        self._set_key()
+        track_id = self._add_track()
+        with mock.patch("fingerprint._lookup", side_effect=fingerprint.KeyRefused(6, "bad")):
+            with self.assertRaises(fingerprint.KeyRefused):
+                fingerprint.resolve_pending_fingerprints()
+        with mock.patch("fingerprint._lookup", return_value={"status": "ok", "results": []}):
+            result = fingerprint.resolve_pending_fingerprints()
+        self.assertEqual(result, {"checked": 1, "resolved": 0})
+        self.assertIsNotNone(self._track_row(track_id)["fingerprint_checked_at"])
 
 
 if __name__ == "__main__":

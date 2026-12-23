@@ -11,7 +11,7 @@ body:
     attributes:
       label: Checked the docs?
       options:
-        - label: I looked at the documentation (https://missing-foss.github.io/trobar-server/) first
+        - label: I looked at the documentation (https://missing-foss.org/trobar-server/) first
           required: true
   - type: textarea
     id: question

@@ -19,6 +19,350 @@ history is in the git log.
 
 ## [Unreleased]
 
+## [2.19.0]
+
+### Added
+
+- **A warning for long holds on the database.** A save that keeps the
+  database to itself for 2 seconds or more is logged with what held it and
+  for how long; at 10 seconds administrators also get a notice under the
+  bell, once a day for each holder. "Database is locked" is logged with
+  whoever held the lock. See
+  [Troubleshooting](docs/troubleshooting.md#database-is-locked-http-500).
+
+- **Members confirm their own Jellyfin account.** With a Jellyfin library
+  source read with an API key, a member can confirm on Profile which
+  Jellyfin user is theirs, by approving a Quick Connect code, instead of an
+  administrator matching it. Trobar keeps no key of theirs. See
+  [Jellyfin](docs/providers/jellyfin.md#members-own-playlists).
+
+- **Jellyfin Quick Connect.** The Jellyfin library source no longer needs an
+  API key: **Connect with Quick Connect…** shows a code you approve in any
+  Jellyfin app, and Trobar reads as that user. Members' own playlists still
+  need an API key, which can still be pasted. **Change library source…** offers
+  it too. See [Jellyfin](docs/providers/jellyfin.md#quick-connect).
+
+- **Connect Plex.** The Plex library source no longer needs a pasted token:
+  **Connect Plex…** opens plex.tv, where you allow Trobar, and Trobar keeps
+  only the key to your one Plex server. When Plex stops accepting it, the card
+  says the connection has ended. Pasting a token still works. **Change library
+  source…** offers it too. See [Plex](docs/providers/plex.md#connecting).
+
+- **Connect Plex for the mirror target.** The Plex mirror target has its own
+  **Connect Plex…**, under Playlist mirroring, the same as the library
+  source's: it keeps the key to the one server the copies go to, and pasting
+  a token still works. Its connection and the source's are separate. See
+  [Mirroring into Plex](docs/providers/plex.md#mirroring-into-plex).
+
+- **Monkey's Audio** (`.ape`) files are scanned into the library, with their
+  tags, MusicBrainz ids and cover. They're lossless, so a device set to MP3
+  gets them transcoded like FLAC. As for WavPack, their tags are read with
+  `ffprobe`, which comes with ffmpeg. See
+  [Supported formats](docs/using/library-selections.md#supported-formats).
+
+- **Musepack** (`.mpc`, `.mp+`) files are scanned into the library, with their
+  tags, MusicBrainz ids and cover. Few players read them, so a device set to
+  MP3 gets them transcoded like Opus, at no more than their own bitrate.
+
+- **Profile → Accounts** shows only the accounts you have set up. Each of
+  *Streaming accounts* and *Scrobbler accounts* says what it is for, shows
+  one card per account, and offers **Add…** with the services left, saying
+  what each gives and needs. Tidal and Spotify are added by signing in
+  there, and are offered only once an administrator has turned them on.
+- Koito feeds Suggestions (top-played and recently played), the Most played
+  chart and a device's auto-fit, as Maloja does; before, it fed history-rule
+  playlists only. With its login gate on, each read sends your Koito API key.
+- Device plays by metadata: a device can report a play of music another app
+  played by its artist and title (App API level 8). One that matches a
+  library track counts like any other play; one that doesn't is forwarded
+  to the services its owner chose, and stays out of Most played and
+  suggestions.
+- Where plays go, from the phone: the App API reads whether an account keeps
+  its plays and which scrobbling services they're sent to (level 10), and
+  switches both (level 11), by the same rules as the web Profile. Connecting
+  a service still happens on the web Profile.
+- Player profiles: a device can have its playlists written in its player's own
+  format. The first is for Hidizs players: one `.m3u` per playlist in the
+  card's `playlist_data` folder, one track per line from the card's drive
+  letter. A client reports the folders it finds at the top of the card, so
+  the web page can suggest the profile; it's never applied by itself. A
+  client gets a profile's format only if it says it writes it; any other
+  client keeps getting the standard `.m3u8` files.
+- Devices tab: a device's **Playlists** setting in its editor (standard or
+  Hidizs), a *Hidizs playlists* badge beside its name once chosen, and, when
+  the card has a Hidizs player's folder, a suggestion to write playlists for
+  the Hidizs or keep the standard format. The desktop app's part follows.
+
+- On a device set to an MP3 format, **Opus** files are now sent as MP3, at no
+  more than their own bitrate, instead of as `.opus` files many players can't
+  read. Opus tracks a device already has stay as they are. See
+  [Supported formats](docs/using/library-selections.md#supported-formats).
+- A track sent again under a new name, after a device's format changes, names
+  the file it replaces in `GET /api/device/changes` (`replaces`), so the app
+  can offer the old file for deletion.
+- **WavPack** (`.wv`) files are scanned into the library, with their tags,
+  MusicBrainz ids and fingerprint. They're lossless, so a device set to MP3
+  gets them transcoded like FLAC; a *hybrid* WavPack file counts as lossy and
+  is copied as it is. Their tags are read with `ffprobe`, which comes with
+  ffmpeg. See [Supported formats](docs/using/library-selections.md#supported-formats).
+
+- A device's manifest can carry the **tags** of its files. A file whose path
+  matches nothing in the library is then matched by artist, album, title and
+  duration, so a library copied onto a player by hand, under its own folder
+  layout, isn't downloaded a second time. Such a file is never deleted by a
+  sync: with **Keep device content** off, a track no selection needs any more
+  is forgotten instead, and the file stays. See
+  [Architecture](docs/reference/architecture.md#database-loss-recovery).
+- **`POST /api/device/held`**: before it downloads, a device can send the
+  files it holds that Trobar didn't put there, with their tags. One that is a
+  track it is about to download counts as that track, at its own path, so
+  music added to a player by hand after pairing isn't downloaded a second
+  time. It matches nothing the device doesn't want, and a file it matches,
+  being the person's own, is never deleted by a sync.
+- **A page per playlist**, opened from its name in the Playlists list: its
+  source and owner, its actions, its tracks in order (those not in the
+  library greyed), and where it syncs, each device with **on the device** or
+  the tracks still to go, **Remove from this device** and **Add to a
+  device…**. See [Playlists](docs/using/playlists.md#a-playlists-page).
+- The **Sync** tab opens on **By device**: a section per device you own or
+  pinned, opening like Administration's, with when it last synced, its space,
+  and what it gets by kind, each item with its size and whether it is on the
+  device or how many tracks are still to go. **Remove from this device** says
+  how many tracks it deletes and their size. The matrix is **By item**. See
+  [Library and selections](docs/using/library-selections.md#the-sync-tab).
+
+- **Status**, in the menu for everyone. An admin finds Library health, Source
+  health and Background tasks there (they left Administration), loaded when
+  opened and kept current while the page is visible, with the time of the
+  last check; the header's source alert now says **see Status**. A member
+  sees their own devices' last syncs and the state of their own linked
+  accounts, with a way to fix one in Profile. See
+  [Administration](docs/administration.md#status).
+- **Similar artists from ListenBrainz**, by the artist's MusicBrainz id, with
+  Last.fm as the fallback. Off by default: an admin turns it on under
+  Administration › Listening › Similar artists. A second switch, under it,
+  lets Trobar ask musicbrainz.org for the id of an artist whose tags carry
+  none, once per artist, at most one request a second. An artist page with
+  no similar artists says why. See [Privacy](docs/privacy.md) for what each
+  sends.
+
+- The Basket follows what you sent until it is on the device: each device's
+  section has **Waiting to send** and **Sent**, with the tracks still to go.
+  What **Add & send now** sent used to leave the Basket at once, with
+  nothing to say where it went.
+
+- Each track's **artist and album artist MusicBrainz ids** are read from its
+  tags (`MUSICBRAINZ_ARTISTID`, `MUSICBRAINZ_ALBUMARTISTID`), for similar
+  artists from ListenBrainz. A one-time background job re-reads the tags of
+  files scanned before. See
+  [Upgrading](docs/operations/upgrading.md#artists-musicbrainz-ids-a-one-time-tag-re-read-2190).
+- A Koito with its login gate on can be read: add your **Koito API key**
+  beside the Koito URL on your Profile (create it in Koito under Settings →
+  API Keys). It is stored encrypted and sent with each read; the Profile
+  says when Koito refuses it. Trobar never takes a Koito password.
+- An **AcoustID user key** in Administration → Playlists, beside the
+  application key (which is now labelled **AcoustID application key**). From
+  1 January 2027 AcoustID refuses lookups that carry no user key: copy yours
+  from your API key page at acoustid.org. The Playlists section warns while
+  the application key is set without one.
+- Rule playlists can fill from your listening history instead of your
+  library's tags. In **New rule playlist…**, set **Fill from** to **My
+  listening history**, then pick:
+    - **Most played**: the tracks you played most in the last 30 days,
+      90 days, 6 months or year;
+    - **Forgotten favourites**: tracks you played before that period and not
+      once during it, most played first.
+
+  It reads the playlist owner's accounts from their Profile, whoever edits
+  the rule: Last.fm and ListenBrainz usernames, Maloja and Koito URLs.
+  Forgotten favourites reads Maloja and Koito for any span of time, and
+  ListenBrainz and Last.fm as their entries under Changed describe. Last.fm uses the owner's own API key, else the
+  admin's default. With several accounts, a track counts once, with its
+  higher count, and tracks not in the library are left out. With no account,
+  the dialog points to the Profile, and the playlist can't be saved until
+  there is one. The playlist fills when saved, then at most once a day with
+  the playlist sync. A service that doesn't answer leaves it as it was,
+  never empty. Nothing is written to any history service.
+  See [Listening history](docs/using/suggestions.md#reading-and-sending-listening-history).
+- Koito as a listening history source: each person can give their Koito's
+  URL on their Profile, under Scrobbler accounts. It is read without a key,
+  for history rules only. A Koito with its login gate on can't be read, and
+  the Profile says so. The URL follows the same address rules as the Maloja
+  URL.
+- Each published release now also publishes the server's Docker image,
+  `ghcr.io/missing-foss/trobar-server`, for linux/amd64 and linux/arm64,
+  tagged `X.Y.Z`, `X.Y` and `latest` (a pre-release gets its `X.Y.Z` tag
+  only). It is signed with cosign, keyless, and carries a build provenance
+  attestation. To verify a release's image:
+  `gh attestation verify oci://ghcr.io/missing-foss/trobar-server:X.Y.Z --repo missing-foss/trobar-server`,
+  or `cosign verify ghcr.io/missing-foss/trobar-server:X.Y.Z --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp '^https://github.com/missing-foss/trobar-server/\.github/workflows/release\.yml@refs/tags/v'`.
+  Building the image from source works as before.
+  See [Releases](docs/project/releases.md).
+- A page for households with iPhones: there is no Trobar app for iOS, and
+  what works instead, with Trobar mirroring its playlists to a server that
+  free iPhone apps read. See [iPhones](docs/clients/iphone.md).
+- Each release carries an **SBOM**, `trobar-server-X.Y.Z.cdx.json`
+  (CycloneDX JSON), and a `SHA256SUMS` listing it. The SBOM lists the
+  Python packages the server runs, with their versions and hashes, the
+  web libraries, fonts and icons shipped in its pages, and the Docker
+  image's base, by digest. See [Releases](docs/project/releases.md).
+
+### Changed
+
+- A device's card says in words how much music is already in its folder
+  besides Trobar's files, under the usage line, whether or not the device
+  has a size limit. Before, it was only a grey slice of the limit's bar,
+  with no text, and with no limit there was no bar at all.
+- Profile's Accounts tab is grouped into four sections that open and close
+  like Administration's: Sign-in, Streaming accounts, Scrobbler accounts and
+  Plays from my devices. A closed section's header still shows a summary and
+  any warning. Which sections are open is remembered for each person on the
+  server, so it follows them to another browser; until they first open or
+  close one, the sections with a warning are open.
+- A track tagged as disc 1 of a single-disc album is no longer named
+  `CD1-NN` on a device. Trobar now reads the album's disc total from the
+  tags (`DISCTOTAL`, or `1/2`), and disc 1 keeps `CD1-` only when there are
+  several discs; later discs keep their `CD2-`, `CD3-` prefix. A one-time
+  background job reads the total for files scanned before; until it reaches
+  a track, that track keeps its name. Files a device already holds keep
+  theirs. See [Upgrading](docs/operations/upgrading.md#disc-1-of-a-single-disc-album-loses-its-cd1--prefix-a-one-time-tag-re-read-2190).
+- A file whose fingerprint failed because of its content (too short, no audio
+  stream, data that can't be decoded) is no longer decoded again at every
+  fingerprint pass: it waits until the file changes, or until an admin's
+  **Full rescan**, which gives every such file one more try; the Health panel
+  keeps listing it. Any other failure (a file missing or unreadable at that
+  moment, a mount or network error, a timeout) is still tried again on the
+  next pass. A file that had already failed before this version is tried once
+  more, then classified.
+
+- A file that can't be fingerprinted is logged on one line with fpcalc's
+  own reason (*Empty fingerprint* for a track too short, *Could not open
+  the input file*, *Error reading from the audio source*), instead of a
+  traceback ending in *fpcalc exited with status 2*.
+- A device's **Replaces…** button now reads **Replaces a device…**
+  (**Remplace un appareil…** in French), so it no longer looks cut off.
+- A file a device held when it was paired, recognised by its folder and
+  file name, is now the person's own, as one recognised by its tags already
+  was: switching *Keep device content* off no longer deletes it, and it is
+  never listed as no longer on the server. A track Trobar delivered itself
+  stays Trobar's. Devices paired before this version aren't covered.
+- **Library** has one header line: the title and the library's counts
+  (artists, albums, tracks) on the left, **Rescan** and **Full rescan** on
+  the right with a scan's progress, result or error under them. The artist
+  column keeps its search field, now full width, with the sort under it.
+
+- Forgotten favourites works with ListenBrainz, alone or beside the other
+  sources. "Not once during the period" reads every ListenBrainz listen of
+  the period; "played before" is your all-time top 1,000 as ListenBrainz last
+  computed it. With ListenBrainz alone the choice used to be greyed out.
+- Forgotten favourites works with Last.fm too. "Played before" is Last.fm's
+  own chart of the tracks you played before the period, which Last.fm caps
+  at your 1,000 most played; "not once during the period" reads every
+  scrobble of the period, so a track played even once in it is never called
+  forgotten. Past about 200,000 scrobbles in the period, the dialog says so
+  and a saved playlist keeps its tracks.
+- Auto-fit ranks a device's albums by every listening history source its
+  owner has: Last.fm, ListenBrainz, Maloja, and plays kept from their
+  devices. It used to read Last.fm only. An album counts once, at its highest
+  count in any of them. When one of them doesn't answer, a refresh keeps
+  what the device has.
+- When Last.fm refuses an API key, Trobar says whose key it was instead of
+  "didn't answer". Since 1 December 2026, Last.fm answers a key only when
+  its owner has a Last.fm Pro subscription. The message names your own key
+  or this server's, and appears on the Last.fm dot, in Suggestions and Most
+  played, under an artist's similar artists, on a device's auto-fit, in the
+  rule-playlist dialog, and on your Profile when you connect Last.fm or send
+  plays to it. If your own key is refused and this server's still works,
+  Trobar uses this server's key, and your Profile says so. See
+  [Suggestions](docs/using/suggestions.md#lastfm-keys-need-lastfm-pro).
+- A track whose file leaves the music folder is no longer deleted from the
+  devices that hold it. The server tells them it is no longer on the server,
+  and the device keeps its copy until someone keeps it there for good or
+  deletes it. A device's app that doesn't know this yet simply keeps the
+  file. Unselecting a track still removes it, and Sync now no longer asks a
+  device to download a track whose file has left. A device holding such
+  tracks says so on the Devices page, and lists them when clicked.
+
+- The Playlists tab's Sort has a direction: an arrow beside it shows ascending
+  or descending, and a click reverses it. Each sort starts in its natural
+  direction (name A to Z, the others most first), playlists that tie stay in
+  name order, and the browser remembers the direction with the sort. The Name
+  option no longer says "(A–Z)".
+
+- Each person's Spotify refresh token is encrypted at rest, as Tidal's are since
+  2.18.0, with the same key. The ones already stored are encrypted at the first
+  start, and everyone stays linked. If the key is lost, each person connects
+  Spotify again on their Profile.
+  See [Upgrading](docs/operations/upgrading.md#spotify-refresh-tokens-are-encrypted-at-rest-2190).
+
+### Fixed
+
+- A device's storage usage, asked while another session deletes that
+  device, answers "Device not found" instead of a server error.
+- A device acknowledging a track with a malformed body (no track id, a
+  status other than downloaded or removed, a size that is not a number of
+  bytes) gets a 400 with a message instead of a server error.
+- Sending a basket on a large library answers at once. The server looked
+  through every track once for each artist or album on the device, and again
+  for each item sent, holding the database for 20 seconds or more on a
+  40,000-track library; background jobs that needed it in that time failed
+  with "database is locked". An index on the album artist makes those
+  lookups direct, and a send now updates each device once.
+- A device's card says when it last synced even when that sync had nothing
+  to download. It used to keep the time of the last sync that changed a
+  track.
+- On a device's card, the suggestion to write playlists for a Hidizs player
+  sits on its own row, under the card's name and buttons and as wide as the
+  card, instead of squeezed in beside the buttons.
+- French puts a non-breaking space before every colon, so a narrow screen
+  never wraps a colon onto a line of its own (*format : celles*), and two
+  labels that had no space now have one (*Limite (Go) :*).
+- Switching a device's format (Originals to MP3, say) gives it the new files
+  again. Since the held-files report, the desktop app's report of the old
+  files made the server take each one for the track it replaces, and keep it
+  as the person's own: the device never got the new files, and the old ones
+  were never offered for deletion. A file Trobar delivered to the device
+  itself is no longer taken for a track. This doesn't repair a device that
+  already went through a switch since then.
+
+- A Subsonic mirror's description, "N of M present", counts the songs the
+  copy really holds. Navidrome drops songs it doesn't know and says how many
+  it kept; the description counted the songs sent instead.
+
+- A Last.fm API key whose owner has no Last.fm Pro is now said to be
+  refused, as Trobar already does for an invalid or suspended key: the
+  Profile and the pages that read Last.fm name whose key it is, and a
+  person's own key falls back to the server's. Since 1 December Last.fm
+  answers such a key with an error Trobar didn't know yet, so the key was
+  never said to be refused and nothing fell back.
+
+- When AcoustID refuses the keys (a missing user key from 1 January 2027, or
+  a wrong application or user key), tracks are no longer recorded as looked
+  up with no match. The fingerprint job stops, fails with the reason in the
+  job list, and the tracks are looked up after the next scan once the key is
+  fixed.
+- With ListenBrainz, Most played, Suggestions, history-rule playlists and
+  auto-fit count exactly the period they name: the last 7 days, month,
+  3 months, 6 months or year, read from your listens. They used to show
+  ListenBrainz's calendar periods instead, so "last 6 months" could be January
+  to June, and "last year" the previous calendar year.
+- Suggestions, the most-played chart and auto-fit read a Last.fm account
+  with a single top album, or a single recent track, in the period they ask
+  about. Last.fm sends a lone result as an object rather than a list of one,
+  and reading it used to fail.
+- A compilation shows once, under its album artist (usually Various Artists),
+  in Suggestions, in the Recently added and Recently released widgets, and in
+  the most-played and recently played albums of a device play history. These
+  used to list it once per performer; the Library has grouped by album
+  artist since 2.17.0. Adding it from there selects the whole album, and once every device
+  has it, it is no longer suggested. An album with no album artist is listed
+  under its track artist, as before.
+- A track a sync left out, for lack of room for example, stays to be
+  downloaded. The server could take it as delivered once the desktop or
+  Android app had sent back its fingerprints, and the next sync then asked about
+  it as a missing file. This doesn't repair a track already recorded that
+  way: when the app asks about it, choose to download it again.
+
 ## [2.18.0]
 
 ### Added

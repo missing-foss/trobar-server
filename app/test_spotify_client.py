@@ -63,6 +63,32 @@ class RefreshAccessTokenTests(unittest.TestCase):
             with self.assertRaises(spotify_client.SpotifyAuthError):
                 spotify_client.refresh_access_token("cid", "csec", "bad-token")
 
+    def test_invalid_grant_is_the_members_token(self):
+        with mock.patch("requests.post", return_value=_resp(status_code=400, json_body={"error": "invalid_grant"})):
+            with self.assertRaises(spotify_client.SpotifyAuthError):
+                spotify_client.refresh_access_token("cid", "csec", "bad-token")
+
+    def test_invalid_client_is_the_apps_credentials_not_the_token(self):
+        with mock.patch("requests.post", return_value=_resp(
+                status_code=400, json_body={"error": "invalid_client", "error_description": "Invalid client secret"})):
+            with self.assertRaises(spotify_client.SpotifyAppAuthError):
+                spotify_client.refresh_access_token("wrong", "secret", "rt1")
+
+    def test_a_401_is_the_apps_credentials(self):
+        # RFC 6749 5.2: a failed client authentication may answer 401.
+        for body in ({"error": "invalid_client"}, {}):
+            with self.subTest(body=body), mock.patch("requests.post", return_value=_resp(status_code=401,
+                                                                                          json_body=body)):
+                with self.assertRaises(spotify_client.SpotifyAppAuthError):
+                    spotify_client.refresh_access_token("cid", "csec", "rt1")
+
+    def test_an_error_answer_that_is_not_json_is_the_token(self):
+        resp = _resp(status_code=400)
+        resp.json.side_effect = ValueError("not json")
+        with mock.patch("requests.post", return_value=resp):
+            with self.assertRaises(spotify_client.SpotifyAuthError):
+                spotify_client.refresh_access_token("cid", "csec", "rt1")
+
     def test_connection_failure_raises_transient_not_auth(self):
         with mock.patch("requests.post", side_effect=requests.ConnectionError()):
             with self.assertRaises(spotify_client.SpotifyTransientError):
@@ -110,7 +136,7 @@ class ListPlaylistsTests(unittest.TestCase):
             result = spotify_client.list_playlists("at1")
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["playlists"],
-                         [{"id": "p1", "title": "Road Trip"}, {"id": "p2", "title": "Chill"}])
+                         [{"id": "p1", "title": "Road Trip", "owner": None}, {"id": "p2", "title": "Chill", "owner": None}])
         self.assertIn("/me/playlists", get.call_args[0][0])
         self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer at1")
 
@@ -131,7 +157,7 @@ class ListPlaylistsTests(unittest.TestCase):
                 "next": None}
         with mock.patch("requests.get", return_value=_resp(json_body=page)):
             result = spotify_client.list_playlists("at1")
-        self.assertEqual(result["playlists"], [{"id": "p1", "title": "Keep"}])
+        self.assertEqual(result["playlists"], [{"id": "p1", "title": "Keep", "owner": None}])
 
     def test_request_failure_is_a_clean_error(self):
         with mock.patch("time.sleep"), \
@@ -226,6 +252,43 @@ class RetryAndTruncationTests(unittest.TestCase):
                 mock.patch("requests.get", side_effect=[r429, _resp(json_body=page)]):
             spotify_client.list_playlists("at1")
         sleep.assert_called_once_with(5.0)
+
+    def test_a_spent_quota_is_not_retried(self):
+        quota = _resp(status_code=429, json_body={"reason": "QUOTA_EXCEEDED"},
+                      headers={"Retry-After": "5"})
+        with mock.patch("time.sleep") as sleep, \
+                mock.patch("requests.get", return_value=quota) as get:
+            result = spotify_client.list_playlists("at1")
+        self.assertEqual(result, {"status": "error", "reason": "quota_exceeded"})
+        self.assertEqual(get.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_a_spent_quota_inside_the_error_object_is_seen_too(self):
+        quota = _resp(status_code=429, json_body={
+            "error": {"status": 429, "message": "Quota exceeded", "reason": "QUOTA_EXCEEDED"}})
+        with mock.patch("time.sleep"), \
+                mock.patch("requests.get", return_value=quota) as get:
+            result = spotify_client.get_playlist_tracks(
+                "PL", source_playlist_id="pl1", access_token="at1")
+        self.assertEqual(result, {"status": "error", "reason": "quota_exceeded"})
+        self.assertEqual(get.call_count, 1)
+
+    def test_another_429_or_a_5xx_is_still_retried(self):
+        other = _resp(status_code=429, json_body={"error": {"status": 429, "reason": "SLOW_DOWN"}})
+        not_json = _resp(status_code=429)
+        not_json.json.side_effect = ValueError("not JSON")
+        # Only a 429 can say the quota is spent: a 5xx carrying the same body
+        # is retried like any 5xx.
+        server_error = _resp(status_code=503, json_body={"reason": "QUOTA_EXCEEDED"})
+        listed = _resp(json_body={"items": [], "next": None})
+        for first in (other, not_json, server_error):
+            with self.subTest(status=first.status_code, body=first.json.side_effect or first.json.return_value), \
+                    mock.patch("time.sleep") as sleep, \
+                    mock.patch("requests.get", side_effect=[first, listed]) as get:
+                result = spotify_client.list_playlists("at1")
+            self.assertEqual(result, {"status": "ok", "playlists": []})
+            self.assertEqual(get.call_count, 2)
+            sleep.assert_called_once()
 
     def test_non_retryable_4xx_is_not_retried(self):
         with mock.patch("time.sleep"), \

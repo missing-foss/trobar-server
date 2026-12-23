@@ -21,7 +21,9 @@ import re
 import secrets
 import sqlite3
 
+import player_profiles
 import transcode
+from matching import normalize
 from basket_store import remap_device_in_last_destinations
 from db import _new_id
 from selection_store import _DEVICE_PLAYLIST_IDS_SQL, recompute_device_state
@@ -120,25 +122,30 @@ def redeem_enrollment_grant(conn: sqlite3.Connection, code: str, name: str,
 
 
 def sync_status(conn: sqlite3.Connection, device_id: int) -> dict:
-    """Cheap, trustworthy sync status for a device, derived straight from
-    device_track_state — for the devices list (trobar-server#229).
-    Deliberately not based on devices.last_seen_at: that column bumps on
-    *every* authenticated device call (a plain "any changes?" check that
-    finds none included), so it can't tell "just finished syncing" from
-    "asked and there was nothing to do". 'pending' rows are still queued;
-    anything else (downloaded/removed/excluded) has already been acted on,
-    so the most recent such row's updated_at is the real last-synced time.
-    last_synced_at is None if the device has never had anything to sync."""
+    """Sync status for a device's card.
+
+    pending_count: the device's tracks still queued for download.
+
+    last_synced_at: the last time the device itself confirmed something,
+    the later of its last applied ack of a copy or a deletion
+    (devices.last_ack_at) and its last report that a sync finished
+    (devices.last_sync_completed_at); None if neither is known. Never the
+    track rows' own times: the server changes those too, marking tracks
+    to remove the moment a selection changes, before the device has done
+    anything. Nor devices.last_seen_at,
+    which moves on every authenticated call, a check that finds nothing
+    to do included. Both are datetime('now') text, so the later one is
+    the larger string."""
     row = conn.execute(
-        "SELECT "
-        "SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count, "
-        "MAX(CASE WHEN status != 'pending' THEN updated_at END) AS last_synced_at "
-        "FROM device_track_state WHERE device_id = ?",
+        "SELECT COUNT(*) AS pending_count FROM device_track_state WHERE device_id = ? AND status = 'pending'",
         (device_id,),
     ).fetchone()
+    device = conn.execute(
+        "SELECT last_ack_at, last_sync_completed_at FROM devices WHERE id = ?", (device_id,)).fetchone()
+    times = [t for t in (device["last_ack_at"], device["last_sync_completed_at"]) if t] if device else []
     return {
-        "pending_count": row["pending_count"] or 0,
-        "last_synced_at": row["last_synced_at"],
+        "pending_count": row["pending_count"],
+        "last_synced_at": max(times) if times else None,
     }
 
 
@@ -191,8 +198,8 @@ def transfer_device(conn: sqlite3.Connection, old_device_id: int, new_device_id:
     see _require_device_access at both call sites) and for ensuring
     old_device_id != new_device_id."""
     old = conn.execute(
-        "SELECT name, transcode_format, max_size_bytes, autofit_percent, artist_images, source_of_truth, play_playlist_id "
-        "FROM devices WHERE id = ?", (old_device_id,)
+        "SELECT name, transcode_format, max_size_bytes, autofit_percent, artist_images, source_of_truth, "
+        "play_playlist_id, player_profile FROM devices WHERE id = ?", (old_device_id,)
     ).fetchone()
     new_prev_transcode = conn.execute(
         "SELECT transcode_format FROM devices WHERE id = ?", (new_device_id,)
@@ -200,9 +207,10 @@ def transfer_device(conn: sqlite3.Connection, old_device_id: int, new_device_id:
 
     conn.execute(
         "UPDATE devices SET transcode_format=?, max_size_bytes=?, autofit_percent=?, "
-        "artist_images=?, source_of_truth=?, play_playlist_id=? WHERE id=?",
+        "artist_images=?, source_of_truth=?, play_playlist_id=?, player_profile=? WHERE id=?",
         (old["transcode_format"], old["max_size_bytes"], old["autofit_percent"],
-         old["artist_images"], old["source_of_truth"], old["play_playlist_id"], new_device_id),
+         old["artist_images"], old["source_of_truth"], old["play_playlist_id"],
+         old["player_profile"], new_device_id),
     )
     # The old device's Home widget set comes too, unless the new one already
     # has one of its own: that is a choice made on the new device.
@@ -232,8 +240,8 @@ def transfer_device(conn: sqlite3.Connection, old_device_id: int, new_device_id:
                   else "CASE WHEN status='downloaded' THEN NULL ELSE bytes_on_device END")
     conn.execute(
         f"INSERT OR REPLACE INTO device_track_state "
-        f"(device_id, track_id, status, updated_at, bytes_on_device, delivered_path) "
-        f"SELECT ?, track_id, {status_expr}, updated_at, {bytes_expr}, delivered_path "
+        f"(device_id, track_id, status, updated_at, bytes_on_device, delivered_path, own_file) "
+        f"SELECT ?, track_id, {status_expr}, updated_at, {bytes_expr}, delivered_path, own_file "
         f"FROM device_track_state WHERE device_id = ?",
         (new_device_id, old_device_id),
     )
@@ -288,7 +296,51 @@ def device_playlist_ids(conn: sqlite3.Connection, device_id: int) -> set[int]:
     return {r[0] for r in conn.execute(_DEVICE_PLAYLIST_IDS_SQL, (device_id,))}
 
 
-def record_device_manifest(conn: sqlite3.Connection, device_id: int, paths: list) -> dict:
+# How far a file's duration may be from the library track's for a match by
+# tags: tags agree across encodings, lengths differ by a frame or two.
+TAG_MATCH_DURATION_S = 2.0
+
+
+def _match_by_tags(conn: sqlite3.Connection, entries: list[dict], taken: set[int],
+                   only: set[int] | None = None) -> dict[str, int]:
+    """For files whose path matched nothing: the library track each one is,
+    by its tags. A match needs the same normalised artist (the track's
+    artist or album artist), album and title, and a duration within
+    TAG_MATCH_DURATION_S of the track's. A file with no duration, a
+    track with none, or tags that fit more than one track give no match:
+    a wrong match would let the server count a song as on the device when
+    it isn't. A track already matched (`taken`) or claimed by an earlier
+    file is not matched again. With `only`, a file matches only a track in
+    it (the rest of the library still counts towards "fits more than one
+    track"). Returns {path: track_id}."""
+    wanted: dict[tuple[str, str, str], list[dict]] = {}
+    for e in entries:
+        key = (normalize(e["artist"]), normalize(e["album"]), normalize(e["title"]))
+        if all(key) and e.get("duration") is not None:
+            wanted.setdefault(key, []).append(e)
+    if not wanted:
+        return {}
+    by_key: dict[tuple, list] = {}
+    for row in conn.execute(
+            "SELECT id, artist, album_artist, album, title, duration FROM tracks WHERE deleted_at IS NULL"):
+        album, title = normalize(row["album"] or ""), normalize(row["title"] or "")
+        for artist in {normalize(row["artist"] or ""), normalize(row["album_artist"] or "")}:
+            if (artist, album, title) in wanted:
+                by_key.setdefault((artist, album, title), []).append(row)
+    out: dict[str, int] = {}
+    for key, files in wanted.items():
+        for e in files:
+            fits = [r for r in by_key.get(key, [])
+                    if r["id"] not in taken and r["duration"] is not None
+                    and abs(r["duration"] - e["duration"]) <= TAG_MATCH_DURATION_S]
+            if len({r["id"] for r in fits}) == 1 and (only is None or fits[0]["id"] in only):
+                out[e["path"]] = fits[0]["id"]
+                taken.add(fits[0]["id"])
+    return out
+
+
+def record_device_manifest(conn: sqlite3.Connection, device_id: int, paths: list,
+                           tagged: list[dict] | None = None) -> dict:
     """#63 recovery path: a re-paired device uploads the relative paths it
     already holds; match them against the (non-deleted) library and mark the
     matched tracks 'downloaded' so they aren't re-fetched after a server-DB
@@ -317,21 +369,98 @@ def record_device_manifest(conn: sqlite3.Connection, device_id: int, paths: list
     # delivered_path, so a later deletion names it.
     matched: list[tuple[int, str]] = [
         (by_device_path[p], p) for p in seen_paths if p in by_device_path]
+    # A file whose path matched nothing can still be a library track the
+    # person copied by hand under their own layout: matched by its tags
+    # (`tagged`, [{path, artist, album, title, duration}]), it counts as on
+    # the device at its own path, so it isn't downloaded again. The path
+    # stays the file's: a delivered track is always named by delivered_path.
+    # Nor a track the device already holds elsewhere: its delivered_path
+    # names that file, and moving it would point a deletion at this one.
+    taken = {track_id for track_id, _path in matched} | {r["track_id"] for r in conn.execute(
+        "SELECT track_id FROM device_track_state WHERE device_id = ? AND status = 'downloaded'", (device_id,))}
+    unmatched_set = {p for p in seen_paths if p not in by_device_path}
+    by_tags = _match_by_tags(conn, [e for e in tagged or [] if e["path"] in unmatched_set], taken)
+    matched += [(track_id, path) for path, track_id in by_tags.items()]
     matched_track_ids = [track_id for track_id, _path in matched]
+    # Every file the manifest matches, by its path or its tags, is the
+    # person's own (own_file): it was on the device before this pairing, and
+    # a path where Trobar would put a track doesn't say Trobar put it there.
+    # It is never named in a deletion, whatever the device's source of truth
+    # later is. A track Trobar has delivered to this device (its row names a
+    # delivered file or is downloaded, and isn't the person's) stays Trobar's: a manifest sent
+    # again, or after a lost ack, doesn't make it the person's.
     for track_id, path in matched:
         conn.execute(
-            "INSERT INTO device_track_state (device_id, track_id, status, delivered_path) "
-            "VALUES (?, ?, 'downloaded', ?) "
+            "INSERT INTO device_track_state (device_id, track_id, status, delivered_path, own_file) "
+            "VALUES (?, ?, 'downloaded', ?, 1) "
             "ON CONFLICT(device_id, track_id) DO UPDATE SET "
-            "status='downloaded', delivered_path=excluded.delivered_path, updated_at=datetime('now')",
+            "own_file=CASE WHEN device_track_state.own_file = 0 AND (device_track_state.delivered_path "
+            "IS NOT NULL OR device_track_state.status = 'downloaded') THEN 0 ELSE 1 END, "
+            "status='downloaded', delivered_path=excluded.delivered_path, "
+            "updated_at=datetime('now')",
             (device_id, track_id, path),
         )
     # #161: persist the unmatched device paths as reviewable "device extras",
     # not just a count — so the owner can see WHAT they are and adopt them.
-    unmatched_paths = [p for p in seen_paths if p not in by_device_path]
+    unmatched_paths = [p for p in seen_paths if p not in by_device_path and p not in by_tags]
     _record_device_unknown_tracks(conn, device_id, unmatched_paths)
     conn.commit()
-    return {"matched": len(matched_track_ids), "unmatched": len(unmatched_paths)}
+    result = {"matched": len(matched_track_ids), "unmatched": len(unmatched_paths)}
+    if tagged:
+        result["by_tags"] = len(by_tags)
+    return result
+
+
+def record_held_wanted(conn: sqlite3.Connection, device_id: int, paths: list,
+                       tagged: list[dict]) -> dict:
+    """Files a device holds that Trobar didn't put there, reported before it
+    downloads: one that is a track the device is about to download (status
+    'pending'), by its path or by its tags (_match_by_tags), becomes
+    'downloaded' at its own path, so the track isn't downloaded a second
+    time beside it.
+
+    Unlike record_device_manifest, this matches nothing else: a track the
+    device doesn't want stays as it is, so a device whose source of truth is
+    the server isn't told to delete a file it was never sent. It leaves the
+    device's unknown tracks and source of truth alone too. Tags must fit one
+    library track the device doesn't already hold: a twin it holds (same
+    tags and length, `downloaded`) is accounted for, so the one left, if
+    wanted, is matched. Every file it
+    matches is the person's own (own_file), so it is never named in a
+    deletion. Returns {"matched": n, "paths": [the files matched]}."""
+    wanted = {r["track_id"] for r in conn.execute(
+        "SELECT dts.track_id FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
+        "WHERE dts.device_id = ? AND dts.status = 'pending' AND t.deleted_at IS NULL", (device_id,))}
+    if not wanted:
+        return {"matched": 0, "paths": []}
+    index = device_path_index(conn, device_id)
+    taken = {r["track_id"] for r in conn.execute(
+        "SELECT track_id FROM device_track_state WHERE device_id = ? AND status = 'downloaded'", (device_id,))}
+    # A file Trobar itself delivered to this device is its own old copy, not
+    # the person's: after a format switch the track is pending under a new
+    # name, and its old file (still its delivered_path) must not be taken
+    # for it, or the device would never get the new file. A file matched
+    # here before (own_file) is the person's, and still counts after a switch.
+    delivered = {r["delivered_path"] for r in conn.execute(
+        "SELECT delivered_path FROM device_track_state WHERE device_id = ? AND delivered_path IS NOT NULL "
+        "AND own_file = 0", (device_id,))}
+    paths = [p for p in paths if isinstance(p, str) and p not in delivered]
+    matched: dict[str, int] = {}
+    for path in dict.fromkeys(paths):
+        row = index.get(path)
+        if row is not None and row["id"] in wanted and row["id"] not in taken:
+            matched[path] = row["id"]
+            taken.add(row["id"])
+    listed = set(paths)
+    rest = [e for e in tagged if e["path"] not in matched and e["path"] in listed]
+    matched.update(_match_by_tags(conn, rest, taken, only=wanted))
+    for path, track_id in matched.items():
+        conn.execute(
+            "UPDATE device_track_state SET status = 'downloaded', delivered_path = ?, own_file = 1, "
+            "updated_at = datetime('now') WHERE device_id = ? AND track_id = ?",
+            (path, device_id, track_id))
+    conn.commit()
+    return {"matched": len(matched), "paths": sorted(matched)}
 
 
 def device_path_index(conn: sqlite3.Connection, device_id: int) -> dict[str, sqlite3.Row]:
@@ -341,18 +470,31 @@ def device_path_index(conn: sqlite3.Connection, device_id: int) -> dict[str, sql
     Rows carry id, artist, album_artist, album, title, track_no, disc_no,
     relative_path, lossless.
 
-    Each track is there under its legacy_device_path() too: a device's files
-    from before the album-artist layout keep their names, and a manifest or
-    a card playlist names them so. Where a legacy name is also another
-    track's current name, the current one wins."""
+    Each track is there under its legacy_device_path() and cd1_device_path()
+    too: a device's files from before the album-artist layout, or from
+    before disc 1 lost its prefix, keep their names, and a manifest or a
+    card playlist names them so. Where an older name is also another
+    track's current name, the current one wins.
+
+    A track in a lossy format transcoded since (_LOSSY_TRANSCODED_EXTS: an
+    Opus file a device set to MP3 was sent as .opus before) is there under
+    its untranscoded names as well, below every other name: such a device
+    still holds those files."""
     fmt_row = conn.execute(
         "SELECT transcode_format FROM devices WHERE id = ?", (device_id,)).fetchone()
     fmt = fmt_row["transcode_format"] if fmt_row is not None else None
     rows = conn.execute(
-        "SELECT id, artist, album_artist, album, title, track_no, disc_no, relative_path, lossless "
+        "SELECT id, artist, album_artist, album, title, track_no, disc_no, disc_total, relative_path, lossless "
         "FROM tracks WHERE deleted_at IS NULL"
     ).fetchall()
-    index = {legacy_device_path(row, fmt): row for row in rows}
+    index = {}
+    for row in rows:
+        if _source_ext(row["relative_path"]).lower() in _LOSSY_TRANSCODED_EXTS:
+            index[legacy_device_path(row, None)] = row
+            index[cd1_device_path(row, None)] = row
+            index[device_path(row, None)] = row
+    index.update({legacy_device_path(row, fmt): row for row in rows})
+    index.update({cd1_device_path(row, fmt): row for row in rows})
     index.update({device_path(row, fmt): row for row in rows})
     return index
 
@@ -397,9 +539,13 @@ def add_device_unknown_tracks(conn: sqlite3.Connection, device_id: int, paths: l
 
 
 def device_playlist_filenames(conn: sqlite3.Connection, device_id: int) -> set[str]:
-    """The playlist files Trobar itself writes to this device's sync root."""
-    fmt = conn.execute("SELECT transcode_format FROM devices WHERE id = ?", (device_id,)).fetchone()
-    return {p["filename"] for p in _device_playlists(conn, device_id, fmt["transcode_format"] if fmt else None)}
+    """The playlist files Trobar itself writes to this device's sync root,
+    in either format: which one a client got depends on what it said it
+    writes, so both are Trobar's."""
+    row = conn.execute("SELECT transcode_format FROM devices WHERE id = ?", (device_id,)).fetchone()
+    fmt = row["transcode_format"] if row else None
+    return ({p["filename"] for p in _device_playlists(conn, device_id, fmt)}
+            | {p["filename"] for p in _device_playlists(conn, device_id, fmt, player_profiles.WRITABLE_ALL)})
 
 
 def _parse_device_path(path: str) -> tuple[str | None, str | None, str | None]:
@@ -465,6 +611,30 @@ def list_device_unknown_tracks(conn: sqlite3.Connection, device_id: int) -> list
     return [{**dict(r), "adopted": bool(r["adopted"])} for r in rows]
 
 
+def gone_track_count(conn: sqlite3.Connection, device_id: int) -> int:
+    """How many tracks this device holds whose files left the library."""
+    return conn.execute(
+        "SELECT COUNT(*) FROM device_track_state WHERE device_id = ? AND status = 'gone'",
+        (device_id,),
+    ).fetchone()[0]
+
+
+def list_device_gone_tracks(conn: sqlite3.Connection, device_id: int) -> list:
+    """The tracks this device holds whose files left the library, named as
+    they are on the device (the names `gone` gives it), for the web's
+    read-only list. The device decides what becomes of them."""
+    fmt = conn.execute("SELECT transcode_format FROM devices WHERE id = ?", (device_id,)).fetchone()[0]
+    rows = conn.execute(
+        "SELECT t.id, t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, t.disc_total, "
+        "t.relative_path, t.lossless, dts.status, dts.delivered_path "
+        "FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
+        "WHERE dts.device_id = ? AND dts.status = 'gone'",
+        (device_id,),
+    ).fetchall()
+    return sorted(({"track_id": r["id"], "path": on_device_path(r, fmt)} for r in rows),
+                  key=lambda r: (r["path"].casefold(), r["track_id"]))
+
+
 def set_device_unknown_adopted(conn: sqlite3.Connection, device_id: int,
                                paths: list, adopted: bool) -> int:
     """#161: mark the given device paths adopted (acknowledged as device-owned
@@ -490,12 +660,13 @@ M3U_MARKER = "# Generated by Trobar"
 
 
 def _device_playlists(conn: sqlite3.Connection, device_id: int,
-                      transcode_format: str | None) -> list[dict]:
-    return [p for _, p in _device_playlists_by_id(conn, device_id, transcode_format)]
+                      transcode_format: str | None, writable: frozenset[str] = frozenset()) -> list[dict]:
+    return [p for _, p in _device_playlists_by_id(conn, device_id, transcode_format, writable)]
 
 
 def _device_playlists_by_id(conn: sqlite3.Connection, device_id: int,
-                            transcode_format: str | None) -> list[tuple[int, dict]]:
+                            transcode_format: str | None,
+                            writable: frozenset[str] = frozenset()) -> list[tuple[int, dict]]:
     """one.m3u8 per playlist selection assigned to this device, each with
     its playlist id:
     same name, playlist order, only tracks that are (or will be after this
@@ -504,6 +675,14 @@ def _device_playlists_by_id(conn: sqlite3.Connection, device_id: int,
     are omitted, which also stale-deletes their file client-side."""
     out: list[tuple[int, dict]] = []
     used_names: set[str] = set()
+    # A player profile's format goes only to a client that says it writes
+    # it (`writable`): an older client keys on the marker line the profile's
+    # format doesn't carry, so it would keep the first version of each file
+    # as the person's own and never remove it. Every other client gets the
+    # standard format, whatever the device's setting.
+    stored = conn.execute("SELECT player_profile FROM devices WHERE id = ?", (device_id,)).fetchone()
+    key = stored["player_profile"] if stored else None
+    profile = player_profiles.profile_for(key) if key in writable else None
     playlists = conn.execute(
         "SELECT DISTINCT p.id, p.title FROM selections s "
         "JOIN selection_devices sd ON sd.selection_id = s.id "
@@ -513,7 +692,7 @@ def _device_playlists_by_id(conn: sqlite3.Connection, device_id: int,
     ).fetchall()
     for pl in playlists:
         entries = conn.execute(
-            "SELECT t.id, t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, "
+            "SELECT t.id, t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, t.disc_total, "
             "t.relative_path, t.lossless, t.duration, dts.status, dts.delivered_path "
             "FROM playlist_tracks pt "
             "JOIN tracks t ON t.id = pt.matched_track_id "
@@ -525,17 +704,27 @@ def _device_playlists_by_id(conn: sqlite3.Connection, device_id: int,
         ).fetchall()
         if not entries:
             continue
-        lines = ["#EXTM3U", M3U_MARKER, f"#PLAYLIST:{pl['title']}"]
-        for row in entries:
-            duration = int(row["duration"]) if row["duration"] else -1
-            lines.append(f"#EXTINF:{duration},{row['artist']} - {row['title']}")
-            lines.append(on_device_path(row, transcode_format))
-        filename = f"{fs_segment(pl['title'])}.m3u8"
-        if filename in used_names:  # two titles sanitising to the same name
-            filename = f"{fs_segment(pl['title'])} ({pl['id']}).m3u8"
+        segment = fs_segment(pl["title"])
+        if profile is not None:
+            # The player's own format carries no marker: the clients keep
+            # their own record of the files Trobar wrote.
+            filename = player_profiles.playlist_file(profile, segment)
+            if filename in used_names:  # two titles sanitising to the same name
+                filename = player_profiles.playlist_file(profile, f"{segment} ({pl['id']})")
+            content = player_profiles.playlist_content(
+                profile, [on_device_path(row, transcode_format) for row in entries])
+        else:
+            lines = ["#EXTM3U", M3U_MARKER, f"#PLAYLIST:{pl['title']}"]
+            for row in entries:
+                duration = int(row["duration"]) if row["duration"] else -1
+                lines.append(f"#EXTINF:{duration},{row['artist']} - {row['title']}")
+                lines.append(on_device_path(row, transcode_format))
+            filename = f"{segment}.m3u8"
+            if filename in used_names:  # two titles sanitising to the same name
+                filename = f"{segment} ({pl['id']}).m3u8"
+            content = "\n".join(lines) + "\n"
         used_names.add(filename)
-        out.append((pl["id"], {"name": pl["title"], "filename": filename,
-                               "content": "\n".join(lines) + "\n"}))
+        out.append((pl["id"], {"name": pl["title"], "filename": filename, "content": content}))
     return out
 
 
@@ -585,7 +774,8 @@ def cover_albums(conn: sqlite3.Connection, device_id: int) -> list[dict]:
             for key in order[:COVER_ALBUMS_MAX]]
 
 
-def get_changes(conn: sqlite3.Connection, device_id: int) -> dict:
+def get_changes(conn: sqlite3.Connection, device_id: int,
+                writable_profiles: frozenset[str] = frozenset()) -> dict:
     # on a device with transcode_format set, every expected
     # on-device path below carries the target extension for lossless
     # sources — the missing-file spot check, deletes and dedup all key off
@@ -595,17 +785,28 @@ def get_changes(conn: sqlite3.Connection, device_id: int) -> dict:
         "SELECT transcode_format, play_playlist_id FROM devices WHERE id = ?", (device_id,)
     ).fetchone()
     fmt = device["transcode_format"]
-    to_download = [
-        {"track_id": row["id"], "relative_path": device_path(row, fmt), "size": row["size"],
-         "transcode": wants_transcode(row, fmt)}
-        for row in conn.execute(
-            "SELECT t.id, t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, "
-            "t.relative_path, t.lossless, t.size "
-            "FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
-            "WHERE dts.device_id = ? AND dts.status = 'pending'",
-            (device_id,),
-        )
-    ]
+    # A pending track the device already holds under another name (a format
+    # switch, or Opus now sent as MP3) names that file as `replaces`: once the
+    # new file is written, the old one is no longer Trobar's, and the client
+    # offers it for deletion, never deleting it unasked. The ack of the new
+    # file records its name, so `replaces` is gone from the next answer.
+    to_download = []
+    for row in conn.execute(
+        "SELECT t.id, t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, t.disc_total, "
+        "t.relative_path, t.lossless, t.size, dts.delivered_path "
+        "FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
+        "WHERE dts.device_id = ? AND dts.status = 'pending'",
+        (device_id,),
+    ):
+        item = {"track_id": row["id"], "relative_path": device_path(row, fmt), "size": row["size"],
+                "transcode": wants_transcode(row, fmt)}
+        # Compared without case: on a card's FAT storage a name that differs
+        # only by case (a retag that changed a title's case, then the track
+        # queued again) is the very file the client is about to write, and
+        # offering it for deletion would offer the new copy.
+        if row["delivered_path"] and row["delivered_path"].casefold() != item["relative_path"].casefold():
+            item["replaces"] = row["delivered_path"]
+        to_download.append(item)
     # A deletion names the file as it was delivered, when that's recorded:
     # after a format change, a retag or the album-artist layout the computed
     # name is a file the device never received. A removed row without one
@@ -614,7 +815,7 @@ def get_changes(conn: sqlite3.Connection, device_id: int) -> dict:
     to_delete = [
         {"track_id": row["id"], "relative_path": row["delivered_path"] or legacy_device_path(row, fmt)}
         for row in conn.execute(
-            "SELECT t.id, t.artist, t.album, t.title, t.track_no, t.disc_no, t.relative_path, t.lossless, "
+            "SELECT t.id, t.artist, t.album, t.title, t.track_no, t.disc_no, t.disc_total, t.relative_path, t.lossless, "
             "dts.delivered_path "
             "FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
             "WHERE dts.device_id = ? AND dts.status = 'removed'",
@@ -624,23 +825,31 @@ def get_changes(conn: sqlite3.Connection, device_id: int) -> dict:
     # Everything the server currently believes is already on-device. Not
     # acted on here — the client uses this purely to spot-check that each
     # file still actually exists locally before trusting this
-    # bookkeeping, since nothing else here ever verifies that.
-    downloaded = [
-        {"track_id": row["id"], "relative_path": on_device_path(row, fmt), "size": row["size"]}
-        for row in conn.execute(
-            "SELECT t.id, t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, "
-            "t.relative_path, t.lossless, t.size, dts.status, dts.delivered_path "
-            "FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
-            "WHERE dts.device_id = ? AND dts.status = 'downloaded'",
-            (device_id,),
-        )
-    ]
-    playlists = _device_playlists_by_id(conn, device_id, fmt)
+    # bookkeeping, since nothing else here ever verifies that. A 'gone' track
+    # (its file left the library while the device holds it) is listed here
+    # too, so a client that doesn't know `gone` keeps the file and doesn't
+    # take it for a stray one; `gone` names it for those that do.
+    held = conn.execute(
+        "SELECT t.id, t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, t.disc_total, "
+        "t.relative_path, t.lossless, t.size, dts.status, dts.delivered_path "
+        "FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
+        "WHERE dts.device_id = ? AND dts.status IN ('downloaded', 'gone')",
+        (device_id,),
+    ).fetchall()
+    # `album` and `album_artist` name the album as the library does: a
+    # folder name can't (a « : » in a title is a « - » on the device). The
+    # artist is the track's own when it has no album artist, as for its folder.
+    downloaded = [{"track_id": row["id"], "relative_path": on_device_path(row, fmt), "size": row["size"],
+                   "album": row["album"], "album_artist": row["album_artist"] or row["artist"]}
+                  for row in held]
+    gone = [{"track_id": row["id"], "relative_path": on_device_path(row, fmt)}
+            for row in held if row["status"] == "gone"]
+    playlists = _device_playlists_by_id(conn, device_id, fmt, writable_profiles)
     # The Play choice as the filename of one of `playlists`, or None for
     # Everything: also None when that playlist has no file on this device
     # (none of its tracks are here), since there is nothing to play.
     play_playlist = next((p["filename"] for pid, p in playlists if pid == device["play_playlist_id"]), None)
-    return {"to_download": to_download, "to_delete": to_delete, "downloaded": downloaded,
+    return {"to_download": to_download, "to_delete": to_delete, "downloaded": downloaded, "gone": gone,
             "playlists": [p for _, p in playlists], "play_playlist": play_playlist,
             # The format the flags/names above were computed with — clients
             # must transcode to exactly this, not to a device-info value
@@ -665,7 +874,7 @@ def ack(conn: sqlite3.Connection, device_id: int, track_id: int, status: str,
         # to tracks.size. delivered_path is the file it landed as, so a later
         # deletion names that file even after a format change or a retag.
         row = conn.execute(
-            "SELECT t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, t.relative_path, "
+            "SELECT t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, t.disc_total, t.relative_path, "
             "t.lossless, d.transcode_format FROM tracks t, devices d WHERE t.id = ? AND d.id = ?",
             (track_id, device_id),
         ).fetchone()
@@ -674,21 +883,44 @@ def ack(conn: sqlite3.Connection, device_id: int, track_id: int, status: str,
         # it is not a new file.
         cur = conn.execute(
             "UPDATE device_track_state SET status='downloaded', bytes_on_device=?, "
+            "own_file=CASE WHEN status = 'downloaded' THEN own_file ELSE 0 END, "
             "delivered_path=CASE WHEN status = 'downloaded' AND delivered_path IS NOT NULL "
             "THEN delivered_path ELSE ? END, updated_at=datetime('now') "
             "WHERE device_id=? AND track_id=? AND status IN ('pending', 'downloaded')",
             (bytes_on_device, delivered, device_id, track_id),
         )
     elif status == "removed":
+        # Also the device's own Delete of a 'gone' track.
         cur = conn.execute(
-            "DELETE FROM device_track_state WHERE device_id=? AND track_id=? AND status='removed'",
+            "DELETE FROM device_track_state WHERE device_id=? AND track_id=? AND status IN ('removed', 'gone')",
             (device_id, track_id),
         )
+    applied = cur is not None and cur.rowcount > 0
+    if applied:
+        # The device confirmed a copy or a deletion: its card's last-sync
+        # time (sync_status) moves. A stale ack confirmed nothing.
+        conn.execute("UPDATE devices SET last_ack_at = datetime('now') WHERE id = ?", (device_id,))
     conn.commit()
-    if cur is None or cur.rowcount == 0:
+    if not applied:
         _log.info("ignored a stale %r ack from device %d for track %d", status, device_id, track_id)
         return False
     return True
+
+
+def keep_gone_tracks(conn: sqlite3.Connection, device_id: int, track_ids: list[int]) -> int:
+    """The device keeps its copies of these 'gone' tracks as its own files:
+    the server forgets them, so they are never synced or deleted again, and
+    the library can let the tracks go once no device holds them. Commits.
+    Returns how many were forgotten."""
+    if not track_ids:
+        return 0
+    placeholders = ",".join("?" * len(track_ids))
+    cur = conn.execute(
+        f"DELETE FROM device_track_state WHERE device_id=? AND status='gone' AND track_id IN ({placeholders})",
+        (device_id, *track_ids),
+    )
+    conn.commit()
+    return cur.rowcount
 
 
 def resolve_missing_tracks(conn: sqlite3.Connection, device_id: int,
@@ -702,13 +934,29 @@ def resolve_missing_tracks(conn: sqlite3.Connection, device_id: int,
     if a later selection change actually drops the requirement."""
     if redownload_ids:
         placeholders = ",".join("?" * len(redownload_ids))
+        # A track whose file left the library can't be fetched again: it is
+        # 'gone' (the device says so and offers to forget it), never queued
+        # for a download that would only answer 404.
+        conn.execute(
+            f"UPDATE device_track_state SET status='gone', updated_at=datetime('now') "
+            f"WHERE device_id=? AND track_id IN ({placeholders}) "
+            f"AND track_id IN (SELECT id FROM tracks WHERE deleted_at IS NOT NULL)",
+            (device_id, *redownload_ids),
+        )
         conn.execute(
             f"UPDATE device_track_state SET status='pending', updated_at=datetime('now') "
-            f"WHERE device_id=? AND track_id IN ({placeholders})",
+            f"WHERE device_id=? AND track_id IN ({placeholders}) "
+            f"AND track_id IN (SELECT id FROM tracks WHERE deleted_at IS NULL)",
             (device_id, *redownload_ids),
         )
     if exclude_ids:
         placeholders = ",".join("?" * len(exclude_ids))
+        # Excluding a 'gone' track the device has no copy of is "Forget
+        # them": nothing to keep, so the server forgets it.
+        conn.execute(
+            f"DELETE FROM device_track_state WHERE device_id=? AND status='gone' AND track_id IN ({placeholders})",
+            (device_id, *exclude_ids),
+        )
         conn.execute(
             f"UPDATE device_track_state SET status='excluded', updated_at=datetime('now') "
             f"WHERE device_id=? AND track_id IN ({placeholders})",
@@ -748,10 +996,18 @@ def fs_segment(name: str) -> str:
 # absent — it can hold ALAC (lossless) or AAC (lossy) and the extension can't
 # tell them apart, so .m4a is always copied as-is rather than risk
 # re-encoding an already-lossy file.
-_LOSSLESS_EXTS = {"flac", "wav", "aiff", "aif"}
+_LOSSLESS_EXTS = {"flac", "wav", "aiff", "aif", "ape"}
 
 
 _TRANSCODE_EXT = {"mp3_320": "mp3", "mp3_256": "mp3", "mp3_192": "mp3", "mp3_128": "mp3"}
+
+# Lossy formats few devices play: on a device set to an MP3 format they are
+# transcoded too, at no more than their own bitrate (transcode_bitrate). The
+# other lossy formats (MP3, AAC, Vorbis) are copied as they are.
+_LOSSY_TRANSCODED_EXTS = {"opus", "mpc", "mp+"}
+
+# The bitrates an MP3 can be encoded at (MPEG-1 layer III, in kbit/s).
+_MP3_KBPS = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
 
 
 TRANSCODE_FORMATS = frozenset(_TRANSCODE_EXT)
@@ -781,14 +1037,14 @@ def backfill_delivered_paths(conn: sqlite3.Connection) -> int:
     """Record, for each track a device holds with no delivered_path (it was
     delivered before deliveries recorded one), the name it has on the
     device: legacy_device_path(), the layout every delivery used before
-    files were grouped by album artist. Done once, before the layout can change, so a
+    files were grouped by album artist (disc 1 prefixed CD1-, as it was then). Done once, before the layout can change, so a
     deletion still names the file the device has. Only 'downloaded' rows: a
     'removed' row without a path may never have been delivered at all (see
     recompute_device_state), and delivered_path is the proof that it was.
     Does not commit. Returns how many rows it filled."""
     rows = conn.execute(
         "SELECT dts.device_id, dts.track_id, d.transcode_format, t.artist, t.album_artist, t.album, t.title, "
-        "t.track_no, t.disc_no, t.relative_path, t.lossless "
+        "t.track_no, t.disc_no, t.disc_total, t.relative_path, t.lossless "
         "FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
         "JOIN devices d ON d.id = dts.device_id "
         "WHERE dts.status = 'downloaded' AND dts.delivered_path IS NULL"
@@ -802,9 +1058,33 @@ def backfill_delivered_paths(conn: sqlite3.Connection) -> int:
 
 
 def wants_transcode(row: sqlite3.Row, transcode_format: str | None) -> bool:
-    """True when the client should transcode this track rather than copy it:
-    the device asks for a format AND the source is lossless."""
-    return transcode_format in _TRANSCODE_EXT and _is_lossless(row)
+    """True when the server should transcode this track rather than copy it:
+    the device asks for a format AND the source is lossless, or in a lossy
+    format few devices play (_LOSSY_TRANSCODED_EXTS)."""
+    return transcode_format in _TRANSCODE_EXT and (
+        _is_lossless(row) or _source_ext(row["relative_path"]).lower() in _LOSSY_TRANSCODED_EXTS)
+
+
+def transcode_kbps(row, transcode_format: str) -> int:
+    """The MP3 bitrate, in kbit/s, a track is transcoded at for a device
+    with this format: the format's own for a lossless source. A lossy
+    source is not given more than it has: the highest MP3 bitrate at or
+    below its average bitrate (size over duration; 32 at least), capped at
+    the format's. Never above the source's, so the transcode is no bigger
+    than the file (autofit's estimate relies on that), except below 32
+    kbit/s, the lowest MP3 bitrate: such a file (speech, not music) is
+    encoded at 32 and its estimate is short.
+    Without a size or duration, the format's. The row carries size,
+    duration, relative_path and lossless."""
+    device_kbps = int(transcode.BITRATES[transcode_format].rstrip("k"))
+    if _is_lossless(row):
+        return device_kbps
+    size, duration = row["size"], row["duration"]
+    if not size or not duration:
+        return device_kbps
+    source_kbps = size * 8 / duration / 1000
+    step = max((k for k in _MP3_KBPS if k <= source_kbps), default=_MP3_KBPS[0])
+    return min(step, device_kbps)
 
 
 def device_path(row: sqlite3.Row, transcode_format: str | None = None) -> str:
@@ -820,11 +1100,17 @@ def device_path(row: sqlite3.Row, transcode_format: str | None = None) -> str:
     stable shared util rather than a private helper someone could quietly
     change (same reasoning as fs_segment's promotion in #285).
 
-    Discnumber is folded into the track number prefix (CD2-01 instead of just
-    01) whenever the tag is present — without it, a multi-disc album whose
-    discs both start numbering at 1 would silently collide/overwrite on the
-    device (found on a real album in testing: a bonus disc and the main
-    disc, both tagged with the same plain album name).
+    A disc after the first is folded into the track number prefix (CD2-01
+    instead of just 01): without it, a multi-disc album whose discs both
+    start numbering at 1 would silently collide/overwrite on the device
+    (found on a real album in testing: a bonus disc and the main disc, both
+    tagged with the same plain album name). Disc 1 has one only when its
+    tags say the album has several discs (disc_total, _disc1_prefixed), so
+    a single-disc album tagged "disc 1" isn't named as one disc of several.
+    That needs only this track's own row, so the name never depends on
+    which other discs the library holds at the moment it's asked; and
+    "01 - " still sorts before "CD2-01 - ", keeping album order on a device
+    that sorts by name.
 
     On a transcoding device lossless sources get the target
     format's extension — the server always names files by what should
@@ -837,11 +1123,19 @@ def device_path(row: sqlite3.Row, transcode_format: str | None = None) -> str:
     return _device_path(row, transcode_format, row["album_artist"] or row["artist"])
 
 
+def cd1_device_path(row: sqlite3.Row, transcode_format: str | None = None) -> str:
+    """device_path() as it was before disc 1 lost its prefix: CD1-01 for a
+    track tagged disc 1. What a file delivered then is called."""
+    return _device_path(row, transcode_format, row["album_artist"] or row["artist"], cd1=True)
+
+
 def on_device_path(row: sqlite3.Row, transcode_format: str | None) -> str:
     """The name a track has on a device: the one it was delivered under for
-    a 'downloaded' row that recorded it, else the name a new delivery gets.
-    The row carries status and delivered_path beside the track's columns."""
-    if row["status"] == "downloaded" and row["delivered_path"]:
+    a 'downloaded' or 'gone' row that recorded it, else the name a new
+    delivery gets. A gone track's file is still the one the device received,
+    and the device looks for it by that name. The row carries status and
+    delivered_path beside the track's columns."""
+    if row["status"] in ("downloaded", "gone") and row["delivered_path"]:
         return row["delivered_path"]
     return device_path(row, transcode_format)
 
@@ -850,17 +1144,27 @@ def legacy_device_path(row: sqlite3.Row, transcode_format: str | None = None) ->
     """device_path() before files were grouped by album artist: the track's
     own artist as the folder. What a file delivered before then is called,
     when no delivered_path recorded it."""
-    return _device_path(row, transcode_format, row["artist"])
+    return _device_path(row, transcode_format, row["artist"], cd1=True)
 
 
-def _device_path(row: sqlite3.Row, transcode_format: str | None, folder: str) -> str:
+def _disc1_prefixed(row: sqlite3.Row) -> bool:
+    """Whether disc 1 keeps its CD1- prefix: when the album has several
+    discs (disc_total above 1), or when its disc total hasn't been read yet
+    (NULL, a file scanned before the column existed): that track keeps the
+    name it had, until disc_total_backfill reads it. 0, the tags not saying,
+    and 1 drop it."""
+    return row["disc_total"] is None or row["disc_total"] > 1
+
+
+def _device_path(row: sqlite3.Row, transcode_format: str | None, folder: str,
+                 cd1: bool = False) -> str:
     ext = _source_ext(row["relative_path"])
     # wants_transcode() being True already implies transcode_format is a real
     # key (it checks `transcode_format in _TRANSCODE_EXT`) — the redundant
     # `transcode_format and` just narrows it from str | None for mypy too.
     if transcode_format and wants_transcode(row, transcode_format):
         ext = _TRANSCODE_EXT[transcode_format]
-    if row["track_no"] and row["disc_no"]:
+    if row["track_no"] and row["disc_no"] and (row["disc_no"] > 1 or cd1 or _disc1_prefixed(row)):
         prefix = f"CD{row['disc_no']}-{row['track_no']:02d} - "
     elif row["track_no"]:
         prefix = f"{row['track_no']:02d} - "

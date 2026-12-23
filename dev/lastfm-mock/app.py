@@ -11,7 +11,9 @@ Answers the four methods Trobar's lastfm.py actually calls — user.getInfo,
 user.getTopAlbums, artist.getSimilar, user.getRecentTracks — with canned JSON
 derived from testlib.json, so Suggestions, the similar-artists strip (#48),
 auto-fit ranking (#45), and the Most Played chart (#267) all work with no
-real Last.fm account or key. The api_key is ignored. Point Trobar at it with
+real Last.fm account or key. Any api_key works, except the key "refused",
+which gets the answer Last.fm gives a suspended key (HTTP 403, error 26), to
+see what Trobar shows when Last.fm refuses a key. Point Trobar at it with
 LASTFM_API_BASE=http://<host>:<port>/2.0/.
 
 TESTLIB_PATH/PORT are configurable (default /testlib.json, 8080 — dev/'s own
@@ -38,6 +40,8 @@ _SIMILAR = {a["name"].lower(): a.get("similar", []) for a in LIB["artists"]}
 
 @app.route("/2.0/")
 def api():
+    if request.values.get("api_key") == "refused":
+        return jsonify({"error": 26, "message": "Suspended API key - Access for your account has been suspended"}), 403
     method = request.args.get("method", "")
 
     if method == "user.getInfo":

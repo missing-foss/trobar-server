@@ -66,6 +66,8 @@ import threading
 import requests
 
 import db
+import jellyfin_link
+import provider_config
 from artist_image_keys import ArtistImageKeys
 from mediabrowser_client import MediaBrowserClient, copy_item
 
@@ -97,17 +99,49 @@ def _request_as(
     _get()'s own read-side callers changing."""
     if not url or not api_key:
         return None, None
-    headers = {"Authorization": f'MediaBrowser Token="{api_key}", Client="Trobar", '
-                                 f'Device="Trobar", DeviceId="{_CLIENT_ID}", Version="1.0.0"'}
+    linked = _linked_token()
+    # A Quick Connect token is a sign-in of this install's device
+    # (jellyfin_link.py); an API key keeps the device id it always had.
+    device = _linked_device() if api_key == linked else _CLIENT_ID
+    headers = {"Authorization": jellyfin_link.authorization(device, api_key)}
     try:
         resp = requests.request(
             method, f"{url.rstrip('/')}{endpoint}", headers=headers,
             params=params, json=json_body, timeout=10,
         )
+        if resp.status_code == 401 and api_key == linked:
+            _refused(api_key)
         body = resp.json() if resp.content else {}
         return resp.status_code, body
     except (requests.RequestException, ValueError):
         return None, None
+
+
+def _linked_token() -> str | None:
+    conn = db.get_conn()
+    try:
+        return jellyfin_link.linked_token(conn)
+    finally:
+        conn.close()
+
+
+def _linked_device() -> str:
+    conn = db.get_conn()
+    try:
+        return jellyfin_link.device_id(conn)
+    finally:
+        conn.close()
+
+
+def _refused(token: str) -> None:
+    """A 401 on the connected token: when its own server refused it, the
+    connection has ended (jellyfin_link.token_refused)."""
+    conn = db.get_conn()
+    try:
+        if jellyfin_link.token_refused(conn, token):
+            _log.warning("Jellyfin refused the connected token: the connection has ended")
+    finally:
+        conn.close()
 
 
 def _get(endpoint: str, api_key: str, url: str, params: dict | None = None):
@@ -335,15 +369,54 @@ def mirror_create_or_replace_playlist(
 # through it, so patching one here still reaches every caller.
 _client = MediaBrowserClient(
     "jellyfin", sys.modules[__name__], lambda: db.get_mirror_jellyfin_config())
-_current_config = _client._current_config
+
+
+def _current_config() -> tuple[str, str, str]:
+    """(url, credential, user id) the source reads with: the Quick Connect
+    token and its user while connected (jellyfin_link.py), else the API key
+    and the chosen user."""
+    if provider_config.override("jellyfin") is None:
+        conn = db.get_conn()
+        try:
+            linked = jellyfin_link.config(conn)
+        finally:
+            conn.close()
+        if linked is not None:
+            return linked
+    return _client._current_config()
+
+
+def reconnect(url: str, api_key: str, username: str) -> dict:
+    """A pasted API key replaces a Quick Connect connection: one credential
+    in use."""
+    conn = db.get_conn()
+    try:
+        jellyfin_link.disconnect(conn)
+    finally:
+        conn.close()
+    return _client.reconnect(url, api_key, username)
+
+
+def list_playlists(user_id: str | None = None) -> dict:
+    """As MediaBrowserClient.list_playlists. While the source is connected
+    by Quick Connect, another member's listing is refused here: the token is
+    one user's sign-in, and members' playlists need the API key."""
+    if user_id is not None:
+        conn = db.get_conn()
+        try:
+            linked = jellyfin_link.is_linked(conn)
+        finally:
+            conn.close()
+        if linked:
+            return {"status": "error", "reason": "members_need_api_key"}
+    return _client.list_playlists(user_id)
+
 ensure_started = _client.ensure_started
 status = _client.status
 retry_pairing = _client.retry_pairing
 _resolve_user_id = _client._resolve_user_id
 test_connection = _client.test_connection
-reconnect = _client.reconnect
 _list_playlist_items = _client._list_playlist_items
-list_playlists = _client.list_playlists
 _norm_id = _client._norm_id
 _mirror_ids = _client._mirror_ids
 list_users = _client.list_users

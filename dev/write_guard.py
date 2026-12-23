@@ -143,8 +143,21 @@ class _TrackedConnection(sqlite3.Connection):
         super().close()
 
 
+# A connection class the app asks for itself (db.get_conn's factory), with the
+# tracking mixed in: one per class, made the first time it is asked for.
+_tracked_factories: dict[type, type] = {}
+
+
 def _connect(*args, **kwargs):
-    kwargs.setdefault("factory", _TrackedConnection)
+    factory = kwargs.get("factory")
+    if factory is None:
+        kwargs["factory"] = _TrackedConnection
+    elif factory is not sqlite3.Connection and not issubclass(factory, _TrackedConnection):
+        tracked = _tracked_factories.get(factory)
+        if tracked is None:
+            tracked = type(f"_Tracked{factory.__name__}", (_TrackedConnection, factory), {})
+            _tracked_factories[factory] = tracked
+        kwargs["factory"] = tracked
     return _real_connect(*args, **kwargs)
 
 

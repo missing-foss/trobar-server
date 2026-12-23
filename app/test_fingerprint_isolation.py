@@ -57,10 +57,22 @@ class SubprocessIsolationTests(unittest.TestCase):
     def test_there_is_at_least_one_call_site_to_check(self):
         # Guards the guard: if the helper stopped finding calls (a rename, a
         # refactor to a wrapper), every assertion below would vacuously pass.
-        # Two, both in provenance.py. It was three until #334 removed
-        # fingerprint.py's decode fallback — that job is the AcoustID lookup and
-        # no longer decodes anything, so all decoding now lives in one module.
-        self.assertGreaterEqual(len(_fingerprint_file_calls()), 2)
+        # One, in provenance._fingerprint_file. It was three until #334 removed
+        # fingerprint.py's decode fallback, and two until #847 put provenance's
+        # two through that one wrapper (which adds the ways back from an fpcalc
+        # failure).
+        self.assertEqual([name for name, _, _ in _fingerprint_file_calls()], ["provenance.py"])
+
+    def test_both_provenance_fingerprints_go_through_the_wrapper(self):
+        # The fingerprint computed for a track and the one that re-verifies it
+        # must be made the same way, or a damaged file fails its own check.
+        tree = ast.parse(Path(provenance.__file__).read_text())
+        callers = sorted(
+            fn.name for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "_fingerprint_file")
+        self.assertEqual(callers, ["_compute_one", "_verify_track_fingerprint"])
 
     def test_every_call_site_forces_fpcalc(self):
         offenders = []
@@ -196,7 +208,7 @@ class ProducerConsumerOrderTests(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
-        with mock.patch("fingerprint.acoustid.lookup") as lookup:
+        with mock.patch("fingerprint._lookup") as lookup:
             result = fingerprint.resolve_pending_fingerprints()
         self.assertEqual(result, {"checked": 0, "resolved": 0})
         lookup.assert_not_called()

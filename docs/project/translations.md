@@ -40,6 +40,10 @@ Source strings live in Python (`_("...")`) and Jinja templates
    every `#, fuzzy` entry and translate it properly.
 2. Translate every entry in
  `app/translations/<lang>/LC_MESSAGES/messages.po`.
+   A part in square brackets shows in the accent colour (`Thank [you]` is
+   "Thank" plain and "you" accented). Put the brackets around the words that
+   carry it in your language (French: `[Merci]`); without brackets the whole
+   message shows plain.
 3. Compile it: `pybabel compile -d app/translations`.
 4. Register the language in `app/main.py`: `_get_locale()` checks the
    language code in two places (the cookie-value check and the

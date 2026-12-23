@@ -5,7 +5,7 @@
 // @ts-check
 const { test, expect } = require("@playwright/test");
 const { trackFetches, settled } = require("../support/settle");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // The thank-you card on Home: shown when the profile says so (an admin, once
 // the server has counted enough device syncs; the route tests cover that

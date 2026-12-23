@@ -26,6 +26,8 @@ from pathlib import Path
 from unittest import mock
 
 import db
+import device_store
+import selection_store
 import sync_state
 
 
@@ -35,6 +37,11 @@ def _make_conn() -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(db.SCHEMA)
     db._run_migrations(conn)
+    db._migrate_device_own_files(conn)
+    db._migrate_devices_player_profile(conn)
+    db._migrate_tracks_disc_total(conn)
+    db._migrate_devices_last_sync_completed_at(conn)
+    db._migrate_devices_last_ack_at(conn)
     return conn
 
 
@@ -312,6 +319,96 @@ class RecomputeDeviceStateTests(unittest.TestCase):
         self.assertEqual(after["updated_at"], before)  # skipped, not re-marked
 
 
+class GoneTrackBackTests(unittest.TestCase):
+    """A track whose file left the library while a device held it, then came
+    back. Every device loses the « no longer on the server » mark, whether or
+    not its selections still hold the track: the file is back, so the mark is
+    no longer true. A device that keeps its own list keeps the track; one
+    whose list the server owns has it removed only when no selection holds
+    it, as for any track."""
+
+    def setUp(self):
+        self.conn = _make_conn()
+        self.user = _make_user(self.conn)
+        self.device, _ = sync_state.create_device(self.conn, self.user, "phone")
+        self.track = _make_track(self.conn, "Aphelion", "Event Horizon", "Perihelion", "a/1.flac")
+        self.other = _make_track(self.conn, "Beacon", "Drift", "Tide", "b/1.flac")
+
+    def _own_list(self):
+        self.conn.execute("UPDATE devices SET source_of_truth='device' WHERE id=?", (self.device,))
+        self.conn.commit()
+
+    def _delivered(self):
+        self.conn.execute(
+            "UPDATE device_track_state SET status='downloaded' WHERE device_id=? AND track_id=?",
+            (self.device, self.track))
+        self.conn.commit()
+
+    def _file(self, present):
+        self.conn.execute("UPDATE tracks SET deleted_at = ? WHERE id = ?",
+                          (None if present else "2026-12-01 10:00:00", self.track))
+        self.conn.commit()
+        sync_state.recompute_device_state(self.conn, self.device)
+
+    def _autofill_holding(self, track_id):
+        sel = sync_state.create_autofit_selection(self.conn, self.device, self.user)
+        self.conn.execute("DELETE FROM autofit_tracks WHERE selection_id = ?", (sel,))
+        self.conn.execute("INSERT INTO autofit_tracks (selection_id, track_id) VALUES (?, ?)", (sel, track_id))
+        self.conn.commit()
+        sync_state.recompute_device_state(self.conn, self.device)
+        return sel
+
+    def test_an_auto_fill_set_rebuilt_while_the_file_was_missing(self):
+        self._own_list()
+        sel = self._autofill_holding(self.track)
+        self._delivered()
+        self._file(present=False)
+        self.assertEqual(_status(self.conn, self.device, self.track), "gone")
+        # Rebuilt while the file was missing: the set holds another track now.
+        self.conn.execute("DELETE FROM autofit_tracks WHERE selection_id = ?", (sel,))
+        self.conn.execute("INSERT INTO autofit_tracks (selection_id, track_id) VALUES (?, ?)", (sel, self.other))
+        self.conn.commit()
+        sync_state.recompute_device_state(self.conn, self.device)
+        self.assertEqual(_status(self.conn, self.device, self.track), "gone")  # still missing: still true
+        self._file(present=True)
+        self.assertEqual(_status(self.conn, self.device, self.track), "downloaded")
+        self.assertEqual(device_store.gone_track_count(self.conn, self.device), 0)
+
+    def test_a_selection_dropped_while_the_file_was_missing(self):
+        self._own_list()
+        sel = sync_state.create_selection(self.conn, "artist", "Aphelion", self.user, [self.device])
+        self._delivered()
+        self._file(present=False)
+        self.conn.execute("DELETE FROM selection_devices WHERE selection_id=? AND device_id=?", (sel, self.device))
+        self.conn.commit()
+        sync_state.recompute_device_state(self.conn, self.device)
+        self.assertEqual(_status(self.conn, self.device, self.track), "gone")
+        self._file(present=True)
+        self.assertEqual(_status(self.conn, self.device, self.track), "downloaded")
+
+    def test_a_selection_that_still_holds_it(self):
+        # The control: the case that already cleared the mark.
+        self._own_list()
+        sync_state.create_selection(self.conn, "artist", "Aphelion", self.user, [self.device])
+        self._delivered()
+        self._file(present=False)
+        self.assertEqual(_status(self.conn, self.device, self.track), "gone")
+        self._file(present=True)
+        self.assertEqual(_status(self.conn, self.device, self.track), "downloaded")
+
+    def test_a_server_managed_device_still_removes_what_no_selection_holds(self):
+        sel = self._autofill_holding(self.track)
+        self._delivered()
+        self._file(present=False)
+        self.conn.execute("DELETE FROM autofit_tracks WHERE selection_id = ?", (sel,))
+        self.conn.execute("INSERT INTO autofit_tracks (selection_id, track_id) VALUES (?, ?)", (sel, self.other))
+        self.conn.commit()
+        sync_state.recompute_device_state(self.conn, self.device)
+        self.assertEqual(_status(self.conn, self.device, self.track), "removed")
+        self._file(present=True)
+        self.assertEqual(_status(self.conn, self.device, self.track), "removed")
+
+
 class AckTests(unittest.TestCase):
     """An ack applies only to the state the device was told about, and a
     deletion names the file the device was actually given."""
@@ -457,6 +554,105 @@ class BackfillDeliveredPathTests(unittest.TestCase):
             db._backfill_delivered_paths(self.conn)
             backfill.assert_not_called()
 
+class DiscPrefixTests(unittest.TestCase):
+    """Disc 1 carries a CD1- prefix only when its tags say the album has
+    several discs (disc_total above 1): a single-disc album tagged "disc 1"
+    isn't named as one disc of several. A later disc always carries CDn-.
+    A track whose disc total hasn't been read yet (NULL) keeps the name it
+    had, CD1-. Files a device already holds under CD1- keep that name."""
+
+    def setUp(self):
+        self.conn = _make_conn()
+        self.user = _make_user(self.conn)
+        self.device, _ = sync_state.create_device(self.conn, self.user, "player")
+        self.one = _make_track(self.conn, "Alice Ray", "Lanterns", "Harbour",
+                               "Alice Ray/Lanterns/02.flac", track_no=2, disc_no=1)
+        self.two = _make_track(self.conn, "Alice Ray", "Lanterns", "Tide Clock",
+                               "Alice Ray/Lanterns/CD2/01.flac", track_no=1, disc_no=2)
+        self.none = _make_track(self.conn, "Bob Fenn", "Paper Moons", "Paper Moons",
+                                "Bob Fenn/Paper Moons/01.flac", track_no=1)
+        self.conn.execute("UPDATE tracks SET disc_total = 1")
+        self.conn.commit()
+
+    def _row(self, track_id, disc_total="keep"):
+        if disc_total != "keep":
+            self.conn.execute("UPDATE tracks SET disc_total = ? WHERE id = ?", (disc_total, track_id))
+        return self.conn.execute("SELECT * FROM tracks WHERE id = ?", (track_id,)).fetchone()
+
+    def test_disc_one_has_a_prefix_only_on_an_album_of_several_discs(self):
+        for total, name in ((1, "02 - Harbour"), (0, "02 - Harbour"), (2, "CD1-02 - Harbour"),
+                            (None, "CD1-02 - Harbour")):
+            with self.subTest(disc_total=total):
+                self.assertEqual(sync_state.device_path(self._row(self.one, total)),
+                                 f"Alice Ray/Lanterns/{name}.flac")
+
+    def test_a_later_disc_always_has_its_prefix(self):
+        for total in (2, 1, 0, None):
+            with self.subTest(disc_total=total):
+                self.assertEqual(sync_state.device_path(self._row(self.two, total)),
+                                 "Alice Ray/Lanterns/CD2-01 - Tide Clock.flac")
+
+    def test_no_disc_no_prefix(self):
+        for total in (2, None):
+            with self.subTest(disc_total=total):
+                self.assertEqual(sync_state.device_path(self._row(self.none, total)),
+                                 "Bob Fenn/Paper Moons/01 - Paper Moons.flac")
+
+    def test_the_cd1_and_legacy_names_keep_the_prefix_whatever_the_total(self):
+        row = self._row(self.one, 1)
+        self.assertEqual(device_store.cd1_device_path(row), "Alice Ray/Lanterns/CD1-02 - Harbour.flac")
+        self.assertEqual(sync_state.legacy_device_path(row), "Alice Ray/Lanterns/CD1-02 - Harbour.flac")
+
+    def _delivered(self, total):
+        """What the device is told to download for disc 1 with this total,
+        and the name the server records once the device acknowledges it."""
+        self._row(self.one, total)
+        self.conn.execute("DELETE FROM device_track_state")
+        sync_state.create_selection(self.conn, "artist", "Alice Ray", self.user, [self.device])
+        sent = {t["track_id"]: t["relative_path"]
+                for t in sync_state.get_changes(self.conn, self.device)["to_download"]}[self.one]
+        sync_state.ack(self.conn, self.device, self.one, "downloaded")
+        recorded = self.conn.execute("SELECT delivered_path FROM device_track_state WHERE device_id = ? "
+                                     "AND track_id = ?", (self.device, self.one)).fetchone()["delivered_path"]
+        return sent, recorded
+
+    def test_the_device_downloads_and_the_server_records_the_name_the_rule_gives(self):
+        for total, name in ((1, "02 - Harbour"), (2, "CD1-02 - Harbour")):
+            with self.subTest(disc_total=total):
+                path = f"Alice Ray/Lanterns/{name}.flac"
+                self.assertEqual(self._delivered(total), (path, path))
+
+    def test_disc_one_of_several_still_sorts_before_disc_two(self):
+        self.assertLess(sync_state.device_path(self._row(self.one, 2)),
+                        sync_state.device_path(self._row(self.two, 2)))
+
+    def test_disc_one_still_sorts_before_disc_two(self):
+        # A device that orders by name (the watch) keeps the album's order.
+        self.assertLess(sync_state.device_path(self._row(self.one)),
+                        sync_state.device_path(self._row(self.two)))
+
+    def test_a_manifest_naming_the_cd1_form_matches_the_track(self):
+        # Under its album artist, so the name differs from the legacy
+        # (track artist) layout's: only the CD1- form of today's layout
+        # can match it.
+        self.conn.execute("UPDATE tracks SET album_artist = 'Various Artists' WHERE id = ?", (self.one,))
+        result = sync_state.record_device_manifest(
+            self.conn, self.device, ["Various Artists/Lanterns/CD1-02 - Harbour.flac"])
+        self.assertEqual(result, {"matched": 1, "unmatched": 0})
+        self.assertEqual(_status(self.conn, self.device, self.one), "downloaded")
+
+    def test_a_track_delivered_as_cd1_keeps_that_name(self):
+        self.conn.execute(
+            "INSERT INTO device_track_state (device_id, track_id, status, delivered_path) "
+            "VALUES (?, ?, 'downloaded', NULL)", (self.device, self.one))
+        sync_state.backfill_delivered_paths(self.conn)
+        row = self.conn.execute(
+            "SELECT t.*, dts.status, dts.delivered_path FROM tracks t JOIN device_track_state dts "
+            "ON dts.track_id = t.id WHERE t.id = ?", (self.one,)).fetchone()
+        self.assertEqual(row["delivered_path"], "Alice Ray/Lanterns/CD1-02 - Harbour.flac")
+        self.assertEqual(sync_state.on_device_path(row, None), "Alice Ray/Lanterns/CD1-02 - Harbour.flac")
+
+
 class AlbumArtistLayoutTests(unittest.TestCase):
     """A new delivery goes under the album artist's folder; a track already on
     a device keeps the name it has, in everything the server tells the
@@ -489,6 +685,21 @@ class AlbumArtistLayoutTests(unittest.TestCase):
     def test_a_delivered_track_keeps_its_name_in_the_downloaded_list(self):
         self._state("downloaded", self.LEGACY)
         self.assertEqual(self._changes("downloaded"), [self.LEGACY])
+
+    def test_the_downloaded_list_names_the_album_as_the_library_does(self):
+        # The device's folder says "Now 42 - Live" where the title has a colon.
+        self.conn.execute("UPDATE tracks SET album = 'Now 42: Live'")
+        self.conn.commit()
+        self._state("downloaded", "Various Artists/Now 42 - Live/01 - One.flac")
+        [entry] = sync_state.get_changes(self.conn, self.device)["downloaded"]
+        self.assertEqual((entry["album"], entry["album_artist"]), ("Now 42: Live", "Various Artists"))
+
+    def test_without_an_album_artist_the_downloaded_list_names_the_tracks_artist(self):
+        self.conn.execute("UPDATE tracks SET album_artist = NULL")
+        self.conn.commit()
+        self._state("downloaded", self.LEGACY)
+        [entry] = sync_state.get_changes(self.conn, self.device)["downloaded"]
+        self.assertEqual((entry["album"], entry["album_artist"]), ("Now 42", "Performer A"))
 
     def test_a_removed_track_without_a_recorded_name_is_deleted_by_its_legacy_name(self):
         self._state("removed")
@@ -642,6 +853,253 @@ class DeviceManifestTests(unittest.TestCase):
         self.assertEqual(result, {"matched": 1, "unmatched": 0})
         self.assertEqual(_status(self.conn, dev, self.t1), "downloaded")
 
+    def test_a_transcoding_device_matches_an_opus_file_it_was_sent_and_the_mp3_it_gets_now(self):
+        # Sent as .opus before Opus was transcoded: those files still match,
+        # as does the .mp3 a new delivery is named, and nothing is fetched
+        # again for a track already held.
+        opus = _make_track(self.conn, "Aphelion", "Event Horizon", "Drift",
+                           "Aphelion/Event Horizon (2021)/3 - drift.opus", track_no=3)
+        # Its album artist differs, so its legacy and current names do too.
+        self.conn.execute("UPDATE tracks SET album_artist = 'Various' WHERE id = ?", (opus,))
+        self.conn.commit()
+        flac_dev, _ = sync_state.create_device(self.conn, self.user, "phone-flac")
+        dev, _ = sync_state.create_device(self.conn, self.user, "phone-mp3", transcode_format="mp3_320")
+        for path in ("Aphelion/Event Horizon/03 - Drift.opus", "Various/Event Horizon/03 - Drift.opus",
+                     "Various/Event Horizon/03 - Drift.mp3"):
+            with self.subTest(path=path):
+                self.conn.execute("DELETE FROM device_track_state")
+                result = sync_state.record_device_manifest(self.conn, dev, [path])
+                self.assertEqual(result, {"matched": 1, "unmatched": 0})
+                changes = sync_state.get_changes(self.conn, dev)
+                self.assertEqual((changes["to_download"], changes["to_delete"]), ([], []))
+                self.assertEqual(self.conn.execute(
+                    "SELECT delivered_path FROM device_track_state WHERE device_id = ? AND track_id = ?",
+                    (dev, opus)).fetchone()[0], path)
+        # A device that doesn't transcode only ever had the .opus name.
+        index = sync_state.device_path_index(self.conn, flac_dev)
+        self.assertEqual(index["Various/Event Horizon/03 - Drift.opus"]["id"], opus)
+        self.assertNotIn("Various/Event Horizon/03 - Drift.mp3", index)
+        # A FLAC track is not given its .flac name on a transcoding device.
+        self.assertNotIn(self.dp1, sync_state.device_path_index(self.conn, dev))
+
+    def _tag_track(self, track_id, duration, album_artist=None):
+        self.conn.execute("UPDATE tracks SET duration = ?, album_artist = ? WHERE id = ?",
+                          (duration, album_artist, track_id))
+        self.conn.commit()
+
+    def test_a_file_under_its_own_layout_matches_by_tags_at_its_own_path(self):
+        self._tag_track(self.t1, 241.0)
+        own = "Music/aphelion - event horizon/ascent.flac"
+        result = sync_state.record_device_manifest(
+            self.conn, self.device, [own, "Ghost/x.flac"],
+            [{"path": own, "artist": "APHELION", "album": "Event  Horizon", "title": "ascent", "duration": 240.2},
+             {"path": "Ghost/x.flac", "artist": "Nobody", "album": "None", "title": "Nil", "duration": 10}])
+        self.assertEqual(result, {"matched": 1, "unmatched": 1, "by_tags": 1})
+        self.assertEqual(_status(self.conn, self.device, self.t1), "downloaded")
+        row = self.conn.execute("SELECT delivered_path FROM device_track_state WHERE device_id=? AND track_id=?",
+                                (self.device, self.t1)).fetchone()
+        self.assertEqual(row[0], own)
+        self.assertEqual(self.conn.execute(
+            "SELECT unknown_track_count FROM devices WHERE id=?", (self.device,)).fetchone()[0], 1)
+
+    def test_the_album_artist_matches_too(self):
+        self._tag_track(self.t1, 241.0, album_artist="Various Artists")
+        own = "VA/ascent.flac"
+        result = sync_state.record_device_manifest(self.conn, self.device, [own], [
+            {"path": own, "artist": "Various Artists", "album": "Event Horizon", "title": "Ascent", "duration": 241}])
+        self.assertEqual(result["by_tags"], 1)
+
+    def test_no_tag_match_when_the_duration_is_off_or_missing(self):
+        self._tag_track(self.t1, 241.0)
+        far, none = "a/ascent.flac", "b/ascent.flac"
+        result = sync_state.record_device_manifest(self.conn, self.device, [far, none], [
+            {"path": far, "artist": "Aphelion", "album": "Event Horizon", "title": "Ascent", "duration": 243.5},
+            {"path": none, "artist": "Aphelion", "album": "Event Horizon", "title": "Ascent", "duration": None}])
+        self.assertEqual(result, {"matched": 0, "unmatched": 2, "by_tags": 0})
+        self.assertIsNone(_status(self.conn, self.device, self.t1))
+
+    def test_no_tag_match_when_the_library_track_has_no_duration(self):
+        own = "a/ascent.flac"
+        result = sync_state.record_device_manifest(self.conn, self.device, [own], [
+            {"path": own, "artist": "Aphelion", "album": "Event Horizon", "title": "Ascent", "duration": 241}])
+        self.assertEqual(result["by_tags"], 0)
+
+    def test_tags_that_fit_two_tracks_match_neither(self):
+        self._tag_track(self.t1, 241.0)
+        twin = _make_track(self.conn, "Aphelion", "Event Horizon", "Ascent", "Aphelion/EH deluxe/1.flac")
+        self._tag_track(twin, 240.5)
+        own = "a/ascent.flac"
+        result = sync_state.record_device_manifest(self.conn, self.device, [own], [
+            {"path": own, "artist": "Aphelion", "album": "Event Horizon", "title": "Ascent", "duration": 241}])
+        self.assertEqual(result["by_tags"], 0)
+
+    def test_a_track_is_matched_once_and_never_moved_off_its_own_file(self):
+        self._tag_track(self.t1, 241.0)
+        copy_a, copy_b = "a/ascent.flac", "b/ascent.flac"
+        tags = {"artist": "Aphelion", "album": "Event Horizon", "title": "Ascent", "duration": 241}
+        # Its own path and a second copy: the path wins, the copy stays unknown.
+        result = sync_state.record_device_manifest(self.conn, self.device, [self.dp1, copy_a],
+                                                   [{"path": copy_a, **tags}])
+        self.assertEqual(result, {"matched": 1, "unmatched": 1, "by_tags": 0})
+        # Two copies by tags: one is matched, not both.
+        dev, _ = sync_state.create_device(self.conn, self.user, "second")
+        result = sync_state.record_device_manifest(self.conn, dev, [copy_a, copy_b],
+                                                   [{"path": copy_a, **tags}, {"path": copy_b, **tags}])
+        self.assertEqual(result, {"matched": 1, "unmatched": 1, "by_tags": 1})
+        # Held already at its delivered path, a later manifest's copy doesn't take it over.
+        result = sync_state.record_device_manifest(self.conn, dev, [copy_b], [{"path": copy_b, **tags}])
+        self.assertEqual(result["by_tags"], 0)
+        self.assertEqual(self.conn.execute(
+            "SELECT delivered_path FROM device_track_state WHERE device_id=? AND track_id=?",
+            (dev, self.t1)).fetchone()[0], copy_a)
+
+    def _keep_device_content(self, on):
+        self.conn.execute("UPDATE devices SET source_of_truth = ? WHERE id = ?",
+                          ("device" if on else "server", self.device))
+        self.conn.commit()
+        sync_state.recompute_device_state(self.conn, self.device)
+
+    def test_a_file_matched_by_tags_is_never_deleted_when_keep_device_content_goes_off(self):
+        # The review's sequence: Keep device content on, a manifest naming the
+        # person's own file with matching tags, then Keep device content off.
+        self._tag_track(self.t1, 241.0)
+        own = "Music/aphelion - event horizon/ascent.flac"
+        self._keep_device_content(True)
+        result = sync_state.record_device_manifest(self.conn, self.device, [own, self.dp2], [
+            {"path": own, "artist": "Aphelion", "album": "Event Horizon", "title": "Ascent", "duration": 241}])
+        self.assertEqual(result["by_tags"], 1)
+        self.assertEqual(selection_store.prune_preview_count(self.conn, self.device), 0)
+        self._keep_device_content(False)
+        changes = sync_state.get_changes(self.conn, self.device)
+        # Both were on the card at pairing: forgotten, not removed.
+        self.assertEqual(changes["to_delete"], [])
+        self.assertIsNone(_status(self.conn, self.device, self.t1))
+        self.assertIsNone(_status(self.conn, self.device, self.t2))
+        self.assertNotIn(own, [d["relative_path"] for d in changes["downloaded"]])
+
+    def test_a_file_matched_by_its_path_at_pairing_is_never_deleted(self):
+        # The issue's sequence: Keep device content on, a manifest naming a
+        # file at Trobar's own layout, Keep device content off.
+        self._keep_device_content(True)
+        result = sync_state.record_device_manifest(self.conn, self.device, [self.dp2])
+        self.assertEqual(result["matched"], 1)
+        self.assertEqual(selection_store.prune_preview_count(self.conn, self.device), 0)
+        self._keep_device_content(False)
+        changes = sync_state.get_changes(self.conn, self.device)
+        self.assertEqual(changes["to_delete"], [])
+        self.assertIsNone(_status(self.conn, self.device, self.t2))
+
+    def test_a_track_trobar_delivered_stays_trobars_when_the_manifest_comes_again(self):
+        # Trobar downloaded it; a manifest sent again names it at its path.
+        sync_state.create_selection(self.conn, "artist", "Aphelion", self.user, [self.device])
+        sync_state.recompute_device_state(self.conn, self.device)
+        self.assertTrue(sync_state.ack(self.conn, self.device, self.t2, "downloaded"))
+        sync_state.record_device_manifest(self.conn, self.device, [self.dp2])
+        self.assertEqual(self.conn.execute("SELECT own_file FROM device_track_state WHERE track_id = ?",
+                                           (self.t2,)).fetchone()[0], 0)
+        # So does one delivered before deliveries recorded a name.
+        self.conn.execute("UPDATE device_track_state SET delivered_path = NULL WHERE track_id = ?", (self.t2,))
+        self.conn.commit()
+        sync_state.record_device_manifest(self.conn, self.device, [self.dp2])
+        self.assertEqual(self.conn.execute("SELECT own_file FROM device_track_state WHERE track_id = ?",
+                                           (self.t2,)).fetchone()[0], 0)
+        # And a manifest sent twice keeps the person's file theirs.
+        self.conn.execute("DELETE FROM device_track_state WHERE track_id = ?", (self.t1,))
+        self.conn.commit()
+        for _ in range(2):
+            sync_state.record_device_manifest(self.conn, self.device, [self.dp1])
+            self.assertEqual(self.conn.execute("SELECT own_file FROM device_track_state WHERE track_id = ?",
+                                               (self.t1,)).fetchone()[0], 1)
+
+    def test_a_file_matched_by_tags_is_never_listed_gone(self):
+        # The review's second sequence: selected, matched by tags, then the
+        # library track leaves.
+        self._tag_track(self.t1, 241.0)
+        self._tag_track(self.t2, 200.0)
+        sync_state.create_selection(self.conn, "artist", "Aphelion", self.user, [self.device])
+        own = "Music/aphelion - event horizon/ascent.flac"
+        sync_state.record_device_manifest(self.conn, self.device, [own, self.dp2], [
+            {"path": own, "artist": "Aphelion", "album": "Event Horizon", "title": "Ascent", "duration": 241}])
+        self.conn.execute("UPDATE tracks SET deleted_at = '2026-12-03' WHERE id IN (?, ?)", (self.t1, self.t2))
+        self.conn.commit()
+        sync_state.recompute_device_state(self.conn, self.device)
+        changes = sync_state.get_changes(self.conn, self.device)
+        # Both were on the card at pairing: forgotten, never listed gone.
+        self.assertEqual(changes["gone"], [])
+        self.assertIsNone(_status(self.conn, self.device, self.t1))
+        self.assertIsNone(_status(self.conn, self.device, self.t2))
+        self.assertEqual(changes["to_delete"], [])
+
+    def test_a_track_trobar_downloads_again_is_trobars_file(self):
+        # After a format change the track is downloaded again: that file is
+        # Trobar's, and is removed like any other.
+        self._tag_track(self.t1, 241.0)
+        own = "Music/ascent.flac"
+        sync_state.record_device_manifest(self.conn, self.device, [own], [
+            {"path": own, "artist": "Aphelion", "album": "Event Horizon", "title": "Ascent", "duration": 241}])
+        self.conn.execute("UPDATE device_track_state SET status = 'pending' WHERE track_id = ?", (self.t1,))
+        self.assertTrue(sync_state.ack(self.conn, self.device, self.t1, "downloaded"))
+        self.assertEqual(self.conn.execute("SELECT own_file FROM device_track_state WHERE track_id = ?",
+                                           (self.t1,)).fetchone()[0], 0)
+        # An ack repeated for the person's file doesn't make it Trobar's.
+        sync_state.record_device_manifest(self.conn, self.device, ["Music/again.flac"], [
+            {"path": "Music/again.flac", "artist": "Aphelion", "album": "Event Horizon", "title": "Bloom",
+             "duration": 200}])
+        self.conn.execute("UPDATE tracks SET duration = 200 WHERE id = ?", (self.t2,))
+        sync_state.record_device_manifest(self.conn, self.device, ["Music/again.flac"], [
+            {"path": "Music/again.flac", "artist": "Aphelion", "album": "Event Horizon", "title": "Bloom",
+             "duration": 200}])
+        sync_state.ack(self.conn, self.device, self.t2, "downloaded")
+        self.assertEqual(self.conn.execute("SELECT own_file FROM device_track_state WHERE track_id = ?",
+                                           (self.t2,)).fetchone()[0], 1)
+
+    def test_a_transfer_carries_the_own_file_mark(self):
+        self._tag_track(self.t1, 241.0)
+        self._keep_device_content(True)  # nothing is selected: only this keeps the track
+        sync_state.record_device_manifest(self.conn, self.device, ["Music/ascent.flac"], [
+            {"path": "Music/ascent.flac", "artist": "Aphelion", "album": "Event Horizon", "title": "Ascent",
+             "duration": 241}])
+        new, _ = sync_state.create_device(self.conn, self.user, "new card")
+        sync_state.transfer_device(self.conn, self.device, new, assume_present=True)
+        self.assertEqual(self.conn.execute("SELECT own_file FROM device_track_state WHERE device_id = ?",
+                                           (new,)).fetchone()[0], 1)
+
+    def test_a_held_track_stays_put_when_other_files_match_by_path(self):
+        self._tag_track(self.t1, 241.0)
+        tags = {"artist": "Aphelion", "album": "Event Horizon", "title": "Ascent", "duration": 241}
+        sync_state.record_device_manifest(self.conn, self.device, ["a/ascent.flac"],
+                                          [{"path": "a/ascent.flac", **tags}])
+        result = sync_state.record_device_manifest(self.conn, self.device, [self.dp2, "b/ascent.flac"],
+                                                   [{"path": "b/ascent.flac", **tags}])
+        self.assertEqual(result, {"matched": 1, "unmatched": 1, "by_tags": 0})
+        self.assertEqual(self.conn.execute(
+            "SELECT delivered_path FROM device_track_state WHERE device_id=? AND track_id=?",
+            (self.device, self.t1)).fetchone()[0], "a/ascent.flac")
+
+    def test_tags_count_only_for_listed_files_their_path_did_not_match(self):
+        self._tag_track(self.t2, 200.0)
+        bloom = {"artist": "Aphelion", "album": "Event Horizon", "title": "Bloom", "duration": 200}
+        # dp1 matched t1 by its path: tags claiming it is Bloom don't count,
+        # nor do tags for a file the manifest doesn't list.
+        result = sync_state.record_device_manifest(self.conn, self.device, [self.dp1], [
+            {"path": self.dp1, **bloom}, {"path": "not/listed.flac", **bloom}])
+        self.assertEqual(result, {"matched": 1, "unmatched": 0, "by_tags": 0})
+        self.assertIsNone(_status(self.conn, self.device, self.t2))
+
+    def test_empty_tags_match_nothing(self):
+        blank = _make_track(self.conn, "", "", "", "loose/track01.flac")
+        self._tag_track(blank, 60.0)
+        result = sync_state.record_device_manifest(self.conn, self.device, ["x/track01.flac"], [
+            {"path": "x/track01.flac", "artist": "", "album": " ", "title": "", "duration": 60}])
+        self.assertEqual(result["by_tags"], 0)
+
+    def test_a_deleted_track_is_not_matched_by_tags(self):
+        gone = _make_track(self.conn, "Aphelion", "Event Horizon", "Coda", "Aphelion/EH/9.flac", deleted=True)
+        self._tag_track(gone, 100.0)
+        result = sync_state.record_device_manifest(self.conn, self.device, ["x/coda.flac"], [
+            {"path": "x/coda.flac", "artist": "Aphelion", "album": "Event Horizon", "title": "Coda", "duration": 100}])
+        self.assertEqual(result["by_tags"], 0)
+
     def test_is_idempotent(self):
         sync_state.record_device_manifest(self.conn, self.device, [self.dp1])
         result = sync_state.record_device_manifest(self.conn, self.device, [self.dp1])
@@ -660,6 +1118,188 @@ class DeviceManifestTests(unittest.TestCase):
             self.conn, self.device, [self.dp1, self.dp1, "ghost.flac", "ghost.flac"])
         self.assertEqual(result, {"matched": 1, "unmatched": 1})
 
+
+
+class HeldWantedTests(unittest.TestCase):
+    """Files a device holds that Trobar didn't put there, reported before it
+    downloads: only a track it is about to download is matched."""
+
+    TAGS = {"artist": "Aphelion", "album": "Event Horizon", "title": "Ascent", "duration": 241}
+
+    def setUp(self):
+        self.conn = _make_conn()
+        self.user = _make_user(self.conn)
+        self.device, _ = sync_state.create_device(self.conn, self.user, "player")
+        self.t1 = _make_track(self.conn, "Aphelion", "Event Horizon", "Ascent", "Aphelion/EH/1.flac", track_no=1)
+        self.t2 = _make_track(self.conn, "Aphelion", "Event Horizon", "Bloom", "Aphelion/EH/2.flac", track_no=2)
+        self.conn.execute("UPDATE tracks SET duration = 241 WHERE id = ?", (self.t1,))
+        self.conn.execute("UPDATE tracks SET duration = 200 WHERE id = ?", (self.t2,))
+        self.conn.execute("INSERT INTO device_track_state (device_id, track_id, status) VALUES (?, ?, 'pending')",
+                          (self.device, self.t1))
+        self.conn.commit()
+
+    def held(self, paths, tagged=()):
+        return device_store.record_held_wanted(self.conn, self.device, paths, list(tagged))
+
+    def delivered(self, track_id):
+        row = self.conn.execute("SELECT status, delivered_path FROM device_track_state "
+                                "WHERE device_id = ? AND track_id = ?", (self.device, track_id)).fetchone()
+        return tuple(row) if row else None
+
+    def test_a_wanted_track_matched_by_tags_is_downloaded_at_the_files_path(self):
+        result = self.held(["Mine/ascent.flac", "Mine/other.flac"], [{"path": "Mine/ascent.flac", **self.TAGS}])
+        self.assertEqual(result, {"matched": 1, "paths": ["Mine/ascent.flac"]})
+        self.assertEqual(self.delivered(self.t1), ("downloaded", "Mine/ascent.flac"))
+
+    def test_a_matched_file_is_the_persons_own_and_never_named_in_a_deletion(self):
+        sel = sync_state.create_selection(self.conn, "artist", "Aphelion", self.user, [self.device])
+        self.held(["Mine/ascent.flac"], [{"path": "Mine/ascent.flac", **self.TAGS}])
+        self.assertEqual(self.delivered(self.t1), ("downloaded", "Mine/ascent.flac"))
+        selection_store.delete_selection(self.conn, sel)
+        sync_state.recompute_device_state(self.conn, self.device)
+        self.assertIsNone(self.delivered(self.t1))
+        to_delete = sync_state.get_changes(self.conn, self.device)["to_delete"]
+        self.assertNotIn("Mine/ascent.flac", [d["relative_path"] for d in to_delete])
+        self.assertNotIn(self.t1, [d["track_id"] for d in to_delete])
+
+    def _switched_to_mp3(self):
+        """t1 was delivered as FLAC, then the device switched to MP3: pending
+        again under its .mp3 name, its old file still its delivered_path, as
+        the PATCH leaves it."""
+        old = "Aphelion/Event Horizon/01 - Ascent.flac"
+        self.conn.execute("UPDATE device_track_state SET status = 'pending', delivered_path = ? "
+                          "WHERE device_id = ? AND track_id = ?", (old, self.device, self.t1))
+        self.conn.execute("UPDATE devices SET transcode_format = 'mp3_320' WHERE id = ?", (self.device,))
+        self.conn.commit()
+        return old
+
+    def test_after_a_format_switch_trobars_old_file_is_not_taken_for_the_track(self):
+        old = self._switched_to_mp3()
+        for tagged in ([], [{"path": old, **self.TAGS}]):  # by its path, and by its tags
+            with self.subTest(tagged=bool(tagged)):
+                self.assertEqual(self.held([old], tagged), {"matched": 0, "paths": []})
+                self.assertEqual(self.delivered(self.t1), ("pending", old))
+        changes = sync_state.get_changes(self.conn, self.device)
+        self.assertEqual([t["relative_path"] for t in changes["to_download"]],
+                         ["Aphelion/Event Horizon/01 - Ascent.mp3"])
+
+    def test_after_a_format_switch_the_new_file_names_the_one_it_replaces(self):
+        old = self._switched_to_mp3()
+        [item] = sync_state.get_changes(self.conn, self.device)["to_download"]
+        self.assertEqual((item["relative_path"], item["replaces"]),
+                         ("Aphelion/Event Horizon/01 - Ascent.mp3", old))
+        # Once the MP3 is acked, its name is the delivered one: nothing left to replace.
+        device_store.ack(self.conn, self.device, self.t1, "downloaded", 1000)
+        self.assertEqual(self.delivered(self.t1), ("downloaded", "Aphelion/Event Horizon/01 - Ascent.mp3"))
+        self.assertEqual(sync_state.get_changes(self.conn, self.device)["to_download"], [])
+
+    def test_a_track_never_delivered_replaces_nothing(self):
+        self.conn.execute("UPDATE device_track_state SET status = 'pending', delivered_path = NULL "
+                          "WHERE device_id = ? AND track_id = ?", (self.device, self.t1))
+        self.conn.commit()
+        [item] = sync_state.get_changes(self.conn, self.device)["to_download"]
+        self.assertNotIn("replaces", item)
+
+    def test_a_pending_track_under_its_own_name_replaces_nothing(self):
+        # Sent again under the same name (a missing file queued again): the
+        # client overwrites it, there is no other file to offer.
+        name = sync_state.get_changes(self.conn, self.device)["to_download"][0]["relative_path"]
+        self.conn.execute("UPDATE device_track_state SET status = 'pending', delivered_path = ? "
+                          "WHERE device_id = ? AND track_id = ?", (name, self.device, self.t1))
+        self.conn.commit()
+        [item] = sync_state.get_changes(self.conn, self.device)["to_download"]
+        self.assertNotIn("replaces", item)
+
+    def test_a_name_that_differs_only_by_case_replaces_nothing(self):
+        # Delivered before a retag changed the title's case, then queued
+        # again: on case-insensitive storage that is the file being written.
+        name = sync_state.get_changes(self.conn, self.device)["to_download"][0]["relative_path"]
+        self.conn.execute("UPDATE device_track_state SET status = 'pending', delivered_path = ? "
+                          "WHERE device_id = ? AND track_id = ?", (name.lower(), self.device, self.t1))
+        self.conn.commit()
+        self.assertNotEqual(name.lower(), name)
+        [item] = sync_state.get_changes(self.conn, self.device)["to_download"]
+        self.assertNotIn("replaces", item)
+
+    def test_after_a_format_switch_the_persons_own_copy_still_counts(self):
+        old = self._switched_to_mp3()
+        result = self.held([old, "Mine/ascent.mp3"], [{"path": old, **self.TAGS},
+                                                      {"path": "Mine/ascent.mp3", **self.TAGS}])
+        self.assertEqual(result, {"matched": 1, "paths": ["Mine/ascent.mp3"]})
+
+    def test_after_a_format_switch_a_file_matched_before_is_still_the_persons(self):
+        mine = [{"path": "Mine/ascent.flac", **self.TAGS}]
+        self.assertEqual(self.held(["Mine/ascent.flac"], mine)["matched"], 1)
+        # The switch as the PATCH runs it: every downloaded row back to pending.
+        self.conn.execute("UPDATE devices SET transcode_format = 'mp3_320' WHERE id = ?", (self.device,))
+        self.conn.execute("UPDATE device_track_state SET status = 'pending', bytes_on_device = NULL "
+                          "WHERE device_id = ? AND status = 'downloaded'", (self.device,))
+        self.conn.commit()
+        self.assertEqual(self.held(["Mine/ascent.flac"], mine), {"matched": 1, "paths": ["Mine/ascent.flac"]})
+        self.assertEqual(self.delivered(self.t1), ("downloaded", "Mine/ascent.flac"))
+        self.assertEqual(sync_state.get_changes(self.conn, self.device)["to_download"], [])
+
+    def test_a_wanted_track_matched_by_path(self):
+        result = self.held(["Aphelion/Event Horizon/01 - Ascent.flac"])
+        self.assertEqual(result["paths"], ["Aphelion/Event Horizon/01 - Ascent.flac"])
+        self.assertEqual(self.delivered(self.t1)[0], "downloaded")
+
+    def test_a_track_the_device_doesnt_want_is_never_matched(self):
+        bloom = {"artist": "Aphelion", "album": "Event Horizon", "title": "Bloom", "duration": 200}
+        result = self.held(["Aphelion/Event Horizon/02 - Bloom.flac", "Mine/bloom.flac"],
+                           [{"path": "Mine/bloom.flac", **bloom}])
+        self.assertEqual(result, {"matched": 0, "paths": []})
+        self.assertIsNone(self.delivered(self.t2))
+
+    def test_an_unwanted_twin_still_makes_the_tags_ambiguous(self):
+        twin = _make_track(self.conn, "Aphelion", "Event Horizon", "Ascent", "Aphelion/EH deluxe/1.flac")
+        self.conn.execute("UPDATE tracks SET duration = 241 WHERE id = ?", (twin,))
+        self.conn.commit()
+        self.assertEqual(self.held(["Mine/ascent.flac"], [{"path": "Mine/ascent.flac", **self.TAGS}])["matched"], 0)
+
+    def test_a_twin_the_device_already_holds_is_accounted_for(self):
+        twin = _make_track(self.conn, "Aphelion", "Event Horizon", "Ascent", "Aphelion/EH deluxe/1.flac")
+        self.conn.execute("UPDATE tracks SET duration = 241 WHERE id = ?", (twin,))
+        self.conn.execute("INSERT INTO device_track_state (device_id, track_id, status) VALUES (?, ?, 'downloaded')",
+                          (self.device, twin))
+        self.conn.commit()
+        result = self.held(["Mine/ascent.flac"], [{"path": "Mine/ascent.flac", **self.TAGS}])
+        self.assertEqual(result["paths"], ["Mine/ascent.flac"])
+        self.assertEqual(self.delivered(self.t1), ("downloaded", "Mine/ascent.flac"))
+
+    def test_many_files_are_matched_in_linear_time(self):
+        # Every listed file tagged, one wanted: 4x the files must not take
+        # 16x the time (a set rebuilt per entry did: 0.08 s at 2,000, 2 s
+        # at 8,000).
+        import time
+
+        def run(n):
+            paths = [f"Mine/{i}.flac" for i in range(n)]
+            tagged = [{"path": p, "artist": "Nobody", "album": "None", "title": p, "duration": 10} for p in paths]
+            start = time.perf_counter()
+            self.held(paths, tagged)
+            return time.perf_counter() - start
+
+        run(500)  # warm up
+        small, large = run(2000), run(8000)
+        # Linear measures about 4.7x (0.005 s, 0.022 s); the quadratic one took 2 s.
+        self.assertLess(large, max(small, 0.05) * 10)
+
+    def test_tags_for_a_file_not_listed_count_for_nothing(self):
+        self.assertEqual(self.held([], [{"path": "Mine/ascent.flac", **self.TAGS}])["matched"], 0)
+        self.assertEqual(self.delivered(self.t1), ("pending", None))
+
+    def test_nothing_wanted_nothing_matched_and_the_rest_is_left_alone(self):
+        self.conn.execute("UPDATE devices SET unknown_track_count = 4 WHERE id = ?", (self.device,))
+        self.conn.commit()
+        self.held(["Mine/ascent.flac", "x/y.flac"], [{"path": "Mine/ascent.flac", **self.TAGS}])
+        row = self.conn.execute("SELECT unknown_track_count, source_of_truth FROM devices WHERE id = ?",
+                                (self.device,)).fetchone()
+        self.assertEqual(tuple(row), (4, "server"))
+        self.conn.execute("UPDATE device_track_state SET status = 'removed'")
+        self.conn.commit()
+        self.assertEqual(self.held(["Mine/ascent.flac"], [{"path": "Mine/ascent.flac", **self.TAGS}]),
+                         {"matched": 0, "paths": []})
 
 class DeviceUnknownTracksTests(unittest.TestCase):
     """#161: unmatched manifest paths are persisted as reviewable device extras
@@ -1067,6 +1707,32 @@ class DeviceSizeEstimateTests(unittest.TestCase):
                          60 * 40_000 + 256 * 1024)
         self.assertEqual(sync_state._device_size_estimate(_est_row(5_000_000, "a/x.m4a", 60.0, 0), "mp3_320"),
                          5_000_000)
+
+    def test_an_opus_source_is_estimated_at_the_lower_bitrate(self):
+        # 1,920,000 bytes over 60 s is 256 kbit/s: on an mp3_128 device it
+        # becomes 128 kbit/s, 16,000 B/s. On mp3_320 it stays at its own
+        # bitrate, which the cap at the original size covers.
+        self.assertEqual(sync_state._device_size_estimate(_est_row(1_920_000, "a/x.opus", 60.0, 0), "mp3_128"),
+                         60 * 16_000 + 256 * 1024)
+        self.assertEqual(sync_state._device_size_estimate(_est_row(1_920_000, "a/x.opus", 60.0, 0), "mp3_320"),
+                         1_920_000)
+        self.assertEqual(sync_state._device_size_estimate(_est_row(1_920_000, "a/x.opus", 60.0, 0), None),
+                         1_920_000)
+
+    def test_an_opus_source_between_mp3_bitrates_is_never_estimated_below_its_transcode(self):
+        # 130 kbit/s over 240 s on an MP3 320 device: encoded at 128 kbit/s,
+        # so the MP3 is 3,840,000 bytes plus its tags, under the source's
+        # 3,900,000, and the estimate (the size) is not below it.
+        size, duration = 3_900_000, 240.0
+        row = _est_row(size, "a/x.opus", duration, 0)
+        kbps = sync_state.transcode_kbps(row, "mp3_320")
+        self.assertEqual(kbps, 128)
+        self.assertGreaterEqual(sync_state._device_size_estimate(row, "mp3_320"), int(duration * kbps * 125))
+        for source_kbps in (97, 130, 161, 200, 255):
+            with self.subTest(source_kbps=source_kbps):
+                row = _est_row(source_kbps * 125 * 240, "a/x.opus", 240.0, 0)
+                self.assertGreaterEqual(sync_state._device_size_estimate(row, "mp3_320"),
+                                        240 * sync_state.transcode_kbps(row, "mp3_320") * 125)
 
     def test_missing_duration_falls_back_to_original(self):
         self.assertEqual(
@@ -1522,11 +2188,11 @@ class AutofitStatusTests(unittest.TestCase):
 
 
 class SyncStatusTests(unittest.TestCase):
-    """trobar-server#229: sync_status() must reflect actual track-transfer
-    activity (device_track_state), never devices.last_seen_at — that
-    column bumps on any authenticated call, including one that found
-    nothing to do, which would make an in-progress/never-synced device
-    look "just synced"."""
+    """sync_status(): pending_count is the tracks still queued for download;
+    last_synced_at is only what the device itself confirmed, its last
+    applied ack and its last finished sync. Never the track rows' own times,
+    which the server changes too, nor devices.last_seen_at, which moves on
+    any authenticated call."""
 
     def setUp(self):
         self.conn = _make_conn()
@@ -1540,6 +2206,13 @@ class SyncStatusTests(unittest.TestCase):
             (self.device, track_id, status, updated_at),
         )
         self.conn.commit()
+
+    def _set_device(self, column: str, value: str | None) -> None:
+        self.conn.execute(f"UPDATE devices SET {column} = ? WHERE id = ?", (value, self.device))
+        self.conn.commit()
+
+    def _stamp(self) -> str:
+        return self.conn.execute("SELECT last_ack_at FROM devices WHERE id = ?", (self.device,)).fetchone()[0]
 
     def test_never_had_anything_to_sync(self):
         self.assertEqual(
@@ -1557,34 +2230,71 @@ class SyncStatusTests(unittest.TestCase):
             {"pending_count": 2, "last_synced_at": None},
         )
 
-    def test_fully_downloaded_reports_zero_pending_and_the_latest_ack_time(self):
+    def test_the_rows_own_times_do_not_count(self):
         t1 = _make_track(self.conn, "A", "H", "1", "a/1.flac")
         t2 = _make_track(self.conn, "A", "H", "2", "a/2.flac")
+        t3 = _make_track(self.conn, "A", "H", "3", "a/3.flac")
         self._set_state(t1, "downloaded", "2026-07-24 08:00:00")
-        self._set_state(t2, "downloaded", "2026-07-24 08:05:00")
+        self._set_state(t2, "removed", "2026-07-24 08:05:00")
+        self._set_state(t3, "pending", "2026-07-24 08:10:00")
         self.assertEqual(
             sync_state.sync_status(self.conn, self.device),
-            {"pending_count": 0, "last_synced_at": "2026-07-24 08:05:00"},
+            {"pending_count": 1, "last_synced_at": None},
         )
 
-    def test_mixed_pending_and_downloaded_still_counts_only_pending(self):
-        t1 = _make_track(self.conn, "A", "H", "1", "a/1.flac")
-        t2 = _make_track(self.conn, "A", "H", "2", "a/2.flac")
-        self._set_state(t1, "downloaded", "2026-07-24 08:00:00")
-        self._set_state(t2, "pending", "2026-07-24 08:05:00")
-        self.assertEqual(
-            sync_state.sync_status(self.conn, self.device),
-            {"pending_count": 1, "last_synced_at": "2026-07-24 08:00:00"},
-        )
+    def test_the_later_of_the_last_ack_and_the_last_finished_sync(self):
+        self._set_device("last_ack_at", "2026-07-24 08:00:00")
+        self._set_device("last_sync_completed_at", "2026-07-24 09:00:00")
+        self.assertEqual(sync_state.sync_status(self.conn, self.device)["last_synced_at"], "2026-07-24 09:00:00")
+        self._set_device("last_ack_at", "2026-07-24 10:00:00")
+        self.assertEqual(sync_state.sync_status(self.conn, self.device)["last_synced_at"], "2026-07-24 10:00:00")
+        self._set_device("last_sync_completed_at", None)
+        self.assertEqual(sync_state.sync_status(self.conn, self.device)["last_synced_at"], "2026-07-24 10:00:00")
 
-    def test_removed_and_excluded_also_count_as_already_synced(self):
+    def test_an_ack_of_a_copy_stamps_the_device(self):
         t1 = _make_track(self.conn, "A", "H", "1", "a/1.flac")
-        t2 = _make_track(self.conn, "A", "H", "2", "a/2.flac")
+        self._set_state(t1, "pending", "2026-07-24 08:00:00")
+        self.assertTrue(sync_state.ack(self.conn, self.device, t1, "downloaded"))
+        self.assertIsNotNone(self._stamp())
+        self.assertEqual(sync_state.sync_status(self.conn, self.device)["last_synced_at"], self._stamp())
+
+    def test_an_ack_of_a_deletion_stamps_the_device_though_its_row_goes(self):
+        t1 = _make_track(self.conn, "A", "H", "1", "a/1.flac")
         self._set_state(t1, "removed", "2026-07-24 08:00:00")
-        self._set_state(t2, "excluded", "2026-07-24 08:10:00")
+        self.assertTrue(sync_state.ack(self.conn, self.device, t1, "removed"))
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM device_track_state WHERE device_id = ?", (self.device,)).fetchone())
+        self.assertIsNotNone(self._stamp())
+        self.assertEqual(sync_state.sync_status(self.conn, self.device)["last_synced_at"], self._stamp())
+
+    def test_a_stale_ack_stamps_nothing(self):
+        t1 = _make_track(self.conn, "A", "H", "1", "a/1.flac")
+        self._set_state(t1, "removed", "2026-07-24 08:00:00")
+        # Told to delete it, the device acks a copy: the row is not in a
+        # state that ack applies to.
+        self.assertFalse(sync_state.ack(self.conn, self.device, t1, "downloaded"))
+        self.assertFalse(sync_state.ack(self.conn, self.device, t1 + 1, "removed"))
+        self.assertIsNone(self._stamp())
+
+    def test_an_ack_stamps_only_its_own_device(self):
+        other, _ = sync_state.create_device(self.conn, self.user, "card")
+        t1 = _make_track(self.conn, "A", "H", "1", "a/1.flac")
+        self._set_state(t1, "pending", "2026-07-24 08:00:00")
+        sync_state.ack(self.conn, self.device, t1, "downloaded")
+        self.assertIsNone(self.conn.execute("SELECT last_ack_at FROM devices WHERE id = ?", (other,)).fetchone()[0])
+
+    def test_unselecting_on_the_server_does_not_move_the_time(self):
+        t1 = _make_track(self.conn, "Aphelion", "Relics", "1", "a/1.flac")
+        selection = sync_state.create_selection(self.conn, "artist", "Aphelion", self.user, [self.device])
+        sync_state.ack(self.conn, self.device, t1, "downloaded")
+        self._set_device("last_ack_at", "2026-07-24 08:00:00")
+        sync_state.delete_selection(self.conn, selection)
+        self.assertEqual(self.conn.execute(
+            "SELECT status FROM device_track_state WHERE device_id = ? AND track_id = ?",
+            (self.device, t1)).fetchone()[0], "removed")
         self.assertEqual(
             sync_state.sync_status(self.conn, self.device),
-            {"pending_count": 0, "last_synced_at": "2026-07-24 08:10:00"},
+            {"pending_count": 0, "last_synced_at": "2026-07-24 08:00:00"},
         )
 
 

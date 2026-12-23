@@ -4,7 +4,7 @@
 
 // @ts-check
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
+const AxeBuilder = require("../support/axe");
 
 // An album's details: opened by a click on the album,
 // disc headings only for a multi-disc album, and a track's artist only when
@@ -166,6 +166,16 @@ test.describe("An album's details", () => {
     await cover.locator("[data-album-open]").click();
     await expect(dialog(page).getByText("Baseline")).toBeVisible();
     await expect(box).not.toBeChecked();
+  });
+
+  test("the cover view asks for the thumbnail, not the full cover", async ({ page }) => {
+    await gotoAphelion(page);
+    await page.evaluate(() => {
+      window.Alpine.$data(document.querySelector("[x-data]")).profile.cover_view_mode = "grid";
+    });
+    const img = page.locator("div.group.relative", { hasText: "Parallax" }).filter({ visible: true }).first()
+      .locator("[data-album-open] img");
+    await expect(img).toHaveAttribute("src", /\/api\/library\/cover\?artist=Aphelion&album=Parallax&v=[^&]*&size=small$/);
   });
 });
 

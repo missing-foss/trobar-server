@@ -29,6 +29,7 @@ import scanner
 import settings
 import sync_state
 import spotify_client
+import spotify_token
 import tidal_client
 import tidal_token
 from web_common import (
@@ -430,7 +431,7 @@ def tidal_callback():
             return redirect(url_for("index") + "?tidal_error=1#/profile")
         conn.execute(
             "UPDATE users SET tidal_refresh_token = ?, tidal_user_id = ?, tidal_display_name = ?, "
-            "tidal_scopes = ? WHERE id = ?",
+            "tidal_scopes = ?, tidal_link_rejected_at = NULL WHERE id = ?",
             (sealed, info["user_id"], info["display_name"], granted, user_id),
         )
         conn.commit()
@@ -466,7 +467,9 @@ def lastfm_callback():
             return redirect(url_for("index") + "?lastfm_error=1#/profile")
         linked = lastfm.get_session(app["key"], app["secret"], token, db.get_config(conn, "lastfm_api_base") or "")
         if linked is None:
-            return redirect(url_for("index") + "?lastfm_error=1#/profile")
+            # A refused app key is the server's to fix, not a retry: say so.
+            error = "refused" if lastfm.key_refused(app["key"]) else "1"
+            return redirect(url_for("index") + f"?lastfm_error={error}#/profile")
         try:
             stored = credential_store.encrypt(linked["key"], user_id, "lastfm_session")
         except credential_store.CredentialKeyError:
@@ -529,9 +532,16 @@ def spotify_callback():
         info = spotify_client.get_current_user(access_token)
         if info["status"] != "ok":
             return redirect(url_for("index") + "?spotify_error=1#/profile")
+        try:
+            sealed = spotify_token.seal(refresh_token, user_id)
+        except credential_store.CredentialKeyError:
+            # The key file can't be used: refuse the link, as for Tidal, rather
+            # than store it unencrypted. A link already there stays.
+            return redirect(url_for("index") + "?spotify_error=1#/profile")
         conn.execute(
-            "UPDATE users SET spotify_refresh_token = ?, spotify_user_id = ?, spotify_display_name = ? WHERE id = ?",
-            (refresh_token, info["user_id"], info["display_name"], user_id),
+            "UPDATE users SET spotify_refresh_token = ?, spotify_user_id = ?, spotify_display_name = ?, "
+            "spotify_linked_at = datetime('now'), spotify_link_rejected_at = NULL WHERE id = ?",
+            (sealed, info["user_id"], info["display_name"], user_id),
         )
         conn.commit()
         return redirect(url_for("index") + "#/profile")

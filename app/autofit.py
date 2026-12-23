@@ -19,7 +19,7 @@ import sqlite3
 from typing import TypedDict
 
 from db import _new_id
-from device_store import _is_lossless
+from device_store import wants_transcode
 from selection_store import required_track_ids_for_device
 
 _log = logging.getLogger(__name__)
@@ -122,8 +122,12 @@ def _device_size_estimate(row, transcode_format: str | None) -> int:
     device: the transcoded estimate when the device transcodes it, else its
     size."""
     size, duration = row["size"], row["duration"]
+    # A lossy source (Opus) is encoded at no more than its own bitrate
+    # (device_store.transcode_kbps rounds down), so it takes no more than its
+    # size and the cap below covers it. Not below 32 kbit/s, the lowest MP3
+    # bitrate: a source that low is undercounted, as speech, not music, is.
     bps = _TRANSCODE_BYTES_PER_SEC.get(transcode_format or "")
-    if bps and duration and _is_lossless(row):
+    if bps and duration and wants_transcode(row, transcode_format):
         return min(size, int(duration * bps) + _EST_SLACK_BYTES)
     return size
 

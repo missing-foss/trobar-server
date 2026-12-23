@@ -43,6 +43,7 @@ import emby_client
 import filesystem_client
 import identity
 import jellyfin_client
+import jellyfin_link
 import jobs
 import lidarr_requests
 # The sink modules are reached through mirror_sinks; tests still patch them
@@ -54,13 +55,20 @@ import mirror_music_assistant  # noqa: F401
 import mirror_plex  # noqa: F401
 import mirror_notes
 import mirror_sinks
+import spotify_mirror
 import mirror_subsonic  # noqa: F401
 import music_assistant_client
+import plex_client
+import plex_link
+import plex_member
+import provider_config
 import roon_client
 import rule_playlists
 import source_health
 import spotify_client
 import spotify_public_client
+import spotify_public_removal
+import spotify_token
 import subsonic_client
 import tidal_public_client
 import sync_state
@@ -441,6 +449,11 @@ def _target_listing(conn, target_id: str, client) -> list[dict] | None:
     for pl in listing["playlists"]:
         add(pl, None, {})
     column = PER_USER_COLUMNS.get(target_id)
+    # Connected by Quick Connect, Jellyfin is read as one user: its sync reads
+    # no member's own playlists, so none can be carried over to. An unsaved
+    # API key, read through first, does read them.
+    if target_id == "jellyfin" and provider_config.override("jellyfin") is None and jellyfin_link.is_linked(conn):
+        column = None
     if column:
         for user in conn.execute(
                 f"SELECT id, {column} AS mapped FROM users WHERE {column} IS NOT NULL").fetchall():
@@ -730,13 +743,17 @@ def _sync_one_playlist(
         owner_changed = row["owner_user_id"] != owner_user_id
         shared_clause = ", shared = 0" if owner_changed else ""
         became_private = bool(source_private) and not row["source_private"]
-        conn.execute(
+        # Still this provider's row: one kept as a member's own playlist
+        # since it was read above (spotify_keep.convert_own) is theirs now,
+        # and this sync must neither take it back nor rewrite its entries.
+        if conn.execute(
             f"UPDATE playlists SET title = ?, source_provider = ?, source_playlist_id = ?, "
             f"owner_user_id = ?{shared_clause}, source_owner = ?, source_private = ?, "
-            f"last_synced_at = datetime('now') WHERE id = ?",
+            f"last_synced_at = datetime('now') WHERE id = ? AND source_provider = ?",
             (title, provider_id, source_playlist_id, owner_user_id, source_owner,
-             int(source_private), playlist_id),
-        )
+             int(source_private), playlist_id, provider_id),
+        ).rowcount == 0:
+            return None
         if (owner_changed and owner_user_id is not None) or became_private:
             # Now private to its new owner, or to admins: whoever else had it
             # on a device can no longer see it, so it goes from there, as
@@ -802,6 +819,10 @@ def _sync_one_playlist(
     # module's own never-raises contract) -- one failing never blocks
     # any other or this playlist's own sync. This commits the playlist first:
     # the sinks' network calls must not run with the write lock held.
+    # A Spotify playlist the member's account didn't make may not be
+    # mirrored (spotify_mirror.py): its mirrors stop here, before the writes.
+    if provider_id == spotify_mirror.PROVIDER:
+        spotify_mirror.stop_followed(conn, playlist_id)
     mirror_sinks.write_all(conn, playlist_id, mirror_caches, with_caches=True)
     # Requests this playlist's missing ALBUMS from Lidarr. Queued rather than
     # run here: each album is a Lidarr round trip. See lidarr_requests.py.
@@ -1195,6 +1216,19 @@ def revoke_non_owner_selections(conn, playlist_id: int, owner_user_id: int | Non
     return len(rows)
 
 
+def _spotify_app_refused(conn, user_row) -> None:
+    """Spotify refused the app's credentials during this member's turn: the
+    link stays, with its token, and is stamped as ended from the first
+    refusal on, not again at every sync. Not for a member who disconnected
+    meanwhile."""
+    conn.execute(
+        "UPDATE users SET spotify_link_rejected_at = datetime('now') "
+        "WHERE id = ? AND spotify_refresh_token IS NOT NULL AND spotify_link_rejected_at IS NULL",
+        (user_row["id"],),
+    )
+    conn.commit()
+
+
 def _source_failed(failures: list[dict], provider_id: str, user_row, reason) -> None:
     """Records that one linked account's source failed this run, for the job's
     result and the log. A linked account that fails every sync must not look
@@ -1450,10 +1484,17 @@ def _sync_playlists(provider, provider_id: str, report=None) -> dict:
     tidal_tokens: dict[int, str] = {}
     # #10 Part B: same per-owner protection for Spotify (see the Spotify block).
     spotify_failed_user_ids: set[int] = set()
+    # Members whose own Plex playlists weren't read this run: theirs stay.
+    plex_failed_user_ids: set[int] = set()
     # Same protection for URL subscriptions, keyed on the subscription
     # rather than on a user: one subscription failing must not remove the
     # playlist it produced, and a user may hold several.
     subscription_failed_ids: set[str] = set()
+    # The same per-owner protection for members mapped to their own
+    # Jellyfin or Emby account: a member whose listing failed keeps their
+    # rows until a sync reads them.
+    jellyfin_failed_user_ids: set[int] = set()
+    emby_failed_user_ids: set[int] = set()
     # #128: only providers we authoritatively listed this run are eligible for
     # stale-cleanup. The primary joins only when its listing succeeded;
     # filesystem/tidal add themselves below on their own success.
@@ -1606,14 +1647,24 @@ def _sync_playlists(provider, provider_id: str, report=None) -> dict:
             mapped = conn.execute(
                 "SELECT id, username, jellyfin_user_id FROM users WHERE jellyfin_user_id IS NOT NULL"
             ).fetchall()
+            # Connected by Quick Connect, the source reads as one user, and
+            # only that user's playlists are read with it: members' own wait,
+            # kept, for an API key (jellyfin_link.py). Not a failure to report.
+            quick_connected = jellyfin_link.is_linked(conn)
             for user_row in mapped:
+                if quick_connected:
+                    jellyfin_failed_user_ids.add(user_row["id"])
+                    continue
                 mapped_user_id = user_row["jellyfin_user_id"]
                 user_listing = jellyfin_client.list_playlists(user_id=mapped_user_id)
                 health.append(source_health.outcome(
                     source_health.MEMBER_LISTING, "jellyfin", user_listing["status"] == "ok",
                     user_listing.get("reason"), user_id=user_row["id"]))
                 if user_listing["status"] != "ok":
-                    continue  # mapped user id stale / transient error — retry next sync
+                    # Mapped user id stale or a transient error: retry next
+                    # sync, and keep this member's rows until then.
+                    jellyfin_failed_user_ids.add(user_row["id"])
+                    continue
                 for pl in user_listing["playlists"]:
                     src_id, title = pl["id"], pl["title"]
                     key = _playlist_key("jellyfin", src_id, title)
@@ -1646,7 +1697,10 @@ def _sync_playlists(provider, provider_id: str, report=None) -> dict:
                     source_health.MEMBER_LISTING, "emby", user_listing["status"] == "ok",
                     user_listing.get("reason"), user_id=user_row["id"]))
                 if user_listing["status"] != "ok":
-                    continue  # mapped user id stale / transient error — retry next sync
+                    # Mapped user id stale or a transient error: retry next
+                    # sync, and keep this member's rows until then.
+                    emby_failed_user_ids.add(user_row["id"])
+                    continue
                 for pl in user_listing["playlists"]:
                     src_id, title = pl["id"], pl["title"]
                     key = _playlist_key("emby", src_id, title)
@@ -1667,6 +1721,52 @@ def _sync_playlists(provider, provider_id: str, report=None) -> dict:
                     playlist_count += 1
                     track_count += outcome[0]
                     matched_count += outcome[1]
+
+        # Members' own Plex accounts (plex_member.py): each member's
+        # playlists, read with their own key to the library's server, are
+        # theirs. After the household pass, so a playlist the library's own
+        # account also lists stays the household's. A key given for
+        # another server than the one at the library's URL now reads
+        # nothing: the member's playlists stay as they are until it does.
+        # Only once the household's listing was read, and never a playlist
+        # it lists, synced or not: a member who holds the library's own
+        # account would otherwise take a household playlist whenever its
+        # tracks failed to read.
+        if provider is plex_client:
+            with_rows = plex_member.members(conn)
+            here = plex_link.server_at(plex_member.source_url(conn)) if with_rows and primary_ok else None
+            household_keys = {_playlist_key("plex", pl["id"], pl["title"])
+                              for pl in listing["playlists"]} if primary_ok else set()
+            read_ok: set[int] = set()
+            for member in plex_member.connected(conn):
+                if here is None or member["server_id"] != here:
+                    continue
+                user_listing = plex_client.list_playlists(member=member["user_id"])
+                health.append(source_health.outcome(
+                    source_health.MEMBER_LISTING, "plex", user_listing["status"] == "ok",
+                    user_listing.get("reason"), user_id=member["user_id"]))
+                if user_listing["status"] != "ok":
+                    continue
+                read_ok.add(member["user_id"])
+                for pl in user_listing["playlists"]:
+                    src_id, title = pl["id"], pl["title"]
+                    key = _playlist_key("plex", src_id, title)
+                    listed_keys.add(key)
+                    if key in seen_keys or key in household_keys:
+                        continue
+                    checkpoint()
+                    outcome = _sync_one_playlist(
+                        conn, plex_client, "plex", title, source_playlist_id=src_id,
+                        owner_user_id=member["user_id"], member=member["user_id"],
+                        mirror_caches=mirror_caches,
+                    )
+                    if outcome is None:
+                        continue
+                    seen_keys.add(key)
+                    playlist_count += 1
+                    track_count += outcome[0]
+                    matched_count += outcome[1]
+            plex_failed_user_ids |= with_rows - read_ok
 
         # #21: direct per-user Tidal accounts, always merged in regardless
         # of which provider is active — a separate, parallel playlist
@@ -1729,7 +1829,8 @@ def _sync_playlists(provider, provider_id: str, report=None) -> dict:
                     # synced is deleted on the strength of a revoked token.
                     conn.execute(
                         "UPDATE users SET tidal_refresh_token = NULL, tidal_user_id = NULL, "
-                        "tidal_display_name = NULL, tidal_scopes = NULL WHERE id = ?",
+                        "tidal_display_name = NULL, tidal_scopes = NULL, "
+                        "tidal_link_rejected_at = datetime('now') WHERE id = ?",
                         (user_row["id"],),
                     )
                     conn.commit()
@@ -1814,37 +1915,106 @@ def _sync_playlists(provider, provider_id: str, report=None) -> dict:
                 "SELECT id, spotify_refresh_token FROM users "
                 "WHERE spotify_refresh_token IS NOT NULL"
             ).fetchall()
+            # The quota is the app's, shared by every member: once Spotify
+            # says it is spent, nothing more is asked of Spotify this sync.
+            quota_spent = False
+            # Spotify refusing the app's own credentials is the same answer
+            # for every member: once it says so, nobody else is asked.
+            app_refused = False
             for user_row in linked:
+                # Each member's turn may come long after the list was read.
+                # One who disconnected in between is not read again.
+                if conn.execute("SELECT 1 FROM users WHERE id = ? AND spotify_refresh_token IS NOT NULL",
+                                (user_row["id"],)).fetchone() is None:
+                    continue
+                if quota_spent:
+                    spotify_failed_user_ids.add(user_row["id"])
+                    _source_failed(source_failures, "spotify", user_row, spotify_client.QUOTA_EXCEEDED)
+                    continue
+                if app_refused:
+                    _spotify_app_refused(conn, user_row)
+                    spotify_failed_user_ids.add(user_row["id"])
+                    _source_failed(source_failures, "spotify", user_row, "app_refused")
+                    continue
                 try:
+                    refresh_token = spotify_token.unseal(user_row["spotify_refresh_token"], user_row["id"])
+                except credential_store.CredentialKeyError:
+                    # The key file exists and can't be used: a fault to fix,
+                    # not a lost key. The token is kept, as for a transient
+                    # failure, and the next sync tries again.
+                    spotify_failed_user_ids.add(user_row["id"])
+                    _source_failed(source_failures, "spotify", user_row, "credential_key_unusable")
+                    continue
+                try:
+                    if refresh_token is None:
+                        # Stored, but it can't be decrypted: the credential key
+                        # was lost or changed. Handled like a token Spotify
+                        # rejects, below, under a reason of its own.
+                        raise spotify_client.SpotifyAuthError("the stored refresh token can't be decrypted")
                     access_token, new_refresh_token = spotify_client.refresh_access_token(
-                        sp_client_id, sp_client_secret, user_row["spotify_refresh_token"]
+                        sp_client_id, sp_client_secret, refresh_token
                     )
                 except spotify_client.SpotifyAuthError:
-                    # Revoked/expired — clear the link (Profile shows "reconnect")
+                    # Revoked/expired — drop the token (Profile shows "reconnect")
                     # but protect this user's rows from cleanup this run.
+                    # They are deleted 5 days later unless the member
+                    # reconnects (spotify_expiry.py); the account's id and
+                    # name stay until then, for Keep a copy and the card.
+                    # Not for a member who disconnected meanwhile: their
+                    # playlists are already being deleted, and a refusal
+                    # would keep them.
                     conn.execute(
-                        "UPDATE users SET spotify_refresh_token = NULL, spotify_user_id = NULL, "
-                        "spotify_display_name = NULL WHERE id = ?",
+                        "UPDATE users SET spotify_refresh_token = NULL, "
+                        "spotify_link_rejected_at = datetime('now') "
+                        "WHERE id = ? AND spotify_refresh_token IS NOT NULL",
                         (user_row["id"],),
                     )
                     conn.commit()
                     spotify_failed_user_ids.add(user_row["id"])
-                    _source_failed(source_failures, "spotify", user_row, "token_rejected")
+                    _source_failed(source_failures, "spotify", user_row,
+                                   "token_unreadable" if refresh_token is None else "token_rejected")
+                    continue
+                except spotify_client.SpotifyAppAuthError:
+                    # The admin's credentials, not the member's token: keep the
+                    # token, as when the app isn't set up (spotify_expiry.py),
+                    # so the link works again once the admin enters the right
+                    # ones. Until then its playlists are counted down to
+                    # deletion like any ended link's.
+                    app_refused = True
+                    _spotify_app_refused(conn, user_row)
+                    spotify_failed_user_ids.add(user_row["id"])
+                    _source_failed(source_failures, "spotify", user_row, "app_refused")
                     continue
                 except spotify_client.SpotifyTransientError as e:
                     spotify_failed_user_ids.add(user_row["id"])
                     _source_failed(source_failures, "spotify", user_row, e)
                     continue
-                if new_refresh_token != user_row["spotify_refresh_token"]:
+                # Spotify took the app's credentials again: a link the app's
+                # refusal had ended works again.
+                conn.execute(
+                    "UPDATE users SET spotify_link_rejected_at = NULL "
+                    "WHERE id = ? AND spotify_refresh_token IS NOT NULL AND spotify_link_rejected_at IS NOT NULL",
+                    (user_row["id"],),
+                )
+                conn.commit()
+                # Compared with the decrypted token, not the stored one: a
+                # sealed value never equals a plain token, and every sync
+                # would write it again.
+                if new_refresh_token != refresh_token:
+                    # Only while still linked: a member who disconnected
+                    # since this sync read the list must not be linked
+                    # again by it.
                     conn.execute(
-                        "UPDATE users SET spotify_refresh_token = ? WHERE id = ?",
-                        (new_refresh_token, user_row["id"]),
+                        "UPDATE users SET spotify_refresh_token = ? WHERE id = ? "
+                        "AND spotify_refresh_token IS NOT NULL",
+                        (spotify_token.seal_for_rotation(new_refresh_token, user_row["id"]), user_row["id"]),
                     )
                     conn.commit()
 
                 # /me/playlists is scoped to the token's user — no id needed.
                 sp_listing = spotify_client.list_playlists(access_token)
                 if sp_listing["status"] != "ok":
+                    quota_spent = sp_listing.get("reason") == spotify_client.QUOTA_EXCEEDED
                     spotify_failed_user_ids.add(user_row["id"])
                     _source_failed(source_failures, "spotify", user_row, sp_listing.get("reason"))
                     continue  # transient error — retry next sync
@@ -1853,13 +2023,23 @@ def _sync_playlists(provider, provider_id: str, report=None) -> dict:
                     src_id, title = pl["id"], pl["title"]
                     key = _playlist_key("spotify", src_id, title)
                     listed_keys.add(key)
-                    if key in seen_keys:
+                    if key in seen_keys or quota_spent:
                         continue
                     checkpoint()
+                    # Fetched here rather than inside _sync_one_playlist, so a
+                    # spent quota is seen and the rest of the listing skipped.
+                    fetched = spotify_client.get_playlist_tracks(
+                        title, src_id, access_token=access_token)
+                    if fetched.get("reason") == spotify_client.QUOTA_EXCEEDED:
+                        # The listing was read, so its rows are protected
+                        # already; one gone from it may still be removed.
+                        quota_spent = True
+                        _source_failed(source_failures, "spotify", user_row, spotify_client.QUOTA_EXCEEDED)
+                        continue
                     outcome = _sync_one_playlist(
                         conn, spotify_client, "spotify", title, source_playlist_id=src_id,
-                        owner_user_id=user_row["id"], access_token=access_token,
-                        mirror_caches=mirror_caches,
+                        owner_user_id=user_row["id"], mirror_caches=mirror_caches,
+                        prefetched=fetched, source_owner=pl.get("owner"),
                     )
                     if outcome is None:
                         unread += 1
@@ -1887,6 +2067,10 @@ def _sync_playlists(provider, provider_id: str, report=None) -> dict:
         # and no listing failure to distinguish from an empty listing --
         # the fetch either produces the playlist or reports why not, and
         # sync_one_subscription records that on the row.
+        #
+        # The one exception is Spotify's links: on an install with a
+        # Spotify app they are removed here, never read.
+        spotify_public_removal.remove_all(conn)
         subscriptions = conn.execute(
             "SELECT id, owner_user_id, provider, external_id, title "
             "FROM playlist_subscriptions ORDER BY id"
@@ -1957,6 +2141,14 @@ def _sync_playlists(provider, provider_id: str, report=None) -> dict:
                 continue
             # #10: same per-owner protection for Spotify rows.
             if row["source_provider"] == "spotify" and row["owner_user_id"] in spotify_failed_user_ids:
+                continue
+            # Same for a member whose own Jellyfin or Emby listing failed.
+            if row["source_provider"] == "jellyfin" and row["owner_user_id"] in jellyfin_failed_user_ids:
+                continue
+            if row["source_provider"] == "emby" and row["owner_user_id"] in emby_failed_user_ids:
+                continue
+            # And for a member's own Plex playlists (plex_member.py).
+            if row["source_provider"] == "plex" and row["owner_user_id"] in plex_failed_user_ids:
                 continue
             # Same for a subscription whose fetch failed this run.
             if row["source_provider"] in _SUBSCRIPTION_CLIENTS \

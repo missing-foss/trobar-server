@@ -71,7 +71,7 @@ cooperation needed from either device:
 
 1. Pair the new device normally first (it needs to already exist before you
    can transfer anything onto it).
-2. On the new device's card on the **Devices** tab, click **"Replaces…"**
+2. On the new device's card on the **Devices** tab, click **"Replaces a device…"**
    and pick the old device from the list.
 3. Confirm. The new device inherits the old one's assigned selections and
    per-device settings (transcode format, storage limit, auto-fit, artist
@@ -158,7 +158,7 @@ unneeded .
 
 A **dying or already-dead card** is a different situation — there's nothing
 left to move. That's the [device-to-device transfer](#client-replaced-server-intact)
-case instead: pair the new card fresh, then use "Replaces…" on the new
+case instead: pair the new card fresh, then use "Replaces a device…" on the new
 card's entry and pick the old card, to carry over its selections and settings; the files themselves
 need a full re-sync onto the new card, same as any other replaced device
 where "already has these files" is left unchecked.

@@ -55,7 +55,7 @@ _SPLIT = {selection_store: [
     "device_playlist_filenames", "device_playlist_ids", "fs_segment", "get_changes",
     "legacy_device_path", "list_device_unknown_tracks", "on_device_path", "record_device_manifest",
     "redeem_enrollment_grant", "resolve_card_entry", "resolve_missing_tracks",
-    "set_device_unknown_adopted", "sync_status", "transfer_device", "wants_transcode",
+    "set_device_unknown_adopted", "sync_status", "transfer_device", "wants_transcode", "transcode_kbps",
 ]}
 
 

@@ -1,0 +1,266 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "components": [
+    {
+      "type": "library",
+      "name": "alpinejs",
+      "version": "3.14.9",
+      "purl": "pkg:npm/alpinejs@3.14.9",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/alpinejs/alpine"
+        }
+      ],
+      "properties": [
+        {
+          "name": "trobar:file",
+          "value": "app/static/js/alpine-3.14.9.min.js sha256:3ed1eed252488921df65e363d6715deb04d7f92aaedb9e52199fdf73cb1e0ad3"
+        }
+      ],
+      "bom-ref": "vendored:alpinejs"
+    },
+    {
+      "type": "library",
+      "name": "chart.js",
+      "version": "4.5.1",
+      "purl": "pkg:npm/chart.js@4.5.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/chartjs/Chart.js"
+        }
+      ],
+      "properties": [
+        {
+          "name": "trobar:file",
+          "value": "app/static/js/chart-4.5.1.min.js sha256:48444a82d4edcb5bec0f1965faacdde18d9c17db3063d042abada2f705c9f54a"
+        }
+      ],
+      "bom-ref": "vendored:chart.js"
+    },
+    {
+      "type": "library",
+      "name": "qrcode",
+      "version": "1.4.4",
+      "purl": "pkg:npm/qrcode@1.4.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/soldair/node-qrcode"
+        }
+      ],
+      "properties": [
+        {
+          "name": "trobar:file",
+          "value": "app/static/js/qrcode-1.4.4.min.js sha256:0e1769a0feb8c5c87f16bcfc0a2050135d9e9f9e4d5fe46194f19183a2969b9b"
+        }
+      ],
+      "bom-ref": "vendored:qrcode"
+    },
+    {
+      "type": "library",
+      "name": "tailwindcss",
+      "version": "3.4.19",
+      "purl": "pkg:npm/tailwindcss@3.4.19",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/tailwindlabs/tailwindcss"
+        }
+      ],
+      "description": "The CSS in app/static/css/tailwind.css, built by this version's standalone CLI from the templates.",
+      "properties": [
+        {
+          "name": "trobar:built",
+          "value": "app/static/css/tailwind.css"
+        }
+      ],
+      "bom-ref": "vendored:tailwindcss"
+    },
+    {
+      "type": "file",
+      "name": "Space Mono",
+      "version": "1.003",
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/googlefonts/spacemono"
+        }
+      ],
+      "properties": [
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/i7dMIFZifjKcF5UAWdDRaPpZUFWaHg.woff2 sha256:2d46bd159b53f55c41167a4f1540a074649464194fd1e416f5b4694a6c0f282c"
+        },
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/i7dMIFZifjKcF5UAWdDRaPpZUFqaHjyV.woff2 sha256:97f6df0559c6393b851812484ae859b7c539815d5fcdab7d17234492480fa16c"
+        },
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/i7dMIFZifjKcF5UAWdDRaPpZUFuaHjyV.woff2 sha256:52edd9a8959ec3e68d618e2a4757182c0e61bfeea61679850cad8744a68cadf3"
+        },
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/i7dPIFZifjKcF5UAWdDRYE58RWq7.woff2 sha256:a748973d5d192a27d69862f5af5f9182d4420d3a924e7b992ae82182e9b12cd8"
+        },
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/i7dPIFZifjKcF5UAWdDRYE98RWq7.woff2 sha256:44ad50c760fa8f5b62da3d489edb40adebabaf97988b9b0adbbc3f0be859050a"
+        },
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/i7dPIFZifjKcF5UAWdDRYEF8RQ.woff2 sha256:fb4a81a2d0a893e5c38c394a7e716a1cef0b24610a0af49c96f6d529bd66bf2b"
+        }
+      ],
+      "bom-ref": "vendored:Space Mono"
+    },
+    {
+      "type": "file",
+      "name": "Space Grotesk",
+      "version": "2.000",
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/floriankarsten/space-grotesk"
+        }
+      ],
+      "properties": [
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/V8mDoQDjQSkFtoMM3T6r8E7mPb54C-s0.woff2 sha256:8895e3d49825128bfa5238e4c96e9b432d7a3dadbe5c17c6081267398305dc71"
+        },
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/V8mDoQDjQSkFtoMM3T6r8E7mPb94C-s0.woff2 sha256:952dddb45d2f96f71cbf3b7f510b24379afc3c89ea02fcf89d377b45d62c0166"
+        },
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/V8mDoQDjQSkFtoMM3T6r8E7mPbF4Cw.woff2 sha256:0640890476fc1198ab4de571fb658de443c4d85b66466ec09534a8737ab1ce9d"
+        }
+      ],
+      "bom-ref": "vendored:Space Grotesk"
+    },
+    {
+      "type": "file",
+      "name": "Fredoka",
+      "version": "2.001",
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/hafontia/Fredoka-One"
+        }
+      ],
+      "properties": [
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/X7n64b87HvSqjb_WIi2yDCRwoQ_k7367_DWg89XyHw.woff2 sha256:18a1723c878c0d8acc2e45a108fd62fbb976e408337804afa2908982fac13e2a"
+        },
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/X7n64b87HvSqjb_WIi2yDCRwoQ_k7367_DWs89XyHw.woff2 sha256:ab46fdbead875af9c6e967705a149f398554e9bb0f2f50c19d13b54ea4fa3195"
+        },
+        {
+          "name": "trobar:file",
+          "value": "app/static/fonts/X7n64b87HvSqjb_WIi2yDCRwoQ_k7367_DWu89U.woff2 sha256:99d6c78e043710d4f83ed90716779798b7b04eb690f73e0ad0e8f32d1f0e98c2"
+        }
+      ],
+      "bom-ref": "vendored:Fredoka"
+    },
+    {
+      "type": "file",
+      "name": "icons.js",
+      "version": "sha256:3d4d29b775735572811e76632c90a22650e47b070c587420342a489440835e55",
+      "description": "Icons from Lucide, Simple Icons, selfh.st/icons and Tabler Icons, fetched through Iconify by dev/fetch-icons.py, with this project's own drawings. No upstream release identifies the set, so the version is the file's hash.",
+      "licenses": [
+        {
+          "expression": "ISC AND CC0-1.0 AND CC-BY-4.0 AND MIT"
+        }
+      ],
+      "properties": [
+        {
+          "name": "trobar:file",
+          "value": "app/static/js/icons.js sha256:3d4d29b775735572811e76632c90a22650e47b070c587420342a489440835e55"
+        }
+      ],
+      "bom-ref": "vendored:icons.js"
+    },
+    {
+      "type": "file",
+      "name": "badge_obtainium.png",
+      "version": "sha256:d2d9d20d20f17b10a514048ea4c9b97f5c97e58d6ae3916341a9ce8d6c9986f0",
+      "description": "The Get it on Obtainium badge, one image from the Obtainium repository. No upstream release identifies it, so the version is the file's hash.",
+      "licenses": [
+        {
+          "license": {
+            "name": "GNU General Public License version 3"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/ImranR98/Obtainium"
+        }
+      ],
+      "properties": [
+        {
+          "name": "trobar:file",
+          "value": "app/static/img/badge_obtainium.png sha256:d2d9d20d20f17b10a514048ea4c9b97f5c97e58d6ae3916341a9ce8d6c9986f0"
+        }
+      ],
+      "bom-ref": "vendored:badge_obtainium.png"
+    }
+  ]
+}
