@@ -14,13 +14,50 @@ from flask_babel import pgettext
 _log = logging.getLogger(__name__)
 
 
+def connect() -> dict:
+    """The strings of templates/_page_js.html, on every page that includes
+    it: calling the server, and connecting Plex and Jellyfin."""
+    return {
+        "locale": str(get_locale()),
+        # The messages of api() and showApiError().
+        "networkError": _("Can't reach the server. Check the connection and try again."),
+        "requestFailedStatus": _("Something went wrong (HTTP {status})."),
+        "unexpectedResponse": _("The server sent an unexpected response."),
+        # Connect Plex, on the library source card (plex_link.py).
+        "plexConnect": _("Connect Plex…"),
+        "plexConnectAgain": _("Connect again…"),
+        "plexWaiting": _("Waiting for your approval at plex.tv"),
+        "plexConnected": _("Connected on {date}, to the Plex server “{server}”"),
+        "plexConnectedAs": _("Connected on {date} as {account}, to the Plex server “{server}”"),
+        "plexChoose": _("Allowed at plex.tv: which server?"),
+        "plexChooseAs": _("Allowed at plex.tv as {account}: which server?"),
+        "plexServerYours": _("yours"),
+        "plexServerSharedBy": _("shared with you by {owner}"),
+        "plexServerShared": _("shared with you"),
+        "plexExpires": {
+            "one": _("The request expires at {time} (in {n} minute)."),
+            "other": _("The request expires at {time} (in {n} minutes)."),
+        },
+        # Jellyfin's Quick Connect, on the library source card (jellyfin_link.py).
+        "jellyfinConnect": _("Connect with Quick Connect…"),
+        "jellyfinConnectAgain": _("Connect again…"),
+        "jellyfinWaiting": _("Waiting for you to approve the code"),
+        "jellyfinConnectedAs": _("Connected on {date} as {account}"),
+        "jellyfinDeviceNote": _("Trobar shows as a device of {account} under Dashboard › Devices. Removing it there also ends the connection."),
+        "jellyfinExpires": {
+            "one": _("The code expires at {time} (in {n} minute). This page updates by itself once you approve."),
+            "other": _("The code expires at {time} (in {n} minutes). This page updates by itself once you approve."),
+        },
+    }
+
+
 def build() -> dict:
     """Strings needed by index.html's Alpine app() for client-side dynamic
     content (relative-time, confirm/alert dialogs, catch-block wrappers) —
     resolved through the same gettext() catalog as every server-rendered
     string, so client and server never disagree on language for a request."""
     return {
-        "locale": str(get_locale()),
+        **connect(),
         "tabs": {
             "library": _("Library"),
             "playlists": _("Playlists"),
@@ -256,6 +293,52 @@ def build() -> dict:
             "one": _("{n} device had playlist selections removed; its next sync drops those files."),
             "other": _("{n} devices had playlist selections removed; their next sync drops those files."),
         },
+        # The connection of the source being left: keep it or remove it.
+        "oldHead": _("Trobar's connection to {from}"),
+        "oldUnused": _("Nothing uses it once {to} is the library source."),
+        "oldMirror": _("Your playlist mirror to {from} has its own connection. It goes on whichever you choose."),
+        "oldMembers": {
+            "one": _("{n} member connected their own Plex account on their Profile: {names}. Trobar needs both to read their playlists if you come back to Plex."),
+            "other": _("{n} members connected their own Plex account on their Profile: {names}. Trobar needs both to read their playlists if you come back to Plex."),
+        },
+        "oldMusicAssistant": _("Trobar syncs Music Assistant's playlists whatever the library source is."),
+        "oldMusicAssistantMirror": _("Your playlist mirror to Music Assistant uses this connection too."),
+        "oldRemove": _("Remove it"),
+        "oldKeep": pgettext("connection", "Keep it"),
+        "oldKeepText": _("If you come back to {from}, there is nothing to connect again."),
+        "oldKeepMembers": {
+            "one": _("If you come back to Plex, neither you nor {names} has to connect again."),
+            "other": _("If you come back to Plex, neither you nor {names} have to connect again."),
+        },
+        "oldKeepMusicAssistant": _("Its playlists stay in Trobar and go on syncing."),
+        "oldRemovePlex": _("Trobar forgets its key. Trobar stays listed in your Plex account until you remove it there, under Authorized Devices."),
+        "oldRemovePlexMirror": _("Trobar forgets this key. Leave Trobar under Authorized Devices in your Plex account: the mirror needs it."),
+        "oldRemovePlexMembers": {
+            "one": _("Trobar forgets its key, and this member's: {names}. Trobar stays listed in each Plex account until its owner removes it there, under Authorized Devices."),
+            "other": _("Trobar forgets its key, and these members': {names}. Trobar stays listed in each Plex account until its owner removes it there, under Authorized Devices."),
+        },
+        "oldRemovePlexMembersMirror": _("Leave it in your own account: the mirror needs it."),
+        "oldRemovePlexToken": _("Trobar forgets the token you pasted. The token itself goes on working in Plex."),
+        "oldRemovePlexTokenMembers": {
+            "one": _("Trobar forgets the token you pasted, and this member's key: {names}. Trobar stays listed in their Plex account until they remove it there, under Authorized Devices."),
+            "other": _("Trobar forgets the token you pasted, and these members' keys: {names}. Trobar stays listed in their Plex accounts until they remove it there, under Authorized Devices."),
+        },
+        "oldRemoveQuickConnect": _("Trobar signs out of Jellyfin, which takes it off Jellyfin's Devices too."),
+        "oldRemoveJellyfinKey": _("Trobar forgets the API key. The key goes on working until you delete it in Jellyfin, under Dashboard › API Keys."),
+        "oldRemoveEmbyKey": _("Trobar forgets the API key. The key goes on working until you delete it in Emby, under Settings › API Keys."),
+        "oldRemoveKeyMirror": _("If the mirror uses the same key, leave it there."),
+        "oldRemovePassword": _("Trobar forgets the address, the username and the password."),
+        "oldRemoveMusicAssistant": _("Trobar forgets the address and the token. Its playlists stay in Trobar but are no longer updated. The token goes on working until you delete it in your Music Assistant profile."),
+        "oldRemoveMusicAssistantMirror": _("Mirroring to it stops."),
+        "oldRemoveRoon": _("Trobar forgets the Core's address and its pairing. Trobar stays listed in Roon until you remove it there, under Settings › Extensions."),
+        "oldDone": _("Trobar forgot its connection to {from}."),
+        "oldDonePlex": _("Trobar forgot its key to Plex. To remove it from your Plex account too, use Authorized Devices in your Plex account settings."),
+        "oldDoneMembers": {
+            "one": _("It also forgot this member's Plex key: {names}. They can remove Trobar from their Plex account the same way, under Authorized Devices."),
+            "other": _("It also forgot these members' Plex keys: {names}. They can remove Trobar from their Plex accounts the same way, under Authorized Devices."),
+        },
+        "oldDoneSignedOut": _("Trobar signed out of Jellyfin."),
+        "oldDoneNotSignedOut": _("Trobar forgot its key to Jellyfin, but couldn't sign out there. Remove Trobar in Jellyfin, under Dashboard › Devices."),
         "switchDoneRoon": _("Approve Trobar in Roon (Settings, Extensions) so it can read your playlists."),
         "switchSyncRunning": _("First playlist sync from {provider}: running…"),
         "switchSyncDone": {
@@ -299,8 +382,11 @@ def build() -> dict:
         "cfgSumPlaylistSyncEvery": _("playlist sync every {n} h"),
         "cfgSumPlaylistSyncOff": _("automatic playlist sync off"),
         "cfgSumSources": _("{n} of {total} set up"),
-        "cfgSumAcoustidOn": _("AcoustID matching on"),
-        "cfgSumAcoustidOff": _("AcoustID matching off"),
+        "cfgSumAcoustidOn": _("AcoustID: on, with a pasted key"),
+        "cfgSumAcoustidOff": _("AcoustID: not connected"),
+        "cfgSumAcoustidConnected": _("AcoustID: connected"),
+        "cfgSumAcoustidWaiting": _("AcoustID: waiting for approval"),
+        "cfgSumAcoustidNoUserKey": _("AcoustID: no user key"),
         "cfgSumMirrorTargets": {
             "one": _("mirroring to {n} target"),
             "other": _("mirroring to {n} targets"),
@@ -325,19 +411,20 @@ def build() -> dict:
         "cfgWarnMirrorDown": _("{target} mirror target unreachable"),
         "cfgWarnLidarrDown": _("Lidarr unreachable"),
         "cfgWarnLidarrIncomplete": _("Lidarr: profiles not chosen"),
-        "cfgWarnAcoustidUserKey": _("AcoustID needs a user key"),
+        "cfgWarnAcoustidUserKey": _("AcoustID asks for a user key"),
+        "acoustidConnect": _("Connect AcoustID…"),
+        "acoustidConnectAgain": _("Connect again…"),
+        "acoustidNotConnected": _("Not connected: lookups are off"),
+        "acoustidWaiting": _("Waiting for your approval at acoustid.org"),
+        "acoustidConnectedShipped": _("Connected on {date}, with Trobar's application key"),
+        "acoustidConnectedOwn": _("Connected on {date}, with your own application key"),
+        "acoustidPasted": _("Lookups on, with the user key pasted below"),
+        "acoustidLegacy": _("Lookups on, with your own application key and no user key"),
+        "acoustidExpires": {
+            "one": _("The code expires at {time} (in {n} minute). This page updates by itself once you approve."),
+            "other": _("The code expires at {time} (in {n} minutes). This page updates by itself once you approve."),
+        },
         "cfgWarnBreakGlass": _("Break-glass password not set"),
-        # Connect Plex, on the library source card (plex_link.py).
-        "plexConnect": _("Connect Plex…"),
-        "plexConnectAgain": _("Connect again…"),
-        "plexWaiting": _("Waiting for your approval at plex.tv"),
-        "plexConnected": _("Connected on {date}, to the Plex server “{server}”"),
-        "plexConnectedAs": _("Connected on {date} as {account}, to the Plex server “{server}”"),
-        "plexChoose": _("Allowed at plex.tv: which server?"),
-        "plexChooseAs": _("Allowed at plex.tv as {account}: which server?"),
-        "plexServerYours": _("yours"),
-        "plexServerSharedBy": _("shared with you by {owner}"),
-        "plexServerShared": _("shared with you"),
         # A member's own Plex account, on Profile (plex_member.py).
         "plexMemberConnect": _("Connect your Plex account…"),
         "plexMemberNotConnected": _("Not connected"),
@@ -348,20 +435,6 @@ def build() -> dict:
         "plexMemberTaken": _("That Plex account is already another member's here. Sign in at plex.tv with your own account, then connect again."),
         "plexMemberHousehold": _("That is the Plex account Trobar reads the library with: its playlists are the household's. Sign in at plex.tv with your own account, then connect again."),
         "profWarnPlexEnded": _("Plex connection ended"),
-        "plexExpires": {
-            "one": _("The request expires at {time} (in {n} minute)."),
-            "other": _("The request expires at {time} (in {n} minutes)."),
-        },
-        # Jellyfin's Quick Connect, on the library source card (jellyfin_link.py).
-        "jellyfinConnect": _("Connect with Quick Connect…"),
-        "jellyfinConnectAgain": _("Connect again…"),
-        "jellyfinWaiting": _("Waiting for you to approve the code"),
-        "jellyfinConnectedAs": _("Connected on {date} as {account}"),
-        "jellyfinDeviceNote": _("Trobar shows as a device of {account} under Dashboard › Devices. Removing it there also ends the connection."),
-        "jellyfinExpires": {
-            "one": _("The code expires at {time} (in {n} minute). This page updates by itself once you approve."),
-            "other": _("The code expires at {time} (in {n} minutes). This page updates by itself once you approve."),
-        },
         # A member confirms their own Jellyfin user, on Profile (jellyfin_member.py).
         "jellyfinMemberConfirm": _("Confirm with Quick Connect…"),
         "jellyfinMemberConfirmAgain": _("Try again…"),
@@ -432,7 +505,7 @@ def build() -> dict:
         "confirmRemoveFromDeviceSize": {
             "one": _("Remove {item} from {device}? Its {n} track ({size}) is deleted from {device} at its next sync."),
             "other": _("Remove {item} from {device}? Its {n} tracks ({size}) are deleted from {device} at its next sync.")},
-        "syncFreeOnCard": _("{gb} GB free on the card"),
+        "syncFreeOnDevice": _("{gb} GB free on the device"),
         "syncSizeMB": _("{n} MB"),
         "syncGroupAlbums": _("Albums"),
         "syncGroupArtists": _("Artists"),
@@ -468,6 +541,7 @@ def build() -> dict:
         "editPlaylist": _("Edit"),
         "playlistName": _("Playlist name"),
         "playlistSourceTrobar": _("Made in Trobar"),
+        "playlistSourceDevice": _("Made on a device"),
         "deletePlaylist": _("Delete…"),
         "playlistEditorDone": _("Done"),
         "playlistEditorHint": _("Drag a track by its handle, or use the arrows. Add tracks from the Library with “Add to playlist…”."),
@@ -514,6 +588,11 @@ def build() -> dict:
         "playSendUnreadable": _("Enter it again in Scrobbler accounts."),
         "playSendRefused": _("It refused the credential: check it in Scrobbler accounts."),
         "playSendUnreachable": _("It didn't answer. Plays go when it's back, with the next ones."),
+        "playSendFromPhones": _("Phones send it themselves; plays from other devices go through this server"),
+        "playSendPhonesOnly": _("Only from your phones while plays aren't kept"),
+        "playSendServerOnlyKeepOff": _("Only through this server: nothing goes while plays aren't kept"),
+        "playSendMalojaNoHttps": _("Through this server: phones send only to an https address"),
+        "phoneCopyLine": _("{name} · {services} · copied {when}"),
         "playSendRejected": {"one": _("It rejected {n} play, which won't be sent."),
                              "other": _("It rejected {n} plays, which won't be sent.")},
         "devicePlaysNone": _("No plays stored."),
@@ -629,6 +708,25 @@ def build() -> dict:
             "other": _("since {since} · {n} runs · {reason}"),
         },
         "sourceHealthWillAlert": _("alerts after {runs} runs and {hours} hours"),
+        # Slow saves (write_lock_guard.py), on Status: each kind of job by name.
+        "slowSavesNone": _("None since {since}."),
+        "slowSavesLine": _("{kind}: {n} since {since}, the longest {longest} s"),
+        "slowSavesUnsaved": _("{kind}: the run of {when} couldn't be saved, after several tries. The next one starts again."),
+        "saveKind_library_scan": _("Library scan"),
+        "saveKind_playlist_sync": _("Playlist sync"),
+        "saveKind_fingerprint_backfill": _("Fingerprinting the library"),
+        "saveKind_provenance_library_fingerprints": _("Fingerprints to recognise device files"),
+        "saveKind_provenance_device_fingerprints": _("Fingerprints of a device's tracks"),
+        "saveKind_provenance_rematch": _("Recognising a device's files"),
+        "saveKind_musicbrainz_album_lookup": _("Album lookup on MusicBrainz"),
+        "saveKind_lidarr_requests": _("Requests to Lidarr"),
+        "saveKind_mbid_backfill": _("Reading MusicBrainz track ids"),
+        "saveKind_artist_mbid_backfill": _("Reading MusicBrainz artist ids"),
+        "saveKind_disc_total_backfill": _("Reading disc counts"),
+        "saveKind_play_forward": _("Sending plays to listening services"),
+        "saveKind_spotify_forget": _("Deleting Spotify data after a disconnection"),
+        "saveKind_request": _("Changes made in Trobar or its apps"),
+        "saveKind_other": _("Other"),
         # Music Assistant streaming accounts given to a member (Administration).
         "maAccountPlaylists": {
             "one": _("{n} playlist"),
@@ -693,19 +791,25 @@ def build() -> dict:
         "notifTargetDown": _("{service} isn't connected"),
         "notifTargetDownDetail": _("Check its address and key under Administration."),
         "notifAcoustid": _("AcoustID refuses the key"),
+        "notifAcoustidApp": _("AcoustID refuses the application key"),
+        "notifAcoustidUser": _("AcoustID refuses the user key"),
+        "notifAcoustidNoUser": _("AcoustID asks you to connect"),
         "notifAcoustidDetail": _("Tracks stay unchecked until the key is fixed."),
+        "notifAcoustidNoUserDetail": _("Since 1 January AcoustID answers only lookups that carry a connected account's key. Tracks stay unchecked until you connect."),
+        "notifAcoustidEnded": _("AcoustID connection ended"),
+        "notifAcoustidEndedDetail": _("It was disconnected at acoustid.org, or the key went unused for a year. Connect again to keep AcoustID lookups going."),
         "notifJobFailed": _("A background task failed"),
         "notifJobStuck": _("A background task seems stuck"),
         "notifJobStuckDetail": _("{job}: no progress for {n} minutes"),
-        "notifWriteLock": {"one": _("Saving was held up for {n} second"),
-                           "other": _("Saving was held up for {n} seconds")},
-        "notifWriteLockDetail": _("{holder} kept the database to itself: anything else saving then waited behind it."),
         "notifSpotifyMirrorsStopped": {"one": _("Mirroring stopped for {n} Spotify playlist"),
                                        "other": _("Mirroring stopped for {n} Spotify playlists")},
         "notifSpotifyMirrorsStoppedDetail": _("Spotify's terms allow copying only the playlists you made to another service. Mirrors of playlists you follow were switched off and their copies deleted."),
         "notifSpotifyLinksRemoved": {"one": _("{n} Spotify playlist link was removed"),
                                      "other": _("{n} Spotify playlist links were removed")},
         "notifSpotifyLinksRemovedDetail": _("This server has a Spotify app, so Spotify's developer terms apply, and they don't allow reading playlists from their links. Their playlists went too, from your devices and mirrors as well. Connect your Spotify account on Profile instead."),
+        "notifSharedByDefault": {"one": _("{n} of your playlists is visible to the other accounts"),
+                                 "other": _("{n} of your playlists are visible to the other accounts")},
+        "notifSharedByDefaultDetail": _("Older versions of Trobar shared playlists by default. Check which ones you want to share."),
         "notifBreakGlass": _("No way back in if sign-in fails"),
         "notifBreakGlassDetail": _("Set a password for an administrator account."),
         # The header's avatar button, and its count of Tidal invitations.
@@ -882,6 +986,7 @@ def build() -> dict:
         },
         "spotifyLinksWhy": _("With a Spotify app, Spotify's developer terms apply, and they don't allow reading playlists from their links. This can't be undone."),
         "unknownTracksNote": _("{count} on device, not in library"),
+        "unknownTrackNamed": _("On device, not in library: {file}"),
         "unknownTracksReviewHint": _("Review these tracks"),
         "unknownTracksReviewTitle": _("On device, not in your library"),
         "unknownTracksReviewHelp": _(
@@ -1151,6 +1256,11 @@ def build() -> dict:
         "gapsCancel": _("Cancel"),
         "gapsRequested": _("Requested from Lidarr, {when}"),
         "gapsNoSuchArtist": _("Lidarr found no such artist"),
+        "lidarrReasonNotSetUp": _("Lidarr isn't set up any more"),
+        "lidarrReasonNoAnswer": _("Lidarr didn't answer, or answered with an error"),
+        "lidarrReasonRefused": _("Lidarr didn't accept it"),
+        "lidarrReasonIncomplete": _("Lidarr's answer was incomplete"),
+        "lidarrReasonNotMonitored": _("Lidarr didn't accept the change"),
         "gapsRequestQueued": _("Asked Lidarr for {n} albums. Each one shows here once Lidarr has answered."),
         "gapsRequestNothing": _("Nothing was asked: none of those albums is an open gap any more."),
         "gapsActionError": _("That didn't work. Try again."),
@@ -1214,6 +1324,32 @@ def build() -> dict:
         "jobsError": _("Couldn't load or update — try again."),
         "shared": _("Shared"),
         "private": _("Private"),
+        # The review of one's own shared playlists. sharedOnDevices counts the
+        # people, the other two the playlists; Several: on several people's devices.
+        "sharedLine": {"one": _("{n} of your playlists is shared"), "other": _("{n} of your playlists are shared")},
+        "sharedOnDevices": {"one": _("On a device of {names}"), "other": _("On devices of {names}")},
+        "sharedReviewWarn": {
+            "one": _("{n} of them is on a device of {names}. If you make it private, it is removed from it at its next sync."),
+            "other": _("{n} of them are on a device of {names}. If you make them private, they are removed from it at its next sync.")},
+        "sharedReviewWarnSeveral": {
+            "one": _("{n} of them is on devices of {names}. If you make it private, it is removed from them at their next sync."),
+            "other": _("{n} of them are on devices of {names}. If you make them private, they are removed from them at their next sync.")},
+        # An admin says whose a playlist is when its source names no member.
+        # {source} is a connection's name, {owner} someone's name there; ownerWarn
+        # counts the devices, {names} are the members they belong to.
+        "noOwner": _("No owner"),
+        "noOwnerHint": _("Visible to every account. Click to give it to someone."),
+        "setOwner": _("Set the owner…"),
+        "ownerTitle": _("Who does “{title}” belong to?"),
+        "ownerFromConnection": _("It comes from the household's {source} connection, which doesn't say whose it is."),
+        "ownerFromOther": _("It comes from the household's {source} connection. Its owner there, {owner}, isn't linked to an account here."),
+        "ownerFromFiles": _("It comes from a playlist file in your music folder, which doesn't say whose it is."),
+        "ownerEveryone": _("Everyone"),
+        "ownerEveryoneNote": _("Every account sees it."),
+        "ownerMemberNote": _("Private to them until they share it. Admins still see it."),
+        "ownerWarn": {
+            "one": _("{n} device of {names} has it. It is removed from it at its next sync."),
+            "other": _("{n} devices of {names} have it. It is removed from them at their next sync.")},
         "playlistSharedHint": _("Visible to everyone in the household. Click to make it private."),
         "playlistPrivateHint": _("Only visible to you (and the admin). Click to share it."),
         "inferredOriginHint": _("Its tracks closely match a {provider} playlist — likely imported into Roon from there."),
@@ -1270,6 +1406,9 @@ def build() -> dict:
         "playlistPageSelectedBy": _("selected by {name}"),
         "playlistPageOwner": _("owned by {name}"),
         "playlistPageReadOnly": _("read-only here: its content follows {source}"),
+        "playlistPageNoArtist": _("unknown artist"),
+        "playlistPageNowhere": _("Not on any device yet."),
+        "playlistPageMadeOn": _("It's already on {name}, where it was made. No other device gets it yet."),
         "playlistPageTracks": {"one": _("{n} track"), "other": _("{n} tracks")},
         "playlistOpenPage": _("Open {title}"),
         "basketFanOutToast": {
@@ -1328,6 +1467,7 @@ def build() -> dict:
         "newDelegation": _("+ Delegate"),
         "usageNoLimit": _("{used} GB used"),
         "usageWithLimit": _("{used} / {max} GB"),
+        "usageWaiting": _("{size} still to send"),
         "overLimitSuffix": _(" — over limit"),
         "realFreeSpace": _("Actual free space on device: {free} GB"),
         "limitExceedsCapacitySuffix": _(" — the configured limit exceeds physical capacity!"),
@@ -1382,10 +1522,6 @@ def build() -> dict:
         "resetPassword": _("Reset password"),
         "resetPasswordFor": _('Reset password for "{username}"'),
         "genericFailure": _("Failed ({error})"),
-        # The messages of api() and showApiError().
-        "networkError": _("Can't reach the server. Check the connection and try again."),
-        "requestFailedStatus": _("Something went wrong (HTTP {status})."),
-        "unexpectedResponse": _("The server sent an unexpected response."),
         "confirmRevokeDelegation": _("{grantee} will no longer be able to manage {target}'s devices. Continue?"),
         "confirmUnpinDevice": _('Remove "{name}" from your list? You will no longer manage it until you add it again.'),
         "confirmClearBasket": {"one": _("Clear the basket? Its {n} item is removed; nothing on your devices changes."),
@@ -1463,6 +1599,12 @@ def build() -> dict:
         # A file the library scan found but couldn't read; the system's own
         # reason follows, untranslated.
         "healthScanUnreadable": _("Couldn't read the file"),
+        # A folder the library scan couldn't open, so the files inside were
+        # never seen; the system's own reason follows, untranslated.
+        "healthScanUnreadableFolder": _("Couldn't read the folder"),
+        # Shown in place of a folder name when the folder that couldn't be
+        # opened is the music folder itself.
+        "healthScanMusicFolder": _("The music folder"),
         "healthFpDamaged": _("Damaged partway: fingerprinted from the part that reads"),
         "healthUnidentified": _("Not found in AcoustID/MusicBrainz"),
         "healthUnidentifiedHint": _(

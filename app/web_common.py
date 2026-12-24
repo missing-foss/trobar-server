@@ -369,9 +369,10 @@ def _authenticated_device(conn):
 # by album artist; 7: the Home album widgets leave out what is already on the
 # calling device; 8: device plays by metadata, for another app's music;
 # 9: the account's notifications; 10: where the account's plays go;
-# 11: switching them); /api/device/info advertises it so a client can
-# refuse gracefully instead of probing.
-APP_API_VERSION = 11
+# 11: switching them; 12: phones that send plays themselves, with the keys
+# they copy and the "sent" marks on their plays); /api/device/info
+# advertises it so a client can refuse gracefully instead of probing.
+APP_API_VERSION = 13
 
 
 def _config_int(conn, key: str, default: int) -> int:
@@ -635,6 +636,8 @@ def _device_list(conn, user_id: int) -> list[dict]:
             d["autofit"] = sync_state.autofit_status(conn, d["id"])
             d["sync_status"] = sync_state.sync_status(conn, d["id"])
             d["gone_count"] = device_store.gone_track_count(conn, d["id"])
+            d["syncing"] = device_store.is_syncing(conn, d["id"])
+            d["unknown_track_path"] = device_store.only_unknown_track(conn, d["id"])
             out.append(d)
         return out
     finally:
@@ -727,29 +730,38 @@ def _device_usage(conn, user_id: int, device_id: int) -> dict:
         (device_id,),
     )}
     track_ids -= excluded_ids
-    used_bytes = 0
-    if track_ids:
-        # Real on-device bytes where the client reported them at ack
-        # (a transcoding device writes MP3s much smaller than
-        # the FLAC originals); tracks.size as the fallback for
-        # not-yet-synced tracks and clients that don't report.
-        placeholders = ",".join("?" * len(track_ids))
-        used_bytes = conn.execute(
-            f"SELECT COALESCE(SUM(COALESCE(dts.bytes_on_device, t.size)), 0) AS total "
-            f"FROM tracks t LEFT JOIN device_track_state dts "
-            f"ON dts.track_id = t.id AND dts.device_id = ? "
-            f"WHERE t.id IN ({placeholders})",
-            (device_id, *track_ids),
-        ).fetchone()["total"]
+    # The library tracks the device holds, and those of them that are the
+    # person's own files: copied there by hand, then recognised by their path
+    # or their tags. The device leaves both out of the foreign music it
+    # reports, so the person's own are counted here, selected or not.
+    held, own = set(), set()
+    for row in conn.execute(
+        "SELECT s.track_id, s.own_file FROM device_track_state s JOIN tracks t ON t.id = s.track_id "
+        "WHERE s.device_id = ? AND s.status = 'downloaded' AND t.deleted_at IS NULL", (device_id,)):
+        held.add(row["track_id"])
+        if row["own_file"]:
+            own.add(row["track_id"])
+    autofit_ids = {row["track_id"] for row in conn.execute(
+        "SELECT track_id FROM autofit_tracks WHERE selection_id = ?",
+        (sync_state.autofit_selection_id_for_device(conn, device_id),))}
     device = conn.execute(
-        "SELECT max_size_bytes, reported_free_bytes, reported_total_bytes, free_bytes_reported_at, "
-        "reported_foreign_bytes, foreign_bytes_reported_at "
+        "SELECT max_size_bytes, transcode_format, reported_free_bytes, reported_total_bytes, "
+        "free_bytes_reported_at, reported_foreign_bytes, foreign_bytes_reported_at "
         "FROM devices WHERE id = ?", (device_id,)
     ).fetchone()
     if device is None:
         # Deleted by another request since the access check above: the
         # same answer as a device that was already gone, not a 500.
         abort(404, description=_("Device not found"))
+
+    def size_of(ids: set[int]) -> int:
+        # What the device reported at its ack, else what the track should
+        # take there: a transcoding device writes MP3s much smaller than the
+        # FLAC originals.
+        return sync_state._sum_device_bytes(conn, ids, device_id, device["transcode_format"])
+
+    used_bytes = size_of(track_ids)
+    own_unselected_bytes = size_of(own - track_ids)
     max_size = device["max_size_bytes"] or None  # a 0 stored before it meant null
     free_bytes = device["reported_free_bytes"]
     total_bytes = device["reported_total_bytes"]
@@ -766,8 +778,19 @@ def _device_usage(conn, user_id: int, device_id: int) -> dict:
         # never reported foreign bytes can only answer the first.
         "folder_over_limit": (
             max_size is not None and foreign_bytes is not None
-            and (used_bytes + foreign_bytes) > max_size
+            and (used_bytes + foreign_bytes + own_unselected_bytes) > max_size
         ),
+        # used_bytes, told apart: what Trobar put on the device, what is
+        # still to be sent, and (the rest of it) selected tracks that are the
+        # person's own files.
+        "on_device_bytes": size_of((track_ids & held) - own),
+        "waiting_bytes": size_of(track_ids - held),
+        # Every library track there that is the person's own file, selected
+        # or not. Not in reported_foreign_bytes.
+        "own_file_bytes": size_of(own),
+        # The part of those auto-fit chose: its own figure (autofit_status)
+        # counts them too, so the bar takes them out of its share.
+        "autofit_own_bytes": size_of(own & autofit_ids),
         "reported_free_bytes": free_bytes,
         "reported_total_bytes": total_bytes,
         # whole-device storage usage — distinct from used_bytes, which is
@@ -783,10 +806,10 @@ def _device_usage(conn, user_id: int, device_id: int) -> dict:
         "reported_foreign_bytes": foreign_bytes,
         "foreign_bytes_reported_at": device["foreign_bytes_reported_at"],
         # What the folder actually holds against its limit: foreign
-        # content plus Trobar's own. This is the number the limit is
+        # content, the person's own copies of library tracks, and Trobar's. This is the number the limit is
         # about, and it is the one that can exceed it on a fresh
         # install pointed at a folder that already had music in it.
-        "folder_used_bytes": (used_bytes + foreign_bytes) if foreign_bytes is not None else None,
+        "folder_used_bytes": (used_bytes + foreign_bytes + own_unselected_bytes) if foreign_bytes is not None else None,
         # the limit set in the web UI claiming more space than the
         # device's own storage actually has free right now (independent
         # of how much is already used by this sync's own files).
@@ -1436,6 +1459,15 @@ def _trusted_proxy() -> str:
     return os.environ.get("TROBAR_TRUSTED_PROXY") or "*"
 
 
+def _trusted_proxy_is_named() -> bool:
+    """True once the operator has named the reverse proxy in
+    TROBAR_TRUSTED_PROXY. Under the "*" default, the shipped compose's own
+    value, any peer that reaches the port is trusted, so a forwarded
+    protocol says only what the client chose to send; what depends on it
+    being true (the key hand-out to phones) waits for a named proxy."""
+    return _trusted_proxy().strip() != "*"
+
+
 # --- Directly-exposed-deployment signal (#389) ----------------------------
 # #383/#394 established that TROBAR_TRUSTED_PROXY="*" only defeats the rate
 # limiter if this container's port is reachable by more than the one reverse
@@ -1681,6 +1713,18 @@ def _failed_writes(rows: list, prefix: str) -> tuple[int, str | None]:
     return len(failed), (failed[0].get(f"{prefix}_last_error") if failed else None)
 
 
+def _owner_from_body(conn, body) -> int | None:
+    """The member a body's `owner_user_id` names, None for everyone; 400 for
+    an id that is no account."""
+    owner = body.get("owner_user_id") if isinstance(body, dict) else None
+    if owner is None:
+        return None
+    if not isinstance(owner, int) or isinstance(owner, bool) \
+            or conn.execute("SELECT 1 FROM users WHERE id = ?", (owner,)).fetchone() is None:
+        abort(400, description=_("Unknown user."))
+    return owner
+
+
 def _visible_to_everyone(row) -> bool:
     """Whether every member may see this playlist: an unowned one or a shared
     one, unless it is private on its source server with an owner who isn't a
@@ -1815,6 +1859,10 @@ def _visible_playlists(conn, user_id: int) -> list:
         "SELECT p.id, p.title, p.source_provider, p.inferred_origin_provider, p.last_synced_at, "
         "p.owner_user_id, u.username AS owner_username, p.shared, "
         "(p.owner_user_id = :uid) AS is_own, "
+        # Whether an admin may say whose it is: there is someone to choose, and
+        # its source names no member or its owner is the one an admin gave it to.
+        "(:admin AND (SELECT COUNT(*) FROM users) > 1 AND p.source_private = 0 AND (p.owner_user_id IS NULL OR p.owner_user_id = "
+        " (SELECT go.user_id FROM playlist_given_owners go WHERE go.playlist_id = p.id AND go.source_named = 0))) AS owner_settable, "
         # A Spotify playlist the viewer made, from their linked account: the
         # one kind they may keep a copy of (spotify_keep.py).
         "(p.source_provider = 'spotify' AND p.owner_user_id = :uid AND p.source_owner IS NOT NULL "
@@ -1916,6 +1964,7 @@ def _visible_playlists(conn, user_id: int) -> list:
         # API reads these too (a non-JS consumer), and "booleans are
         # booleans" throughout the API is the rule either way.
         d["is_own"] = bool(d["is_own"])
+        d["owner_settable"] = bool(d["owner_settable"])
         d["spotify_own"] = bool(d["spotify_own"])
         d["spotify_followed"] = bool(d["spotify_followed"])
         # Spotify's Developer Policy asks that its playlists link back to
@@ -1973,7 +2022,8 @@ def _set_playlist_shared(conn, user_id: int, playlist_id: int):
     if "shared" not in body:
         abort(400, description=_("Nothing to update."))
     new_shared = 1 if body["shared"] else 0
-    conn.execute("UPDATE playlists SET shared = ? WHERE id = ?", (new_shared, playlist_id))
+    # Chosen now, so no longer one to review (db._migrate_playlists_shared_unreviewed).
+    conn.execute("UPDATE playlists SET shared = ?, shared_unreviewed = 0 WHERE id = ?", (new_shared, playlist_id))
     conn.commit()
     if new_shared == 0:
         # #73: retroactive, not just forward-looking — see the

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """write_lock_guard: a long hold on SQLite's write lock is logged with its
-holder and noticed once per holder per day, the time spent waiting for
+holder and counted per kind of holder, the time spent waiting for
 someone else's lock is not counted as a hold, and "database is locked" says
 who held the lock."""
 
@@ -33,7 +33,7 @@ class _GuardBase(_JobsTestBase):
         guard.reset()
         self.addCleanup(guard.reset)
         # The test thresholds, in tenths of a second: nothing here holds a lock for seconds.
-        for name, value in (("LOG_SECONDS", 0.2), ("NOTICE_SECONDS", 0.4)):
+        for name, value in (("LOG_SECONDS", 0.2), ("SLOW_SECONDS", 0.4)):
             patch = mock.patch.object(guard, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -61,7 +61,7 @@ class TimingTest(_GuardBase):
         with self.assertNoLogs(_LOGGER, logging.WARNING), guard.holding_as("job scan #7"):
             self._hold(self.conn, 0.05)
             self.conn.commit()
-        self.assertEqual(guard.notices(), [])
+        self.assertEqual(guard.slow_saves()["kinds"], [])
 
     def test_a_transaction_that_only_reads_holds_no_write_lock(self):
         with self.assertNoLogs(_LOGGER, logging.WARNING):
@@ -189,45 +189,57 @@ class TimingTest(_GuardBase):
         self.assertIn("by unlabelled (test_write_lock_guard.save_settings)", logs.records[0].getMessage())
 
 
-class NoticeTest(_GuardBase):
-    def test_a_hold_past_the_notice_threshold_gives_one_notice_per_holder(self):
-        with self.assertLogs(_LOGGER, logging.WARNING), guard.holding_as("job scan #7"):
-            self._hold(self.conn, 0.5)
-            self.conn.commit()
-        notes = guard.notices()
-        self.assertEqual([n["holder"] for n in notes], ["job scan #7"])
-        self.assertRegex(notes[0]["since"], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
+class SlowSavesTest(_GuardBase):
+    START = 1_000_000.0 * 3600   # a whole hour
 
-    def test_a_hold_logged_but_under_the_notice_threshold_gives_no_notice(self):
-        with self.assertLogs(_LOGGER, logging.WARNING), guard.holding_as("job scan #7"):
-            self._hold(self.conn, 0.25)
-            self.conn.commit()
-        self.assertEqual(guard.notices(), [])
+    def _at(self, seconds_later):
+        return mock.patch.object(guard.time, "time", return_value=self.START + seconds_later)
 
-    def test_within_the_window_the_notice_keeps_its_start_and_the_longest_hold(self):
-        with mock.patch.object(guard, "NOTICE_SECONDS", 10.0), mock.patch.object(guard.time, "time", return_value=1_000_000.0):
-            guard.record("job scan #7", 12.4, 3)
-            first = guard.notices()
-        with mock.patch.object(guard, "NOTICE_SECONDS", 10.0), mock.patch.object(guard.time, "time", return_value=1_000_000.0 + 3600):
-            guard.record("job scan #7", 30.9, 3)
-            guard.record("job scan #7", 11.0, 3)
-            again = guard.notices()
-        self.assertEqual(first, [{"holder": "job scan #7", "since": "1970-01-12 13:46:40", "seconds": 12}])
-        self.assertEqual(again, [{"holder": "job scan #7", "since": "1970-01-12 13:46:40", "seconds": 30}])
+    def setUp(self):
+        super().setUp()
+        for name, value in (("SLOW_SECONDS", 10.0), ("_started", self.START)):
+            patch = mock.patch.object(guard, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
-    def test_after_the_window_a_new_hold_starts_a_new_notice_and_an_old_one_ends(self):
-        start = 1_000_000.0
-        day = guard.NOTICE_WINDOW_SECONDS
-        with mock.patch.object(guard, "NOTICE_SECONDS", 10.0):
-            with mock.patch.object(guard.time, "time", return_value=start):
-                guard.record("job scan #7", 12.0, 1)
-                guard.record("POST /api/basket", 15.0, 1)
-            with mock.patch.object(guard.time, "time", return_value=start + day - 1):
-                self.assertEqual(len(guard.notices()), 2)
-            with mock.patch.object(guard.time, "time", return_value=start + day):
-                guard.record("job scan #7", 11.0, 1)
-                self.assertEqual(guard.notices(),
-                                 [{"holder": "job scan #7", "since": "1970-01-13 13:46:40", "seconds": 11}])
+    def test_a_real_hold_past_the_threshold_is_counted_and_a_shorter_one_only_logged(self):
+        with mock.patch.object(guard, "SLOW_SECONDS", 0.4), self.assertLogs(_LOGGER, logging.WARNING) as logs:
+            for seconds in (0.25, 0.5):
+                with guard.holding_as("job library_scan #7"):
+                    self._hold(self.conn, seconds)
+                    self.conn.commit()
+        self.assertEqual(len(logs.records), 2)
+        self.assertEqual([(k["kind"], k["count"]) for k in guard.slow_saves()["kinds"]], [("library_scan", 1)])
+
+    def test_every_run_of_a_job_counts_under_its_kind(self):
+        with self._at(0):
+            guard.record("job playlist_sync #5561", 12.4, 3)
+            guard.record("job library_scan #7", 11.0, 3)
+        with self._at(7200):
+            guard.record("job playlist_sync #5593", 19.7, 3)
+            guard.record("job playlist_sync #5594", 10.0, 3)
+            self.assertEqual([(k["kind"], k["count"], k["longest"]) for k in guard.slow_saves()["kinds"]],
+                             [("playlist_sync", 3, 19), ("library_scan", 1, 11)])
+            self.assertEqual(guard.slow_saves()["kinds"][0]["last_at"], guard._utc(self.START + 7200))
+
+    def test_requests_count_together_and_so_does_unlabelled_code(self):
+        with self._at(0):
+            guard.record("POST /api/basket", 12.0, 1)
+            guard.record("PATCH /api/devices/<int:device_id>", 12.0, 1)
+            guard.record("unlabelled (scanner.main)", 12.0, 1)
+            self.assertEqual([(k["kind"], k["count"]) for k in guard.slow_saves()["kinds"]],
+                             [("request", 2), ("other", 1)])
+
+    def test_the_summary_says_since_when_it_counts_and_forgets_after_a_week(self):
+        with self._at(60):
+            guard.record("job library_scan #7", 12.0, 1)
+            self.assertEqual(guard.slow_saves()["since"], guard._utc(self.START))
+        with self._at(guard.SUMMARY_SECONDS + 1800):
+            self.assertEqual(len(guard.slow_saves()["kinds"]), 1, "within the hour it is counted in")
+        with self._at(guard.SUMMARY_SECONDS + 3600):
+            guard.record("job playlist_sync #8", 12.0, 1)
+            self.assertEqual([k["kind"] for k in guard.slow_saves()["kinds"]], ["playlist_sync"])
+            self.assertEqual(guard.slow_saves()["since"], guard._utc(self.START + 3600))
 
 
 class LockedTest(_GuardBase):
@@ -299,6 +311,95 @@ class LabelTest(_GuardBase):
             jobs.run_one()
         self.assertTrue(any(r.getMessage().startswith(f"database is locked in job demo #{job_id}; ")
                             for r in logs.records), [r.getMessage() for r in logs.records])
+
+    def test_a_job_stopped_by_a_locked_database_is_tried_again(self):
+        tries = []
+
+        def locked_once(payload, report=None):
+            tries.append(1)
+            if len(tries) == 1:
+                raise sqlite3.OperationalError("database is locked")
+
+        jobs.register("demo", locked_once)
+        job_id = jobs.enqueue(self.conn, "demo")
+        with self.assertLogs(_LOGGER, logging.WARNING), self.assertLogs("jobs", logging.ERROR):
+            jobs.run_one()
+        row = self.conn.execute("SELECT state, last_error FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        self.assertEqual(tuple(row), ("queued", jobs.LOCKED_ERROR))
+        self.conn.execute("UPDATE jobs SET run_after = NULL")
+        self.conn.commit()
+        jobs.run_one()
+        self.assertEqual(self.conn.execute("SELECT state FROM jobs").fetchone()["state"], "done")
+
+    def _run_with_outcome_locked(self, times):
+        """Run a job that works, with its outcome refused `times` times."""
+        jobs.register("demo", lambda payload, report=None: {"n": 1})
+        jobs.enqueue(self.conn, "demo")
+        real = jobs._finish
+        refused: list[int] = []
+
+        def finish(conn, job_id, result):
+            if len(refused) < times:
+                refused.append(1)
+                raise sqlite3.OperationalError("database is locked")
+            real(conn, job_id, result)
+
+        with mock.patch.object(jobs, "_finish", finish), self.assertLogs("jobs", logging.WARNING):
+            jobs.run_one()
+
+    def test_a_job_whose_outcome_could_not_be_saved_saves_it_again(self):
+        self._run_with_outcome_locked(jobs._SETTLE_TRIES - 1)
+        self.assertEqual(self.conn.execute("SELECT state FROM jobs").fetchone()["state"], "done")
+
+    def test_another_database_error_on_an_outcome_is_not_retried(self):
+        tries: list[int] = []
+
+        def broken(_conn):
+            tries.append(1)
+            raise sqlite3.OperationalError("no such table: jobs")
+
+        with self.assertRaises(sqlite3.OperationalError):
+            jobs._settle(broken)
+        self.assertEqual(tries, [1])
+
+    def test_a_jobs_outcome_is_not_retried_for_ever(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            self._run_with_outcome_locked(jobs._SETTLE_TRIES)
+
+
+class LockedRequestTest(_GuardBase):
+    """What the web page and the apps hear when their save gave up waiting."""
+
+    def _answer(self, method, exc, path="/api/library/stats"):
+        with main.app.test_request_context(path, method=method):
+            return main.app.handle_user_exception(exc)
+
+    def test_a_change_says_it_was_not_saved(self):
+        with self.assertLogs(_LOGGER, logging.WARNING) as logs:
+            response, status = self._answer("POST", sqlite3.OperationalError("database is locked"))
+        self.assertEqual((status, response.get_json()), (503, {"error": "Not saved. Try again.", "code": "database_busy"}))
+        self.assertIn("database is locked in POST", logs.records[0].getMessage())
+
+    def test_a_read_does_not_say_something_was_not_saved(self):
+        with self.assertLogs(_LOGGER, logging.WARNING):
+            response, status = self._answer("GET", sqlite3.OperationalError("database is locked"))
+        self.assertEqual((status, response.get_json()["error"]),
+                         (503, "The server is busy. Try again in a moment."))
+
+    def test_the_count_of_a_rule_does_not_say_something_was_not_saved(self):
+        with self.assertLogs(_LOGGER, logging.WARNING):
+            response, status = self._answer("POST", sqlite3.OperationalError("database is locked"),
+                                            path="/api/provider/playlists/rule/count")
+        self.assertEqual((status, response.get_json()),
+                         (503, {"error": "The server is busy. Try again in a moment.", "code": "database_busy"}))
+
+    def test_a_page_outside_the_api_is_not_answered_in_json(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            self._answer("GET", sqlite3.OperationalError("database is locked"), path="/")
+
+    def test_any_other_database_error_stays_an_error(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            self._answer("POST", sqlite3.OperationalError("no such table: x"))
 
 
 if __name__ == "__main__":

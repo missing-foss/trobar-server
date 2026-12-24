@@ -24,6 +24,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -37,6 +38,7 @@ import source_health
 import spotify_client
 import sync_state
 import tidal_client
+import write_lock_guard
 
 
 def _make_conn() -> sqlite3.Connection:
@@ -48,8 +50,10 @@ def _make_conn() -> sqlite3.Connection:
     db._run_migration_step(conn, db._migrate_playlists_composite_key)  # #75 composite unique indexes
     db._run_migration_step(conn, db._migrate_subsonic_owners)  # Navidrome owners
     db._run_migration_step(conn, db._migrate_device_own_files)
+    db._run_migration_step(conn, db._migrate_device_own_coverage)
     db._run_migration_step(conn, db._migrate_devices_player_profile)
     db._run_migration_step(conn, db._migrate_tracks_disc_total)
+    db._run_migration_step(conn, db._migrate_playlist_given_owners)
     return conn
 
 
@@ -72,6 +76,34 @@ class _StubProvider:
 
 
 _ONE_TRACK = [{"position": 0, "artist": "Artist A", "title": "Song A", "album": None}]
+
+
+class MissingArtistTests(unittest.TestCase):
+    """A playlist file with only paths in it gives no artist: the folders'
+    name is shown for one in the music root, and nothing else changes."""
+
+    def _shown(self, path, artist=""):
+        conn = _make_conn()
+        playlist_sync._sync_one_playlist(conn, _StubProvider([
+            {"position": 0, "artist": artist, "title": "01 Song", "album": None, "path": path}]), "filesystem", "Mix")
+        self.kept = conn.execute("SELECT artist, title FROM unresolved_playlist_tracks").fetchone()
+        return conn.execute("SELECT artist FROM playlist_tracks").fetchone()["artist"]
+
+    def test_the_folders_artist_is_shown(self):
+        self.assertEqual(self._shown("Cassia Wren/Hedgerow/01 Song.flac"), "Cassia Wren")
+
+    def test_the_review_list_keeps_the_sources_own(self):
+        self._shown("Cassia Wren/Hedgerow/01 Song.flac")
+        self.assertEqual(tuple(self.kept), ("", "01 Song"))
+
+    def test_the_sources_artist_wins(self):
+        self.assertEqual(self._shown("Various/Hedgerow/01 Song.flac", artist="Cassia Wren"), "Cassia Wren")
+
+    def test_a_folder_that_may_not_be_an_artist_is_not_shown_as_one(self):
+        for path in ("/srv/music/Song.flac", "/music/Mixes/Song.flac", "D:/Music/Song.flac", "../Mixes/Song.flac",
+                     "Mixes/Song.flac", "Soundtracks/Cassia Wren/Hedgerow/Song.flac", "", None):
+            with self.subTest(path=path):
+                self.assertEqual(self._shown(path), "")
 
 
 class SyncOnePlaylistOwnershipTests(unittest.TestCase):
@@ -1831,6 +1863,72 @@ class WriteLockReleaseTests(unittest.TestCase):
         # committed before fetching playlist 2. Pre-#133 the second was True.
         self.assertEqual(in_txn_at_fetch, [False, False])
 
+    def _library(self, conn, n):
+        conn.executemany(
+            "INSERT INTO tracks (relative_path, artist, album, title, size, mtime) VALUES (?, 'A', 'B', ?, 1, 0)",
+            [(f"A/B/{i}.flac", f"Song {i}") for i in range(n)])
+        conn.commit()
+
+    @staticmethod
+    def _entries(n):
+        return [{"position": i, "artist": "A", "title": f"Song {i}", "album": None} for i in range(n)]
+
+    def test_a_large_playlist_never_holds_the_write_lock_while_it_is_matched(self):
+        # Matching is most of a sync's work on a large library. Slowed here to
+        # 2 ms an entry, 500 entries take a second: in the transaction, that is
+        # the hold.
+        conn = db.get_conn()
+        self.addCleanup(conn.close)
+        self._library(conn, 500)
+        holds, matched_in_transaction = [], []
+        real = playlist_sync._match_entry
+
+        def slow_match(c, entry):
+            matched_in_transaction.append(c.in_transaction)
+            time.sleep(0.002)
+            return real(c, entry)
+
+        with mock.patch.object(playlist_sync, "_match_entry", slow_match), \
+                mock.patch.object(write_lock_guard, "record", lambda holder, seconds, statements: holds.append(seconds)):
+            started = time.monotonic()
+            for _ in range(2):   # new, then written over
+                outcome = playlist_sync._sync_one_playlist(
+                    conn, _StubProvider(self._entries(500)), "subsonic", "Big", "p1")
+                self.assertEqual(outcome, (500, 500))
+            total = time.monotonic() - started
+        self.assertEqual((len(matched_in_transaction), any(matched_in_transaction)), (1000, False))
+        self.assertGreater(total, 2.0)
+        self.assertTrue(holds)
+        self.assertLess(max(holds), 0.5)
+
+    def test_a_track_that_leaves_the_library_while_a_playlist_is_matched_is_matched_again(self):
+        # A scan can remove a track, or put another file in its place, between
+        # the matching and the write.
+        conn = db.get_conn()
+        self.addCleanup(conn.close)
+        self._library(conn, 3)
+        real = playlist_sync._match_entries
+
+        def scan_right_after(c, entries):
+            matches = real(c, entries)
+            other = db.get_conn()
+            other.execute("DELETE FROM tracks WHERE title = 'Song 0'")
+            other.execute("UPDATE tracks SET deleted_at = datetime('now') WHERE title = 'Song 1'")
+            other.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                          "VALUES ('A/B/new.flac', 'A', 'B', 'Song 1', 1, 0)")
+            other.commit()
+            other.close()
+            return matches
+
+        with mock.patch.object(playlist_sync, "_match_entries", scan_right_after):
+            outcome = playlist_sync._sync_one_playlist(
+                conn, _StubProvider(self._entries(3)), "subsonic", "Mix", "p1")
+        self.assertEqual(outcome, (3, 2))
+        self.assertEqual([r["relative_path"] for r in conn.execute(
+            "SELECT t.relative_path FROM playlist_tracks pt LEFT JOIN tracks t ON t.id = pt.matched_track_id "
+            "ORDER BY pt.position")], [None, "A/B/new.flac", "A/B/2.flac"])
+        self.assertEqual([r["title"] for r in conn.execute("SELECT title FROM unresolved_playlist_tracks")], ["Song 0"])
+
 
 class MusicAssistantMergeTests(unittest.TestCase):
     """Music Assistant is an extra playlist source: merged in whichever
@@ -1883,6 +1981,22 @@ class MusicAssistantMergeTests(unittest.TestCase):
                 "SELECT source_provider, source_playlist_id, title FROM playlists")}
         finally:
             conn.close()
+
+    def test_the_write_lock_is_free_while_rule_playlists_ask_outside_services(self):
+        held = []
+
+        def infer(conn, _sources):
+            conn.execute("UPDATE playlists SET title = title")
+            held.append(conn.in_transaction)
+
+        def refresh_all(conn):
+            held.append(conn.in_transaction)
+            return {}
+
+        with mock.patch.object(playlist_sync, "_infer_playlist_origins", infer), \
+                mock.patch.object(playlist_sync.rule_playlists, "refresh_all", refresh_all):
+            self._sync({"status": "ok", "playlists": [{"id": "9", "title": "Probe mix"}]})
+        self.assertEqual(held, [True, False])
 
     def test_merged_alongside_a_different_active_provider(self):
         result = self._sync({"status": "ok", "playlists": [{"id": "9", "title": "Probe mix"}]})

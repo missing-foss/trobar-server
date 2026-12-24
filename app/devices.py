@@ -233,11 +233,7 @@ def api_device_update(device_id: int):
             # excluded: the user chose not to have those files). The desktop
             # client's orphan sweep then removes the old-extension files.
             if transcode_changed:
-                conn.execute(
-                    "UPDATE device_track_state SET status='pending', bytes_on_device=NULL, "
-                    "updated_at=datetime('now') WHERE device_id=? AND status='downloaded'",
-                    (device_id,),
-                )
+                device_store.requeue_downloaded(conn, device_id)
             conn.commit()
             # #63: flipping back to 'server' re-enables pruning of tracks no
             # selection requires; recompute so it takes effect immediately.

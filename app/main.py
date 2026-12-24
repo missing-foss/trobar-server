@@ -39,6 +39,7 @@ import album_lookup
 import artist_images
 import cover_warmup
 import covers
+import acoustid_link
 import db
 import device_store
 import emby_client
@@ -104,6 +105,7 @@ import integrations
 import notifications
 import auth
 import tidal_share_routes
+import web_server
 import write_lock_guard
 from web_common import (
     APP_API_VERSION,
@@ -223,18 +225,19 @@ from web_common import (
 # http.client.HTTPConnection.debuglevel, which nothing here sets. Don't set it.
 _APP_LOGGERS = (
     "main",  # also Flask's app.logger, since the app is named after this module
-    "album_artist", "album_lookup", "artist_image_keys", "artist_mbid_backfill", "artist_images", "disc_total_backfill", "audiodb_client",
+    "acoustid_link", "album_artist", "album_lookup", "artist_image_keys", "artist_mbid_backfill", "artist_images", "disc_total_backfill", "audiodb_client",
     "artist_mbid_lookup", "autofit", "basket_store", "cover_links", "cover_warmup", "covers", "credential_store", "db", "device_store", "admin", "app_api", "auth",
     "device_api", "device_plays", "devices",
-    "integrations", "library", "ops", "playlists", "jellyfin_link", "plex_link", "plex_member", "jellyfin_member", "selections", "user_profile", "web_common",
+    "integrations", "library", "ops", "playlists", "jellyfin_link", "plex_link", "plex_member", "jellyfin_member", "selections", "user_profile", "web_common", "web_server",
     "emby_client", "filesystem_client", "fingerprint", "history_cache", "history_rules", "history_tracks", "identity", "koito",
     "gaps", "itunes_library", "jellyfin_client", "jobs", "lastfm", "lastfm_keys", "library_quiz", "lidarr_client",
     "lidarr_requests", "listenbrainz", "lms_client", "maloja", "matching", "mbid_backfill", "musicbrainz_pace",
+    "play_direct",
     "play_forward",
     "mediabrowser_client",
     "mirror", "mirror_copies", "mirror_emby", "mirror_jellyfin", "mirror_mediabrowser", "mirror_notes", "mirror_music_assistant",
     "mirror_plex", "mirror_runs", "mirror_sinks", "mirror_subsonic", "music_assistant_client",
-    "notifications", "notification_text", "js_i18n", "player_profiles",
+    "notifications", "notification_text", "js_i18n", "old_connection", "player_profiles",
     "playlist_sync",
     "plex_client",
     "provenance", "provider_config", "roon_client", "rule_playlists", "scanner", "sealed_token", "selection_store", "settings",
@@ -807,6 +810,21 @@ def api_error_json(e: HTTPException):
         return jsonify({"error": e.description or e.name}), e.code
     return e
 
+
+@app.errorhandler(sqlite3.OperationalError)
+def api_locked_json(e: sqlite3.OperationalError):
+    """A request that waited for the database and gave up says so where it
+    was made: a change, that it wasn't saved. Its code tells it from the
+    page's other 503s, a listening service that didn't answer. Any other
+    database error stays the 500 it is."""
+    if not (write_lock_guard.is_locked(e) and request.path.startswith("/api/")):
+        raise e
+    write_lock_guard.log_if_locked(e, _route_label())
+    # The count of a rule is a POST that saves nothing.
+    reads = request.method in ("GET", "HEAD") or request.endpoint == "playlists.api_rule_playlist_count"
+    said = _("The server is busy. Try again in a moment.") if reads else _("Not saved. Try again.")
+    return jsonify({"error": said, "code": "database_busy"}), 503
+
 # ---------------------------------------------------------------------------
 # Current-user resolution (web UI only — trusts Authentik's ForwardAuth
 # headers, since that router is gated by authentik@file in Traefik; the
@@ -906,20 +924,28 @@ def api_dashboard_catalog():
     return jsonify(_widget_catalog())
 
 
+def _acting_user_id() -> int:
+    with db.connection() as conn:
+        return get_current_user_id(conn)
+
+
 @app.route("/api/lastfm/status")
 def api_lastfm_status():
     """Header status-dot backing — separate from /api/suggestions since that
     endpoint can legitimately return [] for reasons that have nothing to do
     with whether the Last.fm connection itself is healthy (nothing currently
     qualifies vs. the account/key actually being broken)."""
+    return jsonify(_lastfm_answer(_acting_user_id()))
+
+
+def _lastfm_answer(user_id: int) -> dict:
     with db.connection() as conn:
-        user_id = get_current_user_id(conn)
         user = conn.execute(
             "SELECT lastfm_username, lastfm_api_key FROM users WHERE id = ?", (user_id,)
         ).fetchone()
         if not user["lastfm_username"]:
-            return jsonify({"configured": False, "ok": False, "refused": None, "fallback": False,
-                            "server_key": bool(lastfm_keys.server_key(conn))})
+            return {"configured": False, "ok": False, "refused": None, "fallback": False,
+                    "server_key": bool(lastfm_keys.server_key(conn))}
         api_base = db.get_config(conn, "lastfm_api_base") or ""
         choice = lastfm_keys.read_key(conn, user["lastfm_api_key"])
         ok = lastfm.check_connection(user["lastfm_username"], choice.key, api_base)
@@ -936,21 +962,23 @@ def api_lastfm_status():
         # and the server's is used instead, which their Profile says.
         # server_key: whether this server has a Last.fm key of its own to
         # fall back to, so "clear your key" is only offered when it helps.
-        return jsonify({"configured": True, "ok": ok, "refused": lastfm_keys.refused(choice),
-                        "fallback": choice.fell_back, "server_key": bool(lastfm_keys.server_key(conn))})
+        return {"configured": True, "ok": ok, "refused": lastfm_keys.refused(choice),
+                "fallback": choice.fell_back, "server_key": bool(lastfm_keys.server_key(conn))}
 
 
 @app.route("/api/maloja/status")
 def api_maloja_status():
     """Maloja counterpart of /api/lastfm/status, for the header badge:
     configured when the Profile has a URL, ok when a Maloja answers there."""
+    return jsonify(_maloja_answer(_acting_user_id()))
+
+
+def _maloja_answer(user_id: int) -> dict:
     with db.connection() as conn:
-        user = conn.execute(
-            "SELECT maloja_url FROM users WHERE id = ?", (get_current_user_id(conn),)
-        ).fetchone()
+        user = conn.execute("SELECT maloja_url FROM users WHERE id = ?", (user_id,)).fetchone()
     if not user["maloja_url"]:
-        return jsonify({"configured": False, "ok": False})
-    return jsonify({"configured": True, "ok": maloja.check_connection(user["maloja_url"])})
+        return {"configured": False, "ok": False}
+    return {"configured": True, "ok": maloja.check_connection(user["maloja_url"])}
 
 
 @app.route("/api/koito/status")
@@ -959,41 +987,49 @@ def api_koito_status():
     URL; state "ok" when Koito answers a read there, "gated" when it asks for
     a sign-in and no API key is set, "refused" when it turns the API key
     away, "unreachable" otherwise. Trobar never signs in with a password."""
+    return jsonify(_koito_answer(_acting_user_id()))
+
+
+def _koito_answer(user_id: int) -> dict:
     with db.connection() as conn:
-        user_id = get_current_user_id(conn)
         user = conn.execute(
             "SELECT koito_url, koito_api_key_enc FROM users WHERE id = ?", (user_id,)
         ).fetchone()
     if not user["koito_url"]:
-        return jsonify({"configured": False, "state": "unreachable"})
+        return {"configured": False, "state": "unreachable"}
     api_key = credential_store.decrypt(user["koito_api_key_enc"], user_id, "koito_api_key") or ""
-    return jsonify({"configured": True, "state": koito.check(user["koito_url"], api_key)})
+    return {"configured": True, "state": koito.check(user["koito_url"], api_key)}
 
 
 @app.route("/api/listenbrainz/status")
 def api_listenbrainz_status():
     """ListenBrainz counterpart of /api/lastfm/status — same
     configured/ok split for the header badge, no API key involved."""
+    return jsonify(_listenbrainz_answer(_acting_user_id()))
+
+
+def _listenbrainz_answer(user_id: int) -> dict:
     with db.connection() as conn:
-        user_id = get_current_user_id(conn)
         user = conn.execute(
             "SELECT listenbrainz_username FROM users WHERE id = ?", (user_id,)
         ).fetchone()
         if not user["listenbrainz_username"]:
-            return jsonify({"configured": False, "ok": False})
+            return {"configured": False, "ok": False}
         api_base = db.get_config(conn, "listenbrainz_api_base") or ""
-        return jsonify({"configured": True, "ok": listenbrainz.check_connection(user["listenbrainz_username"], api_base)})
+        return {"configured": True, "ok": listenbrainz.check_connection(user["listenbrainz_username"], api_base)}
 
 
-def _history_answers() -> dict:
-    """The caller's four history services, each as its own status route
-    answers it, asked at once: the slowest decides the wait, not their sum.
-    The Status page and the notifications both read this, so they agree."""
-    checks = {"listenbrainz": api_listenbrainz_status, "lastfm": api_lastfm_status,
-              "maloja": api_maloja_status, "koito": api_koito_status}
+def _history_answers(user_id: int) -> dict:
+    """The user's four history services, each as its own status route answers
+    it, asked at once: the slowest decides the wait, not their sum. The
+    Status page and the notifications both read this, so they agree. The user
+    is the caller's to name: a phone's request carries a device token, not
+    the session the status routes read."""
+    checks = {"listenbrainz": _listenbrainz_answer, "lastfm": _lastfm_answer,
+              "maloja": _maloja_answer, "koito": _koito_answer}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(checks)) as pool:
-        futures = {name: pool.submit(copy_current_request_context(view)) for name, view in checks.items()}
-        return {name: f.result().get_json() for name, f in futures.items()}
+        futures = {name: pool.submit(copy_current_request_context(answer), user_id) for name, answer in checks.items()}
+        return {name: f.result() for name, f in futures.items()}
 
 
 notifications.history_answers = _history_answers
@@ -1026,7 +1062,7 @@ def api_status_mine():
     if profile["spotify_connected"] and profile["spotify_experimental_enabled"]:
         accounts.append({"service": "spotify", "state": "ok"})
 
-    for name, a in _history_answers().items():
+    for name, a in _history_answers(user_id).items():
         if not a.get("configured"):
             continue
         if name == "koito":
@@ -1263,8 +1299,9 @@ def _on_sigterm(_signum, _frame) -> NoReturn:
 def _start_background_work() -> None:
     """Starts the job worker and queues what the worker owes from before:
     the Spotify playlists an older version kept after their account was
-    disconnected, and a Connect Plex PIN or a Jellyfin Quick Connect code
-    still waiting for approval when the server stopped."""
+    disconnected, and a Connect Plex PIN, a Jellyfin Quick Connect code or
+    a Connect AcoustID link still waiting for approval when the server
+    stopped."""
     with db.connection() as conn:
         # A link an older version left without the app's credentials starts
         # its 5 days now, as a refused link (spotify_expiry.py). Nothing is
@@ -1278,6 +1315,7 @@ def _start_background_work() -> None:
     with db.connection() as conn:
         plex_link.resume(conn)
         jellyfin_link.resume(conn)
+        acoustid_link.resume(conn)
 
 
 if __name__ == "__main__":
@@ -1338,10 +1376,8 @@ if __name__ == "__main__":
         # brute-force backoff. waitress is called in-process here (not a
         # separate entrypoint) so this whole __main__ bootstrap — including the
         # EMERGENCY_PORT listener above — still runs. `ident="trobar"` drops the
-        # server version banner at the WSGI layer (#92). channel_timeout caps
-        # slow-client connections; it must exceed the longest legitimate
-        # response, i.e. a full-album MP3 transcode stream (#82's endpoint
-        # note), hence a generous 1h rather than the 120s default.
+        # server version banner at the WSGI layer (#92). How long an idle
+        # connection stays, and how many may be open, is in web_server.py.
         # trusted_proxy (#113): waitress has its OWN proxy-trust gate in front
         # of ProxyFix and defaults to clear_untrusted_proxy_headers=True — so
         # without this it STRIPS X-Forwarded-Proto/Host before ProxyFix (line
@@ -1352,8 +1388,4 @@ if __name__ == "__main__":
         # switch. See _trusted_proxy()'s own docstring for what this value
         # means for the brute-force rate limiter (#383/#382), and
         # docs/operations/networking.md for the operator-facing version.
-        from waitress import serve
-        serve(app, host="0.0.0.0", port=5000, threads=8,
-              ident="trobar", channel_timeout=3600,
-              trusted_proxy=_trusted_proxy(),
-              trusted_proxy_headers="x-forwarded-for x-forwarded-host x-forwarded-proto")
+        web_server.create(app, _trusted_proxy()).run()

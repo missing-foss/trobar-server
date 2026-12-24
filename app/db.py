@@ -2112,6 +2112,25 @@ def _migrate_device_own_files(conn: sqlite3.Connection) -> None:
     if "own_file" not in existing:
         conn.execute("ALTER TABLE device_track_state ADD COLUMN own_file INTEGER NOT NULL DEFAULT 0")
 
+def _migrate_device_own_coverage(conn: sqlite3.Connection) -> None:
+    """device_track_state.own_coverage, for a file that is the person's own
+    (own_file): 0 while no selection has covered its track, 1 once one has,
+    2 when one did and none does now, so the device asks whether to keep the
+    file (selection_store.recompute_device_state). A person is never asked
+    about a file no selection ever covered.
+
+    On a device whose source of truth is the server, the rows own_file marks
+    are the ones a selection covered when they were last looked at (the
+    others were forgotten then), so they start at 1. On one that keeps its
+    own content they can be either, and start at 0: the next recompute marks
+    those a selection covers."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(device_track_state)")}
+    if "own_coverage" not in existing:
+        conn.execute("ALTER TABLE device_track_state ADD COLUMN own_coverage INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "UPDATE device_track_state SET own_coverage = 1 WHERE own_file = 1 "
+            "AND device_id IN (SELECT id FROM devices WHERE source_of_truth != 'device')")
+
 def _migrate_tracks_fingerprint_failed_content(conn: sqlite3.Connection) -> None:
     """tracks.fingerprint_failed_content: 1 when the last fingerprint attempt
     failed because of the file's content (too short, no audio stream, data
@@ -2165,6 +2184,22 @@ def _migrate_scan_unreadable_files(conn: sqlite3.Connection) -> None:
         " first_at TEXT NOT NULL,"
         " last_at TEXT NOT NULL)"
     )
+
+
+def _migrate_scan_unreadable_folders(conn: sqlite3.Connection) -> None:
+    """Folders the library scan couldn't open (#847): the files inside were
+    never seen, so the health page names the folder instead, with the
+    system's reason, when it was first seen and when last. "." is the music
+    folder itself. A scan that opens the folder, or no longer finds it,
+    drops the row; one that couldn't open a folder above it leaves it."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS scan_unreadable_folders ("
+        " relative_path TEXT PRIMARY KEY,"
+        " reason TEXT,"
+        " first_at TEXT NOT NULL,"
+        " last_at TEXT NOT NULL)"
+    )
+
 
 def _migrate_devices_player_profile(conn: sqlite3.Connection) -> None:
     """devices.player_profile: the playlist format a device's player wants
@@ -2290,6 +2325,54 @@ def _migrate_users_spotify_links_removed(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE users ADD COLUMN spotify_links_removed INTEGER")
 
 
+
+def _migrate_phone_play_keys(conn: sqlite3.Connection) -> None:
+    """Phones that send plays themselves (play_direct.py): the person's
+    switch that allows it, the log of each key handed to a phone (which
+    phone, which service, when, and when the phone said it deleted it;
+    never the key), and on each stored play, the services a phone already
+    sent it to, which the server's forwarding then skips."""
+    if "phones_send_plays" not in {r[1] for r in conn.execute("PRAGMA table_info(users)")}:
+        conn.execute("ALTER TABLE users ADD COLUMN phones_send_plays INTEGER NOT NULL DEFAULT 0")
+    if "sent_direct" not in {r[1] for r in conn.execute("PRAGMA table_info(device_plays)")}:
+        conn.execute("ALTER TABLE device_plays ADD COLUMN sent_direct TEXT")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS play_key_handouts (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL,
+            device_name TEXT NOT NULL,
+            target TEXT NOT NULL,
+            handed_at TEXT NOT NULL DEFAULT (datetime('now')),
+            dropped_at TEXT
+        ) STRICT""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_play_key_handouts_device ON play_key_handouts(device_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_play_key_handouts_user ON play_key_handouts(user_id)")
+
+def _migrate_playlists_shared_unreviewed(conn: sqlite3.Connection) -> None:
+    """Marks each owned playlist that is shared when this step runs. Playlists
+    were once shared by default and nothing recorded whether a person chose
+    it, so its owner is asked to check (notifications.py). Their choice, either
+    way, clears the mark; nobody's sharing changes here."""
+    if "shared_unreviewed" not in {r[1] for r in conn.execute("PRAGMA table_info(playlists)")}:
+        conn.execute("ALTER TABLE playlists ADD COLUMN shared_unreviewed INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE playlists SET shared_unreviewed = 1 WHERE owner_user_id IS NOT NULL AND shared = 1")
+
+
+def _migrate_playlist_given_owners(conn: sqlite3.Connection) -> None:
+    """The member an admin gave a playlist to whose source names no member as
+    its owner. The sync reads it (playlist_sync.given_owner); a playlist with
+    no row stays everyone's. source_named is 1 while the source has since come
+    to name an owner itself, who then comes first, even when it is the same
+    member: the choice is kept for when the source stops."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS playlist_given_owners (
+            playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            source_named INTEGER NOT NULL DEFAULT 0
+        ) STRICT""")
+
+
 # The numbered schema migrations. PRAGMA user_version records how many have
 # run; each runs once, in order. Append, never edit or reorder one that has
 # shipped: a database that already ran it will not run it again.
@@ -2340,6 +2423,11 @@ MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migrate_users_spotify_linked_at,
     _migrate_tracks_fingerprint_failure_detail,
     _migrate_scan_unreadable_files,
+    _migrate_scan_unreadable_folders,
+    _migrate_phone_play_keys,
+    _migrate_device_own_coverage,
+    _migrate_playlists_shared_unreviewed,
+    _migrate_playlist_given_owners,
 )
 
 

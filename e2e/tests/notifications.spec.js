@@ -34,6 +34,8 @@ const EVERY_KIND = {
       target: { tab: "playlists", sub: null, field: null } }),
     note("spotify:links_removed", "spotify_links_removed", { severity: "info", params: { count: 2 },
       target: { tab: "playlists", sub: null, field: null } }),
+    note("playlists:shared_by_default", "playlists_shared_by_default", { severity: "info", params: { count: 2 },
+      target: { tab: "playlists", sub: null, field: null } }),
   ],
   server: [
     note("source:b", "source_failing", { severity: "error", params: { source: "linked_account", provider: "spotify", runs: 5, account: "bob" } }),
@@ -41,6 +43,7 @@ const EVERY_KIND = {
     note("connection:library_source", "library_source", { params: { provider: "roon", state: "pending_approval" } }),
     note("connection:lidarr", "target_disconnected", { severity: "error", params: { service: "lidarr" } }),
     note("acoustid:key", "acoustid_key_refused", { severity: "error" }),
+    note("acoustid:link", "acoustid_link_ended", { severity: "error" }),
     note("job:9", "job_failed", { severity: "error", params: { job_type: "library_scan", error: "OSError: gone" } }),
     note("job:8:stuck", "job_stuck", { severity: "error", params: { job_type: "fingerprint_backfill" } }),
     note("security:break_glass", "no_break_glass"),
@@ -124,6 +127,38 @@ test("a refused link names its service and says to connect it again", async ({ p
   const row = page.locator('[data-notif-key="account:spotify:rejected"]');
   await expect(row).toContainText("Spotify");
   await expect(row).toContainText("Connect it again on your Profile.");
+});
+
+test.describe("AcoustID's notices open Connect, or the pasted key behind its fold", () => {
+  const connect = { tab: "admin", sub: "config", field: "cfg-acoustid-connect" };
+  const cases = [
+    [note("acoustid:key", "acoustid_key_refused", { severity: "error", target: connect, params: { which: "user", code: 21 } }),
+      "AcoustID asks you to connect",
+      "Since 1 January AcoustID answers only lookups that carry a connected account's key. Tracks stay unchecked until you connect.",
+      "#cfg-acoustid-connect"],
+    [note("acoustid:link", "acoustid_link_ended", { severity: "error", target: connect }),
+      "AcoustID connection ended",
+      "It was disconnected at acoustid.org, or the key went unused for a year. Connect again to keep AcoustID lookups going.",
+      "#cfg-acoustid-connect"],
+    [note("acoustid:key", "acoustid_key_refused", { severity: "error", params: { which: "user", code: 6 },
+      target: { tab: "admin", sub: "config", field: "cfg-acoustid-user-key" } }),
+      "AcoustID refuses the user key", "Tracks stay unchecked until the key is fixed.", "#cfg-acoustid-user-key"],
+  ];
+  // One page load per test: three in one ran past the time limit on a busy host.
+  for (const [n, title, detail, field] of cases) {
+    test(title, async ({ page }) => {
+      await fakeNotifications(page, newState({ mine: [], server: [n] }));
+      await open(page);
+      await page.evaluate(() => window.Alpine.$data(document.querySelector("[x-data]")).setAllSections("config", false));
+      await bell(page).click();
+      const row = page.locator(`[data-notif-key="${n.key}"]`);
+      await expect(row).toContainText(title);
+      await expect(row).toContainText(detail);
+      await row.locator("[data-notif-open]").click();
+      // The pasted key sits behind "Paste a key instead…": opening the notice opens it.
+      await expect(page.locator(field)).toBeFocused();
+    });
+  }
 });
 
 test("opening one goes to its field, its section opened", async ({ page }) => {

@@ -10,11 +10,11 @@
   "devDependencies": {
     "@axe-core/playwright": "4.13.0",
     "@eslint/js": "10.0.1",
-    "@playwright/test": "1.66.0",
+    "@playwright/test": "1.66.1",
     "eslint": "10.17.0",
     "globals": "17.15.0"
   },
   "overrides": {
-    "minimatch": "11.0.13"
+    "minimatch": "11.0.19"
   }
 }

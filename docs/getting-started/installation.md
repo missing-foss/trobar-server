@@ -89,6 +89,17 @@ must never be exposed directly to the internet.** Full details, including
 split-horizon DNS for LAN clients, are on
 [Networking & Reverse Proxy](../operations/networking.md).
 
+## Without https
+
+Trobar marks its login cookie `Secure`, so browsers keep it only over https.
+Over plain http, logging in brings the login page back, and the page says why.
+
+If the server is reached only over http, on your home network, set
+`SESSION_COOKIE_SECURE=0` in `.env` and run `docker compose up -d`. Passwords
+and the login cookie then cross your network unencrypted. Don't set it on a
+server that can be reached from the internet, and take it out once you have
+https.
+
 ## Next
 
 - [First Run & Setup Wizard](first-run.md) — claim the admin account and pick a

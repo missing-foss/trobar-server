@@ -17,8 +17,8 @@ Under
 (editable live, no restart), enter the Jellyfin URL (e.g.
 `https://jellyfin.example.com`), then connect in one of two ways.
 [**Change library source…**](../administration.md#changing-the-library-source)
-offers both when you switch to Jellyfin. The setup wizard still takes an API
-key; to use Quick Connect, connect once the source is Jellyfin.
+offers both when you switch to Jellyfin, and so does the
+[setup wizard](../getting-started/first-run.md).
 
 ### Quick Connect
 

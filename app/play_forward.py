@@ -11,7 +11,9 @@ once, a failed send is tried again from there when more plays arrive, and turnin
 a target on starts at the newest play, so old history is never replayed. A send
 that stops on something that may pass (the service unreachable, busy or failing)
 is also tried again a little later, by the job runner's retry. Plays
-go oldest first. A play a service rejects is passed over and counted.
+go oldest first. A play a service rejects is passed over and counted. A play
+a phone already sent to a service itself (play_direct) is not sent there
+again.
 """
 
 import logging
@@ -292,7 +294,8 @@ def _forward(conn, user_id: int, target: str, cred: dict, after: int, report=Non
         plays = conn.execute(
             "SELECT id, artist, title, album, CAST(strftime('%s', played_at) AS INTEGER) AS played_unix "
             "FROM device_plays WHERE user_id = ? AND id > ? AND COALESCE(artist, '') != '' "
-            "AND COALESCE(title, '') != '' ORDER BY id LIMIT ?", (user_id, after, _BATCH)).fetchall()
+            "AND COALESCE(title, '') != '' AND ',' || COALESCE(sent_direct, '') || ',' NOT LIKE ? "
+            "ORDER BY id LIMIT ?", (user_id, after, f"%,{target},%", _BATCH)).fetchall()
         if not plays:
             with db.write(conn):
                 conn.execute("UPDATE play_sends SET last_error = NULL WHERE user_id = ? AND target = ?",

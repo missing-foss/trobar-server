@@ -6,13 +6,17 @@ concerns and nobody else, and a dismissed one comes back when the problem
 does."""
 
 import re
+from datetime import datetime, timezone
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from test_routes import _RouteTestBase, _login  # noqa: F401  (also sets DATA_DIR)
 
+import acoustid_link
+import credential_store
 import db
+import jobs
 import js_i18n
 import main
 import notification_text
@@ -45,7 +49,7 @@ class _NotificationBase(_RouteTestBase):
         def target(name):
             return lambda: self.targets.get(name, {"state": "disconnected", "url": ""})
 
-        def history():
+        def history(user_id):
             self.history_calls += 1
             return self.history
 
@@ -222,28 +226,58 @@ class NotificationTests(_NotificationBase):
         self.conn.commit()
         self.assertEqual(self._keys(self.admin), ([], ["job:%d:stuck" % job]))
 
-    def test_a_long_write_lock_hold_is_an_admin_notice_named_after_its_holder(self):
-        write_lock_guard.record("job scan #7", 12.6, 40)
-        self.assertEqual(self._keys(self.owner), ([], []))
-        notes = self._get(self.admin)["server"]
-        self.assertEqual([(n["key"], n["kind"], n["severity"], n["params"]) for n in notes],
-                         [("db:write_lock:job scan #7", "write_lock_held", "warning", {"holder": "job scan #7", "seconds": 12})])
-        self.assertEqual(notes[0]["instance"], notes[0]["since"])
-        self.assertEqual(notes[0]["since"], write_lock_guard.notices()[0]["since"])
+    def _paste_user_key(self):
+        db.set_config(self.conn, acoustid_link.PASTED_USER_KEY, "pasted-example")
+        self.conn.commit()
 
-    def test_a_dismissed_write_lock_notice_stays_hidden_until_its_window_ends(self):
-        start = 1_000_000.0
-        with mock.patch.object(write_lock_guard.time, "time", return_value=start):
-            write_lock_guard.record("job scan #7", 12.0, 1)
-            n = self._get(self.admin)["server"][0]
-            self.client.post("/api/notifications/dismiss", json={"key": n["key"], "instance": n["instance"]})
-            write_lock_guard.record("job scan #7", 25.0, 1)
-            self.assertEqual(self._keys(self.admin), ([], []))
-        with mock.patch.object(write_lock_guard.time, "time", return_value=start + write_lock_guard.NOTICE_WINDOW_SECONDS):
-            write_lock_guard.record("job scan #7", 11.0, 1)
-            self.assertEqual(self._keys(self.admin), ([], ["db:write_lock:job scan #7"]))
+    def _connect(self, at: str):
+        db.set_config(self.conn, acoustid_link._LINKED, credential_store.encrypt("linked-example", 0, acoustid_link._LINKED))
+        db.set_config(self.conn, acoustid_link._LINKED_AT, at)
+        self.conn.commit()
+
+    def test_a_busy_database_notifies_nobody(self):
+        with self.assertLogs("write_lock_guard", "WARNING"):
+            write_lock_guard.record("job playlist_sync #7", 45.0, 40)
+        self._job("playlist_sync", "failed", "2026-12-04 01:00:00", jobs.LOCKED_ERROR)
+        self.assertEqual(self._keys(self.admin), ([], []))
+        self._job("library_scan", "failed", "2026-12-04 01:00:00", "OSError: gone")
+        self.assertEqual([n["kind"] for n in self._get(self.admin)["server"]], ["job_failed"], "another failure still does")
+
+    def test_a_failure_with_no_recorded_error_still_notifies(self):
+        self._job("library_scan", "failed", "2026-12-04 01:00:00", None)
+        self.assertEqual([n["kind"] for n in self._get(self.admin)["server"]], ["job_failed"])
+
+    def test_health_has_the_slow_saves_and_the_runs_that_were_never_saved(self):
+        with self.assertLogs("write_lock_guard", "WARNING"):
+            write_lock_guard.record("job playlist_sync #7", 12.6, 40)
+        self._job("playlist_sync", "failed", "2026-12-04 01:00:00", jobs.LOCKED_ERROR)
+        self._job("playlist_sync", "failed", "2026-12-05 01:00:00", jobs.LOCKED_ERROR)
+        self._job("library_scan", "failed", "2026-12-04 01:00:00", "OSError: gone")
+        _login(self.client, self.admin)
+        body = self.client.get("/api/admin/slow-saves").get_json()
+        self.assertEqual([(k["kind"], k["count"], k["longest"]) for k in body["kinds"]], [("playlist_sync", 1, 12)])
+        self.assertEqual(body["unsaved"], [{"type": "playlist_sync", "finished_at": "2026-12-05 01:00:00"}])
+        self._job("playlist_sync", "done", "2026-12-06 01:00:00")
+        self.assertEqual(self.client.get("/api/admin/slow-saves").get_json()["unsaved"], [], "a later run answers it")
+
+    def test_health_slow_saves_are_for_admins(self):
+        _login(self.client, self.owner)
+        self.assertEqual(self.client.get("/api/admin/slow-saves").status_code, 403)
+
+    def test_every_job_type_has_a_name_on_health(self):
+        with main.app.test_request_context("/"):
+            named = {k for k in js_i18n.build() if k.startswith("saveKind_")}
+        # What each module registers, not jobs._HANDLERS: other tests add to that.
+        registered = set()
+        for source in sorted(Path(__file__).parent.glob("*.py")):
+            if not source.name.startswith("test_"):
+                registered |= set(re.findall(r'^JOB_TYPE\w* = "(\w+)"', source.read_text(encoding="utf-8"), re.M))
+        self.assertGreaterEqual(len(registered), 12)
+        self.assertEqual(named, {f"saveKind_{k}" for k in
+                                 registered | {write_lock_guard.KIND_REQUEST, write_lock_guard.KIND_OTHER}})
 
     def test_a_refused_acoustid_key_is_its_own_kind_not_a_failed_job(self):
+        self._paste_user_key()
         self._job("fingerprint_backfill", "failed", "2026-12-04 01:00:00",
                   "KeyRefused: AcoustID refused the lookup: invalid user key (error 6)")
         notes = self._get(self.admin)["server"]
@@ -252,6 +286,110 @@ class NotificationTests(_NotificationBase):
         self._job("fingerprint_backfill", "failed", "2026-12-04 02:00:00", "OSError: disk")
         kinds = sorted(n["kind"] for n in self._get(self.admin)["server"])
         self.assertEqual(kinds, ["acoustid_key_refused", "job_failed"])
+
+    def test_a_refused_acoustid_key_names_the_key_and_opens_its_field(self):
+        self._paste_user_key()
+        cases = (
+            (4, "the application key is not valid", "app", "cfg-acoustid-key", "AcoustID refuses the application key",
+             "Tracks stay unchecked until the key is fixed."),
+            (6, "the user key is not valid", "user", "cfg-acoustid-user-key", "AcoustID refuses the user key",
+             "Tracks stay unchecked until the key is fixed."),
+            # No user key: the answer is to connect, so the notice opens Connect.
+            (21, "a user key is required", "user", "cfg-acoustid-connect", "AcoustID asks you to connect",
+             "Since 1 January AcoustID answers only lookups that carry a connected account's key. "
+             "Tracks stay unchecked until you connect."),
+        )
+        for i, (code, why, key, field, title, detail) in enumerate(cases):
+            if code == 21:
+                acoustid_link.set_pasted_key(self.conn, None)
+            # Each later failure stands for the type; the newest is the notice.
+            self._job("fingerprint_backfill", "failed", "2026-12-04 0%d:00:00" % (i + 1),
+                      "KeyRefused: AcoustID refused the lookup: %s (error %d: bad). Tracks were left unchecked." % (why, code))
+            (note,) = self._get(self.admin)["server"]
+            self.assertEqual((note["params"], note["target"]["field"]), ({"which": key, "code": code}, field), code)
+            with main.app.test_request_context(headers={"Accept-Language": "en"}):
+                texts = notification_text.with_text({"mine": [], "server": [note]})
+            self.assertEqual((texts["server"][0]["title"], texts["server"][0]["detail"]), (title, detail), code)
+
+    def test_error_21_with_no_user_key_asks_to_connect(self):
+        # The case error 21 exists for: the install's own application key and
+        # no user key, so lookups go on and AcoustID answers that a user key
+        # is required. The notice shows although no user key is in use.
+        db.set_config(self.conn, acoustid_link.OWN_APP_KEY, "own-app-example")
+        self.conn.commit()
+        self.assertIsNone(acoustid_link.user_key(self.conn))
+        self._job("fingerprint_backfill", "failed", "2026-12-04 01:00:00",
+                  "KeyRefused: AcoustID refused the lookup: a user key is required (error 21: bad). "
+                  "Tracks were left unchecked.")
+        (note,) = self._get(self.admin)["server"]
+        self.assertEqual((note["kind"], note["params"], note["target"]),
+                         ("acoustid_key_refused", {"which": "user", "code": 21},
+                          {"tab": "admin", "sub": "config", "field": "cfg-acoustid-connect"}))
+        with main.app.test_request_context(headers={"Accept-Language": "en"}):
+            texts = notification_text.with_text({"mine": [], "server": [note]})
+        self.assertEqual(texts["server"][0]["title"], "AcoustID asks you to connect")
+
+    def test_error_21_is_over_as_soon_as_a_user_key_is_in_use(self):
+        # No later fingerprint job has run: the key itself ends the notice.
+        db.set_config(self.conn, acoustid_link.OWN_APP_KEY, "own-app-example")
+        self.conn.commit()
+        self._job("fingerprint_backfill", "failed", "2026-12-04 01:00:00",
+                  "KeyRefused: AcoustID refused the lookup: a user key is required (error 21: bad)")
+        for name, use in (("connected", lambda: self._connect("2026-12-04T02:00:00+00:00")),
+                          ("pasted", self._paste_user_key)):
+            with self.subTest(name):
+                self.assertEqual([n["kind"] for n in self._get(self.admin)["server"]], ["acoustid_key_refused"])
+                use()
+                self.assertEqual(self._get(self.admin)["server"], [])
+                acoustid_link.disconnect(self.conn)
+
+    def test_a_refusal_without_a_code_opens_the_user_key_as_before(self):
+        self._paste_user_key()
+        self._job("fingerprint_backfill", "failed", "2026-12-04 01:00:00", "KeyRefused: something else")
+        (note,) = self._get(self.admin)["server"]
+        self.assertEqual((note["params"], note["target"]["field"]), ({"which": "user", "code": None}, "cfg-acoustid-user-key"))
+        with main.app.test_request_context(headers={"Accept-Language": "en"}):
+            texts = notification_text.with_text({"mine": [], "server": [note]})
+        self.assertEqual(texts["server"][0]["title"], "AcoustID refuses the user key")
+
+    def test_a_refused_user_key_shows_only_while_a_user_key_is_in_use(self):
+        # The connection ended (its job failed with error 6, then the key was
+        # dropped): the ended notice says so, not "refuses the user key".
+        self._job("fingerprint_backfill", "failed", "2026-12-04 01:00:00",
+                  "KeyRefused: AcoustID refused the lookup: invalid user key (error 6)")
+        self.assertEqual(self._get(self.admin)["server"], [])
+        self._paste_user_key()
+        self.assertEqual([n["kind"] for n in self._get(self.admin)["server"]], ["acoustid_key_refused"])
+
+    def test_a_refused_user_key_from_before_the_connection_is_not_shown(self):
+        self._job("fingerprint_backfill", "failed", "2026-12-04 01:00:00",
+                  "KeyRefused: AcoustID refused the lookup: invalid user key (error 6)")
+        self._connect("2026-12-04T01:00:01+00:00")
+        self.assertEqual(self._get(self.admin)["server"], [])
+        self._connect("2026-12-04T01:00:00+00:00")
+        self.assertEqual([n["kind"] for n in self._get(self.admin)["server"]], ["acoustid_key_refused"])
+
+    def test_an_ended_acoustid_connection_opens_connect_until_dismissed_or_connected_again(self):
+        with mock.patch("acoustid_link._now", return_value=datetime(2026, 12, 4, 3, 0, tzinfo=timezone.utc)):
+            acoustid_link._set_outcome(self.conn, acoustid_link.ENDED)
+            self.conn.commit()
+        (note,) = self._get(self.admin)["server"]
+        self.assertEqual((note["key"], note["kind"], note["severity"], note["since"], note["target"]),
+                         ("acoustid:link", "acoustid_link_ended", "error", "2026-12-04 03:00:00",
+                          {"tab": "admin", "sub": "config", "field": "cfg-acoustid-connect"}))
+        with main.app.test_request_context(headers={"Accept-Language": "en"}):
+            texts = notification_text.with_text({"mine": [], "server": [note]})
+        self.assertEqual(texts["server"][0]["title"], "AcoustID connection ended")
+        self.client.post("/api/notifications/dismiss", json={"key": note["key"], "instance": note["instance"]})
+        self.assertEqual(self._get(self.admin)["server"], [])
+        # Ended again later: a new occurrence shows again.
+        with mock.patch("acoustid_link._now", return_value=datetime(2026, 12, 5, 3, 0, tzinfo=timezone.utc)):
+            acoustid_link._set_outcome(self.conn, acoustid_link.ENDED)
+            self.conn.commit()
+        self.assertEqual(len(self._get(self.admin)["server"]), 1)
+        self.assertEqual(self._keys(self.owner), ([], []))
+        acoustid_link.disconnect(self.conn)
+        self.assertEqual(self._get(self.admin)["server"], [])
 
     def test_device_entries_to_review_go_to_its_owner(self):
         device_id, _ = sync_state.create_device(self.conn, self.owner, "Pixel", "phone")
@@ -455,12 +593,144 @@ class NotificationTests(_NotificationBase):
     def test_a_check_that_raises_leaves_the_others(self):
         self.targets = {"lidarr": {"state": "disconnected", "url": "http://lidarr.example"}}
 
-        def boom():
+        def boom(*_args):
             raise OSError("no route")
         with mock.patch.object(notifications.jellyfin_client, "mirror_status", boom), \
                 mock.patch.object(notifications, "history_answers", boom), \
                 self.assertLogs("notifications", "WARNING"):
             self.assertEqual(self._keys(self.admin), ([], ["connection:lidarr"]))
+
+    def _hide(self, user_id, group):
+        n = self._get(user_id)[group][0]
+        self.assertEqual(self.client.post("/api/notifications/dismiss",
+                                          json={"key": n["key"], "instance": n["instance"]}).status_code, 200)
+        self.assertEqual(self._get(user_id)[group], [], "hidden")
+
+    def test_a_hidden_connection_shows_again_once_it_has_worked(self):
+        down = {"lidarr": {"state": "disconnected", "url": "http://lidarr.example"}}
+        self.targets = down
+        second = self._make_user("carol", is_admin=True)
+        self._hide(self.admin, "server")
+        self._hide(second, "server")
+        notifications.clear_cache()
+        self.assertEqual(self._keys(self.admin), ([], []), "still the same outage")
+        self.targets = {"lidarr": {"state": "paired", "url": "http://lidarr.example"}}
+        notifications.clear_cache()
+        self.assertEqual(self._keys(self.owner), ([], []))
+        # One admin's page saw it work; both are told when it breaks again.
+        self.assertEqual(self._keys(self.admin), ([], []))
+        self.targets = down
+        notifications.clear_cache()
+        self.assertEqual(self._keys(self.admin), ([], ["connection:lidarr"]))
+        self.assertEqual(self._keys(second), ([], ["connection:lidarr"]))
+
+    def test_a_members_read_ends_no_server_dismissal(self):
+        # A member's list never holds the server's notices: their absence
+        # there says nothing.
+        self.targets = {"lidarr": {"state": "disconnected", "url": "http://lidarr.example"}}
+        self._hide(self.admin, "server")
+        # Nor for one who hid it while they were an admin.
+        notifications.dismiss(self.conn, self.owner, "connection:lidarr", "disconnected")
+        self._get(self.owner)
+        self.assertEqual(self._keys(self.admin), ([], []))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM notification_dismissals").fetchone()[0], 2)
+
+    def test_an_admins_read_ends_nobody_elses_own_dismissal(self):
+        device_id, _ = sync_state.create_device(self.conn, self.owner, "Pixel", "phone")
+        self.conn.execute("UPDATE devices SET unknown_track_count = 4 WHERE id = ?", (device_id,))
+        self.conn.commit()
+        self._hide(self.owner, "mine")
+        self.assertEqual(self._keys(self.admin), ([], []), "not in the admin's list")
+        self.assertEqual(self._keys(self.owner), ([], []), "still hidden")
+
+    def test_a_hidden_history_service_shows_again_for_that_person(self):
+        down = {"maloja": {"configured": True, "ok": False}}
+        self.history = down
+        self._hide(self.owner, "mine")
+        self._hide(self.other, "mine")
+        self.history = {"maloja": {"configured": True, "ok": True}}
+        notifications.clear_cache()
+        self.assertEqual(self._keys(self.owner), ([], []))
+        self.history = down
+        notifications.clear_cache()
+        self.assertEqual(self._keys(self.owner), (["history:maloja"], []))
+        self.assertEqual(self._keys(self.other), ([], []), "theirs was never seen to work")
+
+    def test_a_hidden_count_shows_again_after_none(self):
+        device_id, _ = sync_state.create_device(self.conn, self.owner, "Pixel", "phone")
+
+        def unknown(count):
+            self.conn.execute("UPDATE devices SET unknown_track_count = ? WHERE id = ?", (count, device_id))
+            self.conn.commit()
+        unknown(4)
+        self._hide(self.owner, "mine")
+        unknown(0)
+        self.assertEqual(self._keys(self.owner), ([], []))
+        unknown(4)
+        self.assertEqual(self._keys(self.owner), ([f"device:{device_id}:review"], []))
+
+    def test_a_check_that_fails_keeps_what_was_hidden(self):
+        self.targets = {"lidarr": {"state": "disconnected", "url": "http://lidarr.example"}}
+        self.history = {"maloja": {"configured": True, "ok": False}}
+        self._hide(self.admin, "server")
+        self._hide(self.admin, "mine")
+        notifications.clear_cache()
+
+        def boom(*_args):
+            raise OSError("no route")
+        with mock.patch.object(notifications.lidarr_client, "status", boom), \
+                mock.patch.object(notifications, "history_answers", boom), \
+                self.assertLogs("notifications", "WARNING"):
+            self.assertEqual(self._keys(self.admin), ([], []))
+            self.assertEqual(self._keys(self.admin), ([], []), "nor from the kept answer")
+        notifications.clear_cache()
+        self.assertEqual(self._keys(self.admin), ([], []))
+
+    def test_a_notice_said_once_stays_hidden_after_it_ends(self):
+        notifications.dismiss(self.conn, self.owner, "playlists:shared_by_default", "1")
+        self._get(self.owner)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM notification_dismissals").fetchone()[0], 1)
+
+    def test_a_busy_database_still_answers(self):
+        notifications.dismiss(self.conn, self.admin, "connection:lidarr", "disconnected")
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")  # another writer has the database
+        reader = db.get_conn()
+        try:
+            reader.execute("PRAGMA busy_timeout = 0")
+            with main.app.test_request_context(), self.assertLogs("notifications", "INFO"):
+                self.assertEqual(notifications.for_user(reader, self.admin, True), {"mine": [], "server": []})
+            self.assertFalse(reader.in_transaction)
+        finally:
+            reader.close()
+            self.conn.rollback()
+        self.assertEqual(self._keys(self.admin), ([], []))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM notification_dismissals").fetchone()[0], 0,
+                         "cleared by the next read")
+
+    def test_a_setting_changed_here_is_asked_about_at_once(self):
+        self.targets = {"lidarr": {"state": "disconnected", "url": "http://lidarr.example"}}
+        self.history = {"maloja": {"configured": True, "ok": False}}
+        self.assertEqual(self._keys(self.admin), (["history:maloja"], ["connection:lidarr"]))
+        self.targets = {}
+        self.history = {}
+        self.assertEqual(self._keys(self.admin), (["history:maloja"], ["connection:lidarr"]), "the kept answers")
+        db.set_config(self.conn, "lidarr_api_key", "right")
+        self.conn.commit()
+        self.assertEqual(self._keys(self.admin), ([], []), "a server setting: both are asked again")
+        self.history = {"maloja": {"configured": True, "ok": False}}
+        calls = self.connection_calls
+        self.conn.execute("UPDATE users SET maloja_url = 'http://maloja.example' WHERE id = ?", (self.admin,))
+        self.conn.commit()
+        self.assertEqual(self._keys(self.admin), (["history:maloja"], []))
+        self.assertEqual(self.connection_calls, calls, "a person's own setting asks nothing about the server's")
+
+    def test_a_device_sync_asks_nothing_again(self):
+        self._get(self.admin)
+        db.set_config(self.conn, db.DEVICE_SYNCS_KEY, "7")
+        self.conn.commit()
+        self._get(self.admin)
+        self.assertEqual((self.history_calls, self.connection_calls), (1, 1))
 
     def test_the_servers_last_fm_key_refused_is_for_admins(self):
         db.set_config(self.conn, "lastfm_api_key_default", "serverkey")
@@ -547,6 +817,31 @@ class AppNotificationTests(_NotificationBase):
             en = notification_text.with_text({"mine": [self._review(0)]})["mine"][0]["title"]
         self.assertEqual((fr, en), ("0 entry on Phone waits for review", "0 entries on Phone wait for review"))
 
+    def test_the_phone_is_told_of_a_history_service_down_and_only_of_its_owners(self):
+        # The real checks, with a device token and no session.
+        self.conn.execute("UPDATE users SET maloja_url = 'http://maloja.example', koito_url = 'http://koito.example', "
+                          "listenbrainz_username = 'alice' WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        with mock.patch.object(notifications, "history_answers", main._history_answers), \
+                mock.patch.object(main.maloja, "check_connection", return_value=False), \
+                mock.patch.object(main.koito, "check", return_value="refused"), \
+                mock.patch.object(main.listenbrainz, "check_connection", return_value=True), \
+                self.assertNoLogs("notifications", "WARNING"):
+            self.assertEqual([n["key"] for n in self._app(self.owner)["mine"]], ["history:koito", "history:maloja"])
+            self.assertEqual(self._app(self.other)["mine"], [], "not another member's service")
+            # The web's bell says the same for the same account.
+            notifications.clear_cache()
+            self.assertEqual(sorted(self._keys(self.owner)[0]), ["history:koito", "history:maloja"])
+
+    def test_history_services_that_answer_say_nothing_on_the_phone(self):
+        self.conn.execute("UPDATE users SET maloja_url = 'http://maloja.example' WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        with mock.patch.object(notifications, "history_answers", main._history_answers), \
+                mock.patch.object(main.maloja, "check_connection", return_value=True) as asked, \
+                self.assertNoLogs("notifications", "WARNING"):
+            self.assertEqual(self._app(self.owner)["mine"], [])
+        asked.assert_called_once_with("http://maloja.example")
+
     @staticmethod
     def _review(count):
         return {"key": "k", "instance": "i", "kind": "device_review", "severity": "info", "since": None,
@@ -614,11 +909,6 @@ class NotificationTextTests(unittest.TestCase):
     def test_counts_take_their_plural_form(self):
         self.assertEqual(self._render("device_review", count=1)["title"], "1 entry on Phone waits for review")
         self.assertEqual(self._render("device_review", count=2)["title"], "2 entries on Phone wait for review")
-
-    def test_a_write_lock_notice_says_how_long_and_who(self):
-        n = self._render("write_lock_held", seconds=12, holder="job scan #7")
-        self.assertEqual(n["title"], "Saving was held up for 12 seconds")
-        self.assertEqual(n["detail"], "job scan #7 kept the database to itself: anything else saving then waited behind it.")
 
     def test_a_kind_the_app_does_not_know_still_shows_as_its_kind(self):
         self.assertEqual(self._render("something_new")["title"], "something_new")

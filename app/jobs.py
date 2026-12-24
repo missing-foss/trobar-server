@@ -44,6 +44,7 @@ import logging
 import sqlite3
 import threading
 import time
+from typing import Callable
 
 import db
 import write_lock_guard
@@ -91,6 +92,15 @@ def _long_types() -> list:
 # hides everything else.
 _MAX_ATTEMPTS = 3
 _BACKOFF_SECONDS = (60, 300)  # after attempt 1, then attempt 2
+
+# last_error of a job whose save waited for the database and gave up
+# (write_lock_guard.is_locked). Retried like any other failure; when every try
+# ended so, the Health page says what wasn't saved (notifications.unsaved_jobs).
+LOCKED_ERROR = "OperationalError: database is locked"
+# How many times a job's own outcome is saved again when the database is
+# locked, each waiting db.get_conn()'s 30 s: without it, a job caught by the
+# same lock a second time would stay `running` until the next restart.
+_SETTLE_TRIES = 4
 
 # #361: finished jobs are kept for the admin overview, but not forever — and
 # not by a global row-count cap either, which is what this replaced. A count
@@ -554,6 +564,22 @@ def _fail(conn, job_id: int, attempts: int, error: str) -> None:
     conn.commit()
 
 
+def _settle(write: Callable[[sqlite3.Connection], None]) -> None:
+    """Save a job's outcome on its own connection, again if the database is
+    locked (_SETTLE_TRIES)."""
+    for left in reversed(range(_SETTLE_TRIES)):
+        conn = db.get_conn()
+        try:
+            write(conn)
+            return
+        except sqlite3.OperationalError as exc:
+            if not left or not write_lock_guard.is_locked(exc):
+                raise
+            _log.warning("a job's outcome could not be saved, the database is locked: trying again")
+        finally:
+            conn.close()
+
+
 def run_one(lane: str = LANE_SHORT) -> bool:
     """Claim and run a single job from `lane`. Returns True if one was run (so a
     caller can keep going while work remains), False if that lane was empty.
@@ -607,40 +633,27 @@ def _run_labelled(job) -> None:
         if exc.reason == CANCEL_ADMIN:
             with _cancel_lock:
                 _cancelled_types.add(job["type"])
-        conn = db.get_conn()
-        try:
-            _stop_cancelled(conn, job["id"], exc.reason)
-        finally:
-            conn.close()
+        reason = exc.reason
+        _settle(lambda conn: _stop_cancelled(conn, job["id"], reason))
         return
     except RetryLater as exc:
-        conn = db.get_conn()
-        try:
-            if job["attempts"] < _MAX_ATTEMPTS:
-                _log.warning("job %s (%s) will be tried again: %s", job["id"], job["type"], exc)
-                _fail(conn, job["id"], job["attempts"], f"{type(exc).__name__}: {exc}")
-            else:
-                _log.warning("job %s (%s) left after %d attempts: %s", job["id"], job["type"], job["attempts"], exc)
-                _finish(conn, job["id"], {"left": str(exc)})
-        finally:
-            conn.close()
+        said, kind = str(exc), type(exc).__name__
+        if job["attempts"] < _MAX_ATTEMPTS:
+            _log.warning("job %s (%s) will be tried again: %s", job["id"], job["type"], said)
+            _settle(lambda conn: _fail(conn, job["id"], job["attempts"], f"{kind}: {said}"))
+        else:
+            _log.warning("job %s (%s) left after %d attempts: %s", job["id"], job["type"], job["attempts"], said)
+            _settle(lambda conn: _finish(conn, job["id"], {"left": said}))
         return
     except Exception as exc:
         _log.exception("job %s (%s) failed", job["id"], job["type"])
         write_lock_guard.log_if_locked(exc, f"job {job['type']} #{job['id']}")
-        conn = db.get_conn()
-        try:
-            attempts = _MAX_ATTEMPTS if isinstance(exc, LookupError) else job["attempts"]
-            _fail(conn, job["id"], attempts, f"{type(exc).__name__}: {exc}")
-        finally:
-            conn.close()
+        attempts = _MAX_ATTEMPTS if isinstance(exc, LookupError) else job["attempts"]
+        error = LOCKED_ERROR if write_lock_guard.is_locked(exc) else f"{type(exc).__name__}: {exc}"
+        _settle(lambda conn: _fail(conn, job["id"], attempts, error))
         return
 
-    conn = db.get_conn()
-    try:
-        _finish(conn, job["id"], result)
-    finally:
-        conn.close()
+    _settle(lambda conn: _finish(conn, job["id"], result))
 
 
 def _worker_loop(lane: str) -> None:

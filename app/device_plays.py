@@ -53,10 +53,23 @@ def _text(x, required: bool) -> bool:
     return isinstance(x, str) and 0 < len(x.strip()) and len(x) <= TEXT_MAX
 
 
+# The services a phone may have sent a play to itself (play_direct.TARGETS),
+# named in a play's "sent" marks.
+SENT_TARGETS = ("listenbrainz", "maloja", "lastfm")
+
+
+def _valid_sent(x) -> bool:
+    return isinstance(x, list) and len(set(x)) == len(x) and all(t in SENT_TARGETS for t in x)
+
+
 def _valid_play(p) -> bool:
     """{"track_id", "played_at"}, or {"artist", "title", "album"?, "source"?,
-    "played_at"} for a play the device has no library id for."""
+    "played_at"} for a play the device has no library id for. Either may
+    carry "sent": the services the phone already sent it to itself (App API
+    12)."""
     if not isinstance(p, dict) or not _whole(p.get("played_at")):
+        return False
+    if "sent" in p and not _valid_sent(p["sent"]):
         return False
     if "track_id" in p:
         return _whole(p["track_id"])
@@ -100,7 +113,8 @@ def record(conn, device_id: int | None, user_id: int, plays: list[dict]) -> dict
     drop them. Otherwise the counts: stored, duplicates (already here), unknown
     (a track_id the library doesn't have), bad_time (a played_at no clock
     should give), and of those stored by metadata, outside_library (no
-    library track: forwarded only). Commits."""
+    library track: forwarded only). A play's "sent" marks are kept with it,
+    so forwarding skips those services for it (play_forward). Commits."""
     counts = {"stored": 0, "duplicates": 0, "unknown": 0, "bad_time": 0, "outside_library": 0}
     if not is_enabled(conn, user_id):
         return {"enabled": False, **counts}
@@ -124,11 +138,12 @@ def record(conn, device_id: int | None, user_id: int, plays: list[dict]) -> dict
         else:
             artist, title = play["artist"].strip(), play["title"].strip()
             album = (play.get("album") or "").strip() or None
+        sent = ",".join(sorted(play.get("sent") or ())) or None
         added = conn.execute(
-            "INSERT OR IGNORE INTO device_plays (user_id, device_id, track_id, artist, title, album, played_at, source) "
-            "VALUES (?, ?, ?, ?, ?, ?, datetime(?, 'unixepoch'), ?)",
+            "INSERT OR IGNORE INTO device_plays (user_id, device_id, track_id, artist, title, album, played_at, "
+            "source, sent_direct) VALUES (?, ?, ?, ?, ?, ?, datetime(?, 'unixepoch'), ?, ?)",
             (user_id, device_id, track_id, artist, title, album, play["played_at"],
-             (play.get("source") or "").strip() or None)).rowcount
+             (play.get("source") or "").strip() or None, sent)).rowcount
         counts["stored"] += added
         counts["duplicates"] += 1 - added
         if track_id is None:

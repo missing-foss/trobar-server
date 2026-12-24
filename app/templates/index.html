@@ -10,6 +10,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 {% include "_theme_head.html" %}
+{% from "_connect.html" import plex_connect, jellyfin_connect %}
 <title>Trobar</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/fonts.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/logo.css') }}">
@@ -278,7 +279,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
               class="w-full text-left text-sm px-3 py-1.5 text-gray-700 hover:bg-gray-100">{{ _("Status") }}</button>
             <button x-show="profile.is_admin" @click="avatarMenuOpen = false; goToTab('admin')"
               class="w-full text-left text-sm px-3 py-1.5 text-gray-700 hover:bg-gray-100">{{ _("Administration") }}</button>
-            <button @click="avatarMenuOpen = false; goToTab('about'); loadAbout()"
+            <button @click="avatarMenuOpen = false; goToTab('about')"
               class="w-full text-left text-sm px-3 py-1.5 text-gray-700 hover:bg-gray-100">{{ _("About") }}</button>
             {% if show_logout %}
             <!-- /logout is POST-only, so a cross-site page can't sign anyone
@@ -432,7 +433,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                   </template>
                 </div>
               </template>
-              <p x-show="devices.length===0" class="text-sm text-gray-400">{{ _("No devices yet.") }}</p>
+              <p x-show="devicesLoaded && devices.length===0" class="text-sm text-gray-400">{{ _("No devices yet.") }}</p>
             </div>
           </div>
         </template>
@@ -767,7 +768,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         </div>
         <div class="max-h-[70vh] overflow-y-auto divide-y divide-gray-100">
           <template x-for="a in filteredArtists()" :key="a.artist">
-            <button @click="selectArtist(a.artist)"
+            <button @click="selectArtist(a.artist, albumOnlyHits(a))"
               :class="selectedArtist===a.artist ? 'bg-indigo-50' : 'hover:bg-gray-50'"
               class="w-full text-left px-3 py-2 flex justify-between items-center text-sm gap-2">
               <span class="flex items-center gap-2 min-w-0">
@@ -794,13 +795,14 @@ SPDX-License-Identifier: AGPL-3.0-or-later
               <span x-show="scanProgress" class="block" x-text="jobProgressText({progress: scanProgress})"></span>
               {{ _("Artists appear here as soon as the scan finishes.") }}</p>
           </div>
-          <div x-show="artists.length===0 && !scanProgress && !loadingScan && libraryNeverScanned" data-empty="library-unscanned" class="text-center px-3 py-6">
+          <p x-show="!artistsLoaded && artists.length===0 && !scanProgress && !loadingScan" class="text-sm text-gray-400 px-3 py-2" x-text="t('loading')" data-loading="library"></p>
+          <div x-show="artistsLoaded && artists.length===0 && !scanProgress && !loadingScan && libraryNeverScanned" data-empty="library-unscanned" class="text-center px-3 py-6">
             <svg viewBox="0 0 24 24" class="w-9 h-9 mx-auto mb-2 text-gray-400" aria-hidden="true" x-html="ICONS['empty-library']"></svg>
             <h3 class="text-sm font-semibold text-gray-900">{{ _("The library hasn't been scanned yet") }}</h3>
             <p class="text-sm text-gray-500 mt-1 mb-3">{{ _("Trobar reads your music folder once to list artists and albums. It takes a few minutes the first time.") }}</p>
             <button @click="scanLibrary()" class="text-sm px-3 py-1 rounded bg-indigo-600 text-on-primary hover:bg-indigo-700">{{ _("Scan the library now") }}</button>
           </div>
-          <div x-show="artists.length===0 && !scanProgress && !loadingScan && !libraryNeverScanned" data-empty="library-nothing-found" class="text-center px-3 py-6">
+          <div x-show="artistsLoaded && artists.length===0 && !scanProgress && !loadingScan && !libraryNeverScanned" data-empty="library-nothing-found" class="text-center px-3 py-6">
             <svg viewBox="0 0 24 24" class="w-9 h-9 mx-auto mb-2 text-gray-400" aria-hidden="true" x-html="ICONS['empty-library']"></svg>
             <h3 class="text-sm font-semibold text-gray-900">{{ _("No music found in the music folder") }}</h3>
             <p class="text-sm text-gray-500 mt-1 mb-3">{{ _("The last scan read the folder and found no audio files. Check that the folder is the one your music is in, then scan again.") }}</p>
@@ -893,7 +895,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             <!-- List view -->
             <div x-show="profile.cover_view_mode!=='grid'" class="divide-y divide-gray-100">
               <template x-for="al in albums" :key="al.album">
-                <div class="flex items-center justify-between py-2 gap-2 flex-wrap">
+                <div class="flex items-center justify-between py-2 gap-2 flex-wrap" :class="foundAlbums.includes(al.album) ? 'bg-indigo-50' : ''"
+                  :data-album-found="foundAlbums.includes(al.album) ? '' : null">
                   <input type="checkbox" :value="selectedArtist + '||' + al.album" x-model="selectedAlbums"
                     :aria-label="selectedArtist + ' - ' + al.album">
                   <button @click="openAlbum(selectedArtist, al.album)" data-album-open
@@ -949,7 +952,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             <!-- Grid (covers only) view -->
             <div x-show="profile.cover_view_mode==='grid'" class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-3">
               <template x-for="al in albums" :key="al.album">
-                <div class="group relative">
+                <div class="group relative rounded" :class="foundAlbums.includes(al.album) ? 'bg-indigo-50 ring-4 ring-indigo-300' : ''"
+                  :data-album-found="foundAlbums.includes(al.album) ? '' : null">
                   <input type="checkbox" :value="selectedArtist + '||' + al.album" x-model="selectedAlbums"
                     :aria-label="selectedArtist + ' - ' + al.album" class="absolute top-1 left-1 z-10 w-6 h-6 cursor-pointer">
                   <button @click="openAlbum(selectedArtist, al.album)" data-album-open class="block w-full text-left">
@@ -1031,7 +1035,13 @@ SPDX-License-Identifier: AGPL-3.0-or-later
           <div class="flex items-start justify-between gap-3 flex-wrap pb-3 mb-3 border-b border-gray-200">
             <div class="flex items-center gap-3 min-w-0">
               <span class="w-12 h-12 rounded bg-gray-100 flex items-center justify-center shrink-0">
-                <svg viewBox="0 0 24 24" class="w-6 h-6 text-gray-500" aria-hidden="true" x-html="ICONS['provider-' + p.source_provider] || ICONS['source-recent']"></svg>
+                <template x-if="p.source_provider === 'device'">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-6 h-6 text-gray-500" aria-hidden="true"
+                    x-html="deviceIconSvg({icon: p.source_device_icon, device_type: p.source_device_type})"></svg>
+                </template>
+                <template x-if="p.source_provider !== 'device'">
+                  <svg viewBox="0 0 24 24" class="w-6 h-6 text-gray-500" aria-hidden="true" x-html="ICONS['provider-' + p.source_provider] || ICONS['source-recent']"></svg>
+                </template>
               </span>
               <div class="min-w-0">
                 <h2 class="text-base font-semibold text-gray-900 truncate" x-text="p.title"></h2>
@@ -1044,6 +1054,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                 class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed" x-text="t('editPlaylist')"></button>
               <button x-show="p.source_provider === 'rule' && (p.is_own || profile.is_admin)" @click="openRuleEditor(p)"
                 class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed" x-text="t('editRule')"></button>
+              <button x-show="p.owner_settable" @click="openOwnerDialog(p)"
+                class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50" x-text="t('setOwner')"></button>
               <button @click="openMirrorPicker(p)" :disabled="configuredMirrorSinks(p).length === 0"
                 :title="configuredMirrorSinks(p).length === 0 ? t('mirrorPickerNotConfiguredHint') : ''"
                 class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed" x-text="t('mirrorPickerButton')"></button>
@@ -1067,7 +1079,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                   class="text-xs px-2 py-0.5 rounded bg-indigo-600 text-on-primary hover:bg-indigo-700">{{ _("Add to a device…") }}</button>
               </div>
               <p x-show="playlistPageDevices === null" class="text-sm text-gray-500 py-1.5" x-text="t('loading')"></p>
-              <p x-show="playlistPageDevices && !playlistPageDevices.length" class="text-sm text-gray-500 py-1.5" data-playlist-page-nowhere>{{ _("Not on any device yet.") }}</p>
+              <p x-show="playlistPageDevices && !playlistPageDevices.length" class="text-sm text-gray-500 py-1.5" data-playlist-page-nowhere
+                x-text="p.source_provider === 'device' && p.source_device_name ? t('playlistPageMadeOn', {name: p.source_device_name}) : t('playlistPageNowhere')"></p>
               <ul class="divide-y divide-gray-100">
                 <template x-for="d in playlistPageDevices || []" :key="d.device_id">
                   <li class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1.5 text-sm" data-playlist-page-device>
@@ -1096,7 +1109,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     <span class="w-6 text-right text-xs text-gray-500 shrink-0" x-text="i + 1"></span>
                     <span class="min-w-0 flex-1">
                       <span class="block truncate" :class="tr.track_id ? 'text-gray-800' : ''" x-text="tr.title"></span>
-                      <span class="block text-xs truncate text-gray-500" x-text="[tr.artist, tr.album].filter(Boolean).join(' · ')"></span>
+                      <span class="block text-xs truncate text-gray-500" x-text="[tr.artist || t('playlistPageNoArtist'), tr.album].filter(Boolean).join(' · ')"></span>
                     </span>
                     <span x-show="!tr.track_id" class="text-xs shrink-0" data-playlist-page-missing>{{ _("not in the library") }}</span>
                     <span class="text-xs text-gray-500 w-10 text-right shrink-0" x-text="tr.duration ? trackDuration(tr.duration) : ''"></span>
@@ -1250,6 +1263,12 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         </div>
       </template>
     </div>
+    <div x-show="ownSharedCount() > 0" x-cloak data-shared-line
+      class="mb-3 flex items-center gap-2 rounded border border-gray-200 bg-panel px-3 py-2 text-sm">
+      <span class="flex-1 text-gray-800" x-text="t('sharedLine', {n: ownSharedCount()})"></span>
+      <button type="button" @click="openSharedReview()" data-shared-review-open
+        class="shrink-0 text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Review…") }}</button>
+    </div>
     <div class="divide-y divide-gray-100">
       <template x-for="p in sortedPlaylists()" :key="p.id">
         <div data-playlist-row :data-playlist-id="p.id" :data-new-playlist="p.id === newPlaylistPin ? '' : null"
@@ -1352,6 +1371,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                 <!-- #81/#147: dual-source Roon playlist shared into the house by another member's linked streaming account (Tidal/Spotify/…) -->
                 <span x-show="p.golden_owner_username" class="text-[11px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600"
                   x-text="t('sharedByOwner', {name: p.golden_owner_username})"></span>
+                <button type="button" x-show="p.owner_settable && !p.owner_user_id" @click="openOwnerDialog(p)" data-no-owner
+                  class="text-[11px] px-1.5 py-0.5 rounded-full border shrink-0 border-gray-300 bg-gray-50 text-gray-600 hover:bg-gray-100"
+                  :title="t('noOwnerHint')" :aria-label="p.title + ': ' + t('noOwner')" x-text="t('noOwner')"></button>
                 <!-- #410: a distinct visual treatment from BOTH the action
                      buttons beside it (indigo/gray border-and-hover) and the
                      read-only owner/golden-owner badges next to it (flat
@@ -1425,6 +1447,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                   @click="actionsMenuFor = null; openRuleEditor(p)"
                   class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-gray-800 hover:bg-gray-50">
                   <svg viewBox="0 0 24 24" class="w-4 h-4 shrink-0" aria-hidden="true" x-html="ICONS['action-edit']"></svg><span x-text="t('editRule')"></span></button>
+                <button role="menuitem" x-show="p.owner_settable" @click="actionsMenuFor = null; openOwnerDialog(p)" data-set-owner
+                  class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-gray-800 hover:bg-gray-50">
+                  <svg viewBox="0 0 24 24" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="8" r="3.5"></circle><path d="M5 20c0-3.5 3-6 7-6s7 2.5 7 6"></path></svg><span x-text="t('setOwner')"></span></button>
                 <button role="menuitem" @click="actionsMenuFor = null; openMirrorPicker(p)"
                   :disabled="configuredMirrorSinks(p).length === 0"
                   :title="configuredMirrorSinks(p).length === 0 ? t('mirrorPickerNotConfiguredHint') : ''"
@@ -1736,9 +1761,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
          matrix, one column per device). -->
     <div class="flex items-center justify-between gap-2 flex-wrap mb-3" data-sync-views>
       <div class="inline-flex rounded-md border border-gray-300 overflow-hidden text-sm" role="group">
-        <button @click="syncView='device'" :aria-pressed="syncView==='device' ? 'true' : 'false'" data-sync-view="device"
+        <button @click="setSyncView('device')" :aria-pressed="syncView==='device' ? 'true' : 'false'" data-sync-view="device"
           :class="syncView==='device' ? 'bg-indigo-50 text-pill-active' : 'text-gray-600 hover:bg-gray-100'" class="px-3 py-1">{{ _("By device") }}</button>
-        <button @click="syncView='item'" :aria-pressed="syncView==='item' ? 'true' : 'false'" data-sync-view="item"
+        <button @click="setSyncView('item')" :aria-pressed="syncView==='item' ? 'true' : 'false'" data-sync-view="item"
           :class="syncView==='item' ? 'bg-indigo-50 text-pill-active' : 'text-gray-600 hover:bg-gray-100'" class="px-3 py-1 border-l border-gray-300">{{ _("By item") }}</button>
       </div>
       <div x-show="syncView==='device' && syncDevices().length > 1" class="flex items-center">
@@ -1749,7 +1774,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
     <!-- #701: one section per device the viewer owns or pinned, opening
          like Administration's; an admin's every-device view is By item. -->
     <div x-show="syncView==='device'" class="space-y-2" data-sync-by-device>
-      <p x-show="!syncDevices().length" class="text-sm text-gray-500" data-sync-no-devices x-text="t('statusMineNoDevices')"></p>
+      <p x-show="!devicesLoaded" class="text-sm text-gray-400" x-text="t('loading')" data-loading="sync"></p>
+      <p x-show="devicesLoaded && !syncDevices().length" class="text-sm text-gray-500" data-sync-no-devices x-text="t('statusMineNoDevices')"></p>
       <template x-for="d in syncDevices()" :key="d.id">
         <section class="bg-panel-b rounded-lg border border-gray-200" data-sync-device :data-device-id="d.id"
           x-effect="if (tab === 'selections' && syncView === 'device' && syncIsOpen(d)) loadSyncContents(d.id)">
@@ -1810,6 +1836,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       </template>
     </div>
     <div x-show="syncView==='item'" data-sync-by-item>
+    <p x-show="!devicesLoaded || !selectionsLoaded" class="text-sm text-gray-400 py-2" x-text="t('loading')"></p>
     <div class="flex gap-1 flex-wrap">
       <button @click="setSubTab('selections', 'albums')"
         :class="subTab('selections')==='albums' ? 'bg-indigo-50 text-pill-active' : 'text-gray-600 hover:bg-gray-100'"
@@ -1881,10 +1908,10 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             </template>
           </tbody>
         </table>
-        <p x-show="albumMatrixGroups().length===0" class="text-sm text-gray-400 py-2">
+        <p x-show="selectionsLoaded && albumMatrixGroups().length===0" class="text-sm text-gray-400 py-2">
           {{ _("No albums selected yet.") }}
         </p>
-        <p x-show="devices.length===0" class="text-sm text-amber-600 py-2">
+        <p x-show="devicesLoaded && devices.length===0" class="text-sm text-amber-600 py-2">
           {{ _('Create a device in the "Devices" tab to be able to check boxes here.') }}
         </p>
       </div>
@@ -1933,10 +1960,10 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             </template>
           </tbody>
         </table>
-        <p x-show="matrixRows('artist').length===0" class="text-sm text-gray-400 py-2">
+        <p x-show="selectionsLoaded && matrixRows('artist').length===0" class="text-sm text-gray-400 py-2">
           {{ _("No artists selected yet.") }}
         </p>
-        <p x-show="devices.length===0" class="text-sm text-amber-600 py-2">
+        <p x-show="devicesLoaded && devices.length===0" class="text-sm text-amber-600 py-2">
           {{ _('Create a device in the "Devices" tab to be able to check boxes here.') }}
         </p>
       </div>
@@ -1977,10 +2004,10 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             </template>
           </tbody>
         </table>
-        <p x-show="matrixRows('playlist').length===0" class="text-sm text-gray-400 py-2">
+        <p x-show="selectionsLoaded && matrixRows('playlist').length===0" class="text-sm text-gray-400 py-2">
           {{ _("No playlists selected yet.") }}
         </p>
-        <p x-show="devices.length===0" class="text-sm text-amber-600 py-2">
+        <p x-show="devicesLoaded && devices.length===0" class="text-sm text-amber-600 py-2">
           {{ _('Create a device in the "Devices" tab to be able to check boxes here.') }}
         </p>
       </div>
@@ -1988,8 +2015,12 @@ SPDX-License-Identifier: AGPL-3.0-or-later
     </div>
   </section>
 
+  <!-- Pages that depend on who is signed in: nothing to fill in or read
+       before the profile's first answer. -->
+  <p x-show="['profile', 'admin', 'status'].includes(tab) && !profileLoaded" x-cloak class="text-sm text-gray-400 p-3" x-text="t('loading')" data-loading="profile"></p>
+
   <!-- ============ PROFIL ============ -->
-  <section x-show="tab==='profile'" x-cloak class="bg-panel rounded-lg border border-gray-200 p-3">
+  <section x-show="tab==='profile' && profileLoaded" x-cloak class="bg-panel rounded-lg border border-gray-200 p-3">
     <div class="flex gap-1 flex-wrap">
       <button @click="setSubTab('profile', 'prefs')"
         :class="subTab('profile')==='prefs' ? 'bg-indigo-50 text-pill-active' : 'text-gray-600 hover:bg-gray-100'"
@@ -2130,80 +2161,6 @@ SPDX-License-Identifier: AGPL-3.0-or-later
     Administration → Configuration: the same account, the same fields. The
     current password is asked for once the account has one; the confirmation
     is checked here, the current password by the server. -#}
-{#- Connect Plex (plex_link.py), on a card that has its own Plex URL field:
-    the admin allows Trobar at plex.tv and the server keeps only the token
-    of that one Plex server, or the admin pastes a token. `slot` is the
-    connection (source or mirror), `p` prefixes its ids and test ids,
-    `token_field` is its pasted token in adminConfig, and `live` its
-    connection check. The Change library source dialog gives `url`, where
-    its own URL field lives, and no `token_field`: it has its own paste
-    field. -#}
-{% macro plex_connect(slot, p, token_field, live, ended_text, choose_text, url='') %}
-                <div x-show="plexLinks.{{ slot }}.state === 'ended'" data-testid="{{ p }}-ended"
-                  class="mt-2 flex items-start gap-2 rounded-md border border-red-300 bg-red-50 text-red-800 text-xs px-3 py-2">
-                  <span>{{ ended_text }}</span>
-                </div>
-                <div x-show="plexLinks.{{ slot }}.state === 'no_server'" data-testid="{{ p }}-no-server"
-                  class="mt-2 flex items-start gap-2 rounded-md border border-amber-600 bg-yellow-100 text-yellow-700 text-xs px-3 py-2">
-                  <span aria-hidden="true">⚠️</span>
-                  <span>{{ _("The Plex account you allowed reaches no Plex server. Sign in at plex.tv with the account that owns the server, or one it is shared with, then connect again.") }}</span>
-                </div>
-                <div x-show="['none', 'ended', 'no_server', 'pasted'].includes(plexLinks.{{ slot }}.state)" class="mt-2">
-                  <button type="button" id="cfg-{{ p }}-connect" @click="connectPlex('{{ slot }}'{% if url %}, {{ url }}{% endif %})" :disabled="plexBusy.{{ slot }}"
-                    class="px-3 py-1.5 text-sm rounded bg-indigo-600 text-on-primary font-semibold disabled:opacity-50"
-                    x-text="['ended', 'no_server'].includes(plexLinks.{{ slot }}.state) ? t('plexConnectAgain') : t('plexConnect')"></button>
-                  <p x-show="plexLinks.{{ slot }}.state === 'none'" class="mt-1 text-xs text-gray-500">{{ _("Opens plex.tv in a new tab, where you sign in and allow Trobar. Trobar then asks plex.tv for a key to this one Plex server and keeps only that key, not your Plex account's.") }}</p>
-                </div>
-                <p x-show="plexError.{{ slot }}" class="mt-1 text-xs text-red-600" role="alert" data-testid="{{ p }}-error" x-text="plexError.{{ slot }}"></p>
-                <template x-if="plexLinks.{{ slot }}.state === 'pending'">
-                  <div data-testid="{{ p }}-waiting" class="mt-2 rounded-md border border-gray-200 bg-panel px-3 py-3">
-                    <p class="text-xs text-gray-600">{{ _("Sign in at plex.tv in the tab that opened and allow Trobar. This page updates by itself once you do.") }}</p>
-                    <p class="mt-1 text-xs text-gray-600" x-text="plexExpiresText('{{ slot }}')"></p>
-                    <div class="mt-2 flex flex-wrap items-center gap-2">
-                      <a :href="plexLinks.{{ slot }}.url" target="_blank" rel="noopener noreferrer"
-                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Open plex.tv again") }}</a>
-                      <button type="button" @click="disconnectPlex('{{ slot }}')" :disabled="plexBusy.{{ slot }}" data-testid="{{ p }}-cancel"
-                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Cancel") }}</button>
-                    </div>
-                  </div>
-                </template>
-                <template x-if="plexLinks.{{ slot }}.state === 'choose'">
-                  <fieldset data-testid="{{ p }}-choose" class="mt-2 rounded-md border border-gray-200 bg-panel px-3 py-3">
-                    <legend class="sr-only">{{ _("Plex server") }}</legend>
-                    <p class="text-xs text-gray-600">{{ choose_text }}</p>
-                    <div class="mt-2 space-y-1.5">
-                      <template x-for="server in plexLinks.{{ slot }}.servers" :key="server.id">
-                        <label class="flex flex-wrap items-center gap-2 text-sm text-gray-900">
-                          <input type="radio" name="{{ p }}-server" :value="server.id" x-model="plexPick.{{ slot }}">
-                          <span x-text="server.name"></span>
-                          <span class="text-xs text-gray-500" x-text="server.owned ? t('plexServerYours') : (server.owner ? t('plexServerSharedBy', {owner: server.owner}) : t('plexServerShared'))"></span>
-                        </label>
-                      </template>
-                    </div>
-                    <div class="mt-3 flex flex-wrap items-center gap-2">
-                      <button type="button" @click="choosePlexServer('{{ slot }}')" :disabled="plexBusy.{{ slot }} || !plexPick.{{ slot }}" data-testid="{{ p }}-use-server"
-                        class="px-3 py-1.5 text-sm rounded bg-indigo-600 text-on-primary font-semibold disabled:opacity-50">{{ _("Use this server") }}</button>
-                      <button type="button" @click="disconnectPlex('{{ slot }}')" :disabled="plexBusy.{{ slot }}"
-                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Cancel") }}</button>
-                    </div>
-                  </fieldset>
-                </template>
-                <div x-show="plexLinks.{{ slot }}.state === 'connected'" class="mt-2 flex flex-wrap items-center gap-2">
-                  <button type="button" @click="disconnectPlex('{{ slot }}')" :disabled="plexBusy.{{ slot }}" data-testid="{{ p }}-disconnect"
-                    class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Disconnect") }}</button>
-                  <span class="text-xs text-gray-500">{{ _("Disconnect forgets the key here. To remove Trobar from your Plex account too, use Authorized Devices in your Plex account settings.") }}</span>
-                </div>
-                {% if token_field %}<details x-show="!['pending', 'choose'].includes(plexLinks.{{ slot }}.state)" class="mt-3" :open="plexPasteOpen('{{ slot }}')" data-testid="{{ p }}-paste">
-                  <summary class="text-xs text-gray-600 cursor-pointer">{{ _("Paste a Plex token instead") }}</summary>
-                  <div class="mt-2 pl-3 border-l border-gray-200">
-                    <label for="cfg-{{ p }}-token" class="block text-xs text-gray-500 mb-1">{{ _("Plex token") }}</label>
-                    <input id="cfg-{{ p }}-token" x-model="adminConfig.{{ token_field }}" type="password"
-                      @blur="testConnection('{{ live }}', ['url','token'])"
-                      class="border border-gray-300 rounded px-2 py-1 text-sm w-56 max-w-full">
-                    <p class="mt-1 text-xs text-gray-500">{{ _("For a Plex server that can't reach plex.tv. Saving one replaces a connected key.") }}</p>
-                  </div>
-                </details>{% endif %}
-{% endmacro %}
 
 {#- Fields of the Change library source dialog's Connect step: `fields` lists
     them, `disabled` is when they can't be edited. -#}
@@ -2219,50 +2176,6 @@ SPDX-License-Identifier: AGPL-3.0-or-later
           </template>
 {% endmacro %}
 
-{#- Jellyfin's Quick Connect (jellyfin_link.py), on the library source card
-    and in the Change library source dialog: Trobar shows a code, and the
-    admin approves it in a Jellyfin app. `p` prefixes its ids and test ids,
-    `url` is where the URL typed beside it lives. Pasting an API key instead
-    is the caller's own field. -#}
-{% macro jellyfin_connect(p, url) %}
-                <div x-show="jellyfinLink.state === 'ended'" data-testid="{{ p }}-ended"
-                  class="mt-2 flex items-start gap-2 rounded-md border border-red-300 bg-red-50 text-red-800 text-xs px-3 py-2">
-                  <span>{{ _("Jellyfin no longer accepts Trobar's sign-in: the account's password changed, or Trobar was removed under Dashboard › Devices. Playlists stay as they were until you connect again.") }}</span>
-                </div>
-                <div x-show="jellyfinQcOff" data-testid="{{ p }}-qc-off"
-                  class="mt-2 flex items-start gap-2 rounded-md border border-amber-600 bg-yellow-100 text-yellow-700 text-xs px-3 py-2">
-                  <span aria-hidden="true">⚠️</span>
-                  <span>{{ _("Quick Connect is turned off on this Jellyfin server. An administrator can turn it on under Dashboard › General › Enable Quick Connect, or paste an API key below.") }}</span>
-                </div>
-                <div x-show="['none', 'ended', 'pasted'].includes(jellyfinLink.state)" class="mt-2">
-                  <button type="button" id="cfg-{{ p }}-connect" @click="connectJellyfin({{ url }})" :disabled="jellyfinBusy"
-                    class="px-3 py-1.5 text-sm rounded bg-indigo-600 text-on-primary font-semibold disabled:opacity-50"
-                    x-text="jellyfinLink.state === 'ended' ? t('jellyfinConnectAgain') : t('jellyfinConnect')"></button>
-                  <p x-show="jellyfinLink.state === 'none'" class="mt-1 text-xs text-gray-500">{{ _("Trobar shows a code. You approve it in any Jellyfin app you're signed in to, and Trobar reads your playlists as you.") }}</p>
-                </div>
-                <p x-show="jellyfinError" class="mt-1 text-xs text-red-600" role="alert" data-testid="{{ p }}-error" x-text="jellyfinError"></p>
-                <template x-if="jellyfinLink.state === 'pending'">
-                  <div data-testid="{{ p }}-waiting" class="mt-2 rounded-md border border-gray-200 bg-panel px-3 py-3">
-                    <p class="text-xs text-gray-600">{{ _("In a Jellyfin app where you're signed in, open Settings › Quick Connect and enter:") }}</p>
-                    <p class="mt-2 font-mono text-2xl tracking-widest text-gray-900" data-testid="{{ p }}-code" x-text="jellyfinCodeText()"></p>
-                    <p class="mt-1 text-xs text-gray-500" x-text="jellyfinExpiresText()"></p>
-                    <div class="mt-2 flex flex-wrap items-center gap-2">
-                      <a :href="jellyfinQuickConnectPage({{ url }})" target="_blank" rel="noopener noreferrer"
-                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Open Jellyfin's Quick Connect page") }}</a>
-                      <button type="button" @click="disconnectJellyfin()" :disabled="jellyfinBusy" data-testid="{{ p }}-cancel"
-                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Cancel") }}</button>
-                    </div>
-                  </div>
-                </template>
-                <div x-show="jellyfinLink.state === 'connected'" class="mt-2">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <button type="button" @click="disconnectJellyfin()" :disabled="jellyfinBusy" data-testid="{{ p }}-disconnect"
-                      class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Disconnect") }}</button>
-                    <span class="text-xs text-gray-500" x-text="t('jellyfinDeviceNote', {account: jellyfinLink.account || ''})"></span>
-                  </div>
-                  <p class="mt-1 text-xs text-gray-500" data-testid="{{ p }}-members-off">{{ _("Members' own playlists: not read while connected this way. They need an API key (below) so Trobar can read every member's playlists; those already synced stay as they are.") }}</p>
-                </div>
-{% endmacro %}
 
 {% macro password_form(prefix, hint) %}
         <form @submit.prevent="savePassword()" class="space-y-2" novalidate>
@@ -2814,9 +2727,11 @@ SPDX-License-Identifier: AGPL-3.0-or-later
           <button type="button" x-show="profile.device_plays_count" @click="deletePlaysOpen = true"
             class="text-xs px-2 py-1 rounded border border-red-600 text-red-600 hover:bg-red-50">{{ _("Delete my plays…") }}</button>
         </div>
-        <div x-show="profile.device_plays_enabled" class="mt-3 ml-6 pt-2 border-t border-gray-200" data-play-sends>
+        <div x-show="profile.device_plays_enabled || profile.phones_send_plays" class="mt-3 ml-6 pt-2 border-t border-gray-200" data-play-sends>
           <p class="text-sm">{{ _("Also send my plays to") }}</p>
-          <p class="text-xs text-gray-500 mb-1">{{ _("Each is your own choice, and each play goes once. Plays from before you turn one on stay here.") }}</p>
+          <p class="text-xs text-gray-500 mb-1" x-show="profile.device_plays_enabled">{{ _("Each is your own choice, and each play goes once. Plays from before you turn one on stay here.") }}</p>
+          <p class="text-xs text-gray-500 mb-1" x-show="!profile.device_plays_enabled && !profile.lastfm_phones" data-play-sends-phones-only>{{ _("Trobar keeps none of your plays now, so only your phones send them, straight to ListenBrainz and Maloja. Last.fm gets nothing until you keep plays again.") }}</p>
+          <p class="text-xs text-gray-500 mb-1" x-show="!profile.device_plays_enabled && profile.lastfm_phones" data-play-sends-phones-only-lastfm>{{ _("Trobar keeps none of your plays now, so only your phones send them, straight to ListenBrainz, Maloja and Last.fm.") }}</p>
             <div class="flex flex-wrap items-center gap-2 py-1 border-t border-gray-100 text-sm" data-play-send="maloja">
               <label class="flex items-center gap-2 w-32">
                 <input type="checkbox" :checked="playSend('maloja').on" :disabled="!playSend('maloja').ready || devicePlaysBusy"
@@ -2841,6 +2756,23 @@ SPDX-License-Identifier: AGPL-3.0-or-later
               </label>
               <span class="text-xs text-gray-500" x-show="playSendHint('lastfm')" x-text="playSendHint('lastfm')"></span>
             </div>
+        </div>
+        <div class="mt-3 ml-6 pt-3 border-t border-gray-200" data-phones-send>
+          <label class="flex items-start gap-2 text-sm">
+            <input type="checkbox" class="mt-1" data-phones-send-switch :checked="profile.phones_send_plays"
+              :disabled="devicePlaysBusy" @change="setPhonesSendPlays($event.target)">
+            <span>{{ _("Let my phones send plays themselves") }}
+              <span class="block text-xs text-gray-500" x-show="!profile.lastfm_phones">{{ _("Your phones then send their plays straight to ListenBrainz and Maloja, also when they can't reach this server. For that, each phone gets a copy of your own keys for those two, over an encrypted connection only. Last.fm always goes through this server. Turning this off deletes the copies from each phone the next time it connects.") }}</span>
+              <span class="block text-xs text-gray-500" x-show="profile.lastfm_phones" data-phones-send-lastfm>{{ _("Your phones then send their plays straight to ListenBrainz, Maloja and Last.fm, also when they can't reach this server. For that, each phone gets a copy of your own keys for those three, and of this server's Last.fm app key and secret (your administrator allows it), over an encrypted connection only. Turning this off deletes the copies from each phone the next time it connects.") }}</span></span>
+          </label>
+          <div x-show="profile.phones_send_plays && (profile.phones_holding_keys || []).length" class="ml-6 mt-2" data-phones-copies>
+            <p class="text-xs font-medium text-gray-700">{{ _("Phones holding a copy") }}</p>
+            <ul class="text-xs text-gray-500">
+              <template x-for="phone in (profile.phones_holding_keys || [])" :key="phone.device_id">
+                <li class="py-1 border-t border-gray-100" data-phone-copy x-text="phoneCopyLine(phone)"></li>
+              </template>
+            </ul>
+          </div>
         </div>
       </div>
         </div>
@@ -2907,7 +2839,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         <span x-text="t('addDevice')"></span>
       </button>
       <!-- #266: with none yet, the one thing to do, said once. -->
-      <div x-show="!devices.length" data-empty="devices" class="text-center px-3 py-8">
+      <p x-show="!devicesLoaded" class="text-sm text-gray-400 py-2" x-text="t('loading')" data-loading="devices"></p>
+      <div x-show="devicesLoaded && !devices.length" data-empty="devices" class="text-center px-3 py-8">
         <svg viewBox="0 0 24 24" class="w-9 h-9 mx-auto mb-2 text-gray-400" aria-hidden="true" x-html="ICONS['device-phone']"></svg>
         <h3 class="text-sm font-semibold text-gray-900">{{ _("No devices yet") }}</h3>
         <p class="text-sm text-gray-500 mt-1 mb-3">{{ _("Pair a phone, watch, card or player, then choose what Trobar keeps on it.") }}</p>
@@ -3032,9 +2965,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                   <span>{{ _("Keep device content") }}</span>
                 </label>
                 <button x-show="d.unknown_track_count > 0" @click="toggleUnknownReview(d)"
-                  class="inline-flex items-center min-h-[24px] text-[11px] text-amber-600 hover:underline cursor-pointer"
-                  :title="t('unknownTracksReviewHint')"
-                  x-text="t('unknownTracksNote', {count: d.unknown_track_count})"></button>
+                  class="inline-flex items-center text-left min-h-[24px] text-[11px] text-amber-600 hover:underline cursor-pointer"
+                  :title="(d.unknown_track_path ? d.unknown_track_path + ' — ' : '') + t('unknownTracksReviewHint')" data-unknown-note
+                  x-text="unknownTracksText(d)"></button>
                 <button x-show="d.gone_count > 0" @click="toggleGoneReview(d)"
                   class="inline-flex items-center min-h-[24px] text-[11px] text-amber-600 hover:underline cursor-pointer"
                   :title="t('goneTracksReviewHint')"
@@ -3214,9 +3147,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                   x-text="t('foreignBytesUnmeasured')"></div>
                 <!-- The amount itself, in words, limit or not: the bar's
                      grey slice has no text, and with no limit there is no bar. -->
-                <div x-show="usage[d.id].reported_foreign_bytes > 0" class="text-[11px] mt-0.5 text-gray-400"
+                <div x-show="notTrobarsBytes(usage[d.id]) > 0" class="text-[11px] mt-0.5 text-gray-400"
                   data-testid="folder-foreign-line"
-                  x-text="t('storageForeignShare', {gb: formatGB(usage[d.id].reported_foreign_bytes)})"></div>
+                  x-text="t('storageForeignShare', {gb: formatGB(notTrobarsBytes(usage[d.id]))})"></div>
                 <div x-show="usage[d.id].folder_over_limit" class="text-[11px] mt-0.5 text-red-600"
                   x-text="t('folderOverLimit', {used: formatGB(usage[d.id].folder_used_bytes), max: formatGB(usage[d.id].max_size_bytes)})"></div>
                 <div x-show="usage[d.id].reported_free_bytes != null" class="text-[11px] mt-0.5"
@@ -3919,30 +3852,93 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         <div id="cfg-section-playlists" x-show="sectionOpen('config', 'playlists')" class="px-3 pb-3 space-y-3">
             <div class="bg-panel-b rounded-lg border border-gray-200 p-3">
               <h3 class="text-sm font-semibold text-gray-900 mb-2">{{ _("Playlist track matching") }}</h3>
-              <div>
-                <label for="cfg-acoustid-key" class="block text-xs text-gray-500 mb-1">{{ _("AcoustID application key") }}</label>
-                <input id="cfg-acoustid-key" x-model="adminConfig.acoustid_api_key" placeholder="{{ _('Optional — free key from acoustid.org') }}"
-                  type="password" class="border border-gray-300 rounded px-2 py-1 text-sm w-72">
-                <!-- #321: two facts, not one feature. Since #319 the fingerprint is
-                     COMPUTED locally with no key (that is what #239's device recovery
-                     needs) and only the LOOKUP is gated on the key. The old copy said
-                     the whole thing was "off unless you set a key here", so an admin
-                     who deliberately left this blank would watch a fingerprint job
-                     grind for hours next to a setting claiming the feature was off. -->
-                <p class="mt-1 text-xs text-gray-500">{{ _("Audio fingerprinting runs locally after a library scan and needs no key. It is what lets a device's files be re-identified after a server rebuild or a re-tag, so it only runs once you have enrolled a device. Nothing leaves your server.") }}</p>
-                <p class="mt-1 text-xs text-gray-500">{{ _("An AcoustID key is optional and adds one thing: each fingerprint is also sent to acoustid.org, and musicbrainz.org is queried, to recover an ISRC for poorly-tagged tracks. Only this part talks to the internet. If you add a key for an existing library, a Full rescan (Library tab) lets already-ISRC-tagged tracks skip it.") }}</p>
+              <!-- Two facts, not one feature. The fingerprint is COMPUTED
+                   locally with no key (device recovery needs it); only the
+                   LOOKUP talks to acoustid.org, and only once a user key is in
+                   use: connected, pasted, or (an install from before Connect)
+                   its own application key alone, until AcoustID refuses that. -->
+              <p class="mt-1 text-xs text-gray-500">{{ _("Audio fingerprinting runs locally after a library scan and needs no key. It is what lets a device's files be re-identified after a server rebuild or a re-tag, so it only runs once you have enrolled a device. Nothing leaves your server.") }}</p>
+              <div class="mt-3 flex flex-wrap items-center gap-2" data-testid="acoustid-status">
+                <span class="text-sm font-medium text-gray-900">AcoustID</span>
+                <span class="text-xs" :class="acoustidLink.state === 'connected' ? 'text-green-600' : 'text-gray-500'" x-text="acoustidStatusText()"></span>
               </div>
-              <div class="mt-3">
-                <label for="cfg-acoustid-user-key" class="block text-xs text-gray-500 mb-1">{{ _("AcoustID user key") }}</label>
-                <input id="cfg-acoustid-user-key" x-model="adminConfig.acoustid_user_key" placeholder="{{ _('From your acoustid.org account') }}"
-                  type="password" class="border border-gray-300 rounded px-2 py-1 text-sm w-72">
-                <p class="mt-1 text-xs text-gray-500">{{ _("From 1 January 2027 AcoustID answers a lookup only when it also carries a user key. Sign in at acoustid.org and copy the key shown on your API key page. It is sent with every lookup, next to the application key, and is used for nothing else.") }}</p>
-                <div x-show="adminConfig.acoustid_api_key && !adminConfig.acoustid_user_key" data-testid="acoustid-user-key-warning"
-                  class="mt-2 flex items-start gap-2 rounded-md border border-amber-600 bg-yellow-100 text-yellow-700 text-xs px-3 py-2">
-                  <span aria-hidden="true">⚠️</span>
-                  <span>{{ _("An application key is set but no user key. Lookups still work until 31 December 2026; from 1 January AcoustID refuses them, and tracks wait unchecked until a user key is added here.") }}</span>
+              <p x-show="acoustidView() === 'off' && acoustidLink.state === 'none'" class="mt-1 text-xs text-gray-500">{{ _("Connecting AcoustID adds one thing: each fingerprint is also sent to acoustid.org, and musicbrainz.org is queried, to recover an ISRC for poorly-tagged tracks. Only this part talks to the internet, and it stays off until you connect.") }}</p>
+              <p x-show="['connected', 'pasted', 'legacy'].includes(acoustidView())" class="mt-1 text-xs text-gray-500">{{ _("Each fingerprint is sent to acoustid.org, and musicbrainz.org is queried, to recover an ISRC for poorly-tagged tracks. Only this part talks to the internet.") }}</p>
+              <div x-show="acoustidLink.state === 'ended'" data-testid="acoustid-ended"
+                class="mt-2 flex items-start gap-2 rounded-md border border-red-300 bg-red-50 text-red-800 text-xs px-3 py-2">
+                <span>{{ _("AcoustID ended the connection: it was disconnected at acoustid.org, or the key went unused for a year.") }}
+                  <span x-show="acoustidView() === 'off'">{{ _("Tracks stay unchecked until you connect again.") }}</span></span>
+              </div>
+              <div x-show="acoustidLink.state === 'declined'" data-testid="acoustid-declined"
+                class="mt-2 flex items-start gap-2 rounded-md border border-amber-600 bg-yellow-100 text-yellow-700 text-xs px-3 py-2">
+                <span aria-hidden="true">⚠️</span>
+                <span>{{ _("You declined at acoustid.org, so Trobar did not connect. Connect again whenever you want lookups.") }}</span>
+              </div>
+              <!-- Error 21: lookups without a user key are refused; the answer is to connect. -->
+              <div x-show="acoustidRefused('none')" data-testid="acoustid-refused-none"
+                class="mt-2 flex items-start gap-2 rounded-md border border-red-300 bg-red-50 text-red-800 text-xs px-3 py-2">
+                <span>{{ _("AcoustID refuses lookups without a user key, so tracks stay unchecked. Connect AcoustID, or paste a user key below.") }}</span>
+              </div>
+              <div x-show="acoustidView() === 'legacy' && !acoustidRefused('none')" data-testid="acoustid-user-key-warning"
+                class="mt-2 flex items-start gap-2 rounded-md border border-amber-600 bg-yellow-100 text-yellow-700 text-xs px-3 py-2">
+                <span aria-hidden="true">⚠️</span>
+                <span>{{ _("Lookups still work until 31 December 2026; from 1 January AcoustID refuses them without a user key. Connect AcoustID, or paste a user key below.") }}</span>
+              </div>
+              <div x-show="acoustidView() === 'connected' && acoustidRefused('user')" data-testid="acoustid-refused-connected"
+                class="mt-2 flex items-start gap-2 rounded-md border border-red-300 bg-red-50 text-red-800 text-xs px-3 py-2">
+                <span>{{ _("AcoustID refuses the connected key, so tracks stay unchecked. Disconnect, then connect again.") }}</span>
+              </div>
+              <div x-show="['off', 'legacy'].includes(acoustidView())" class="mt-2 flex flex-wrap items-center gap-2">
+                <button type="button" id="cfg-acoustid-connect" @click="connectAcoustid()" :disabled="acoustidBusy"
+                  class="px-3 py-1.5 text-sm rounded bg-indigo-600 text-on-primary font-semibold disabled:opacity-50"
+                  x-text="acoustidLink.state === 'ended' ? t('acoustidConnectAgain') : t('acoustidConnect')"></button>
+                <span x-show="acoustidLink.state === 'none'" class="text-xs text-gray-500">{{ _("Opens acoustid.org, where you sign in and approve Trobar. Your browser comes back here.") }}</span>
+              </div>
+              <p x-show="acoustidError" class="mt-1 text-xs text-red-600" role="alert" data-testid="acoustid-error" x-text="acoustidError"></p>
+              <template x-if="acoustidLink.state === 'pending'">
+                <div data-testid="acoustid-waiting">
+                  <div class="mt-2 rounded-md border border-gray-200 bg-panel px-3 py-3">
+                    <p class="text-xs text-gray-600">{{ _("Approve Trobar in the acoustid.org tab that opened. On another device, go to acoustid.org/link and type this code:") }}</p>
+                    <p class="mt-2 font-mono text-2xl tracking-widest text-gray-900" data-testid="acoustid-code" x-text="acoustidLink.code"></p>
+                    <p class="mt-1 text-xs text-gray-500" x-text="acoustidExpiresText()"></p>
+                    <div class="mt-2 flex flex-wrap items-center gap-2">
+                      <a :href="acoustidLink.url" target="_blank" rel="noopener noreferrer"
+                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Open acoustid.org again") }}</a>
+                      <button type="button" @click="disconnectAcoustid()" :disabled="acoustidBusy" data-testid="acoustid-cancel"
+                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Cancel") }}</button>
+                    </div>
+                  </div>
+                  <p class="mt-1 text-xs text-gray-500">{{ _("Until you approve, Trobar sends no lookup with this key.") }}</p>
                 </div>
+              </template>
+              <div x-show="acoustidView() === 'connected'" class="mt-2 flex flex-wrap items-center gap-2">
+                <button type="button" @click="disconnectAcoustid()" :disabled="acoustidBusy" data-testid="acoustid-disconnect"
+                  class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Disconnect") }}</button>
+                <span class="text-xs text-gray-500">{{ _("Disconnect forgets the key here. To remove Trobar from your account too, use Connected applications at acoustid.org.") }}</span>
               </div>
+              <details x-show="acoustidLink.state !== 'pending'" class="mt-3" :open="acoustidAdvancedOpen()" data-testid="acoustid-advanced">
+                <summary class="text-xs text-gray-600 cursor-pointer">{{ _("Paste a key instead, or use your own application key") }}</summary>
+                <div class="mt-2 pl-3 border-l border-gray-200">
+                  <label for="cfg-acoustid-user-key" class="block text-xs text-gray-500 mb-1">{{ _("AcoustID user key") }}</label>
+                  <input id="cfg-acoustid-user-key" x-model="adminConfig.acoustid_user_key" placeholder="{{ _('From your acoustid.org account') }}"
+                    type="password" class="border border-gray-300 rounded px-2 py-1 text-sm w-72 max-w-full">
+                  <p class="mt-1 text-xs text-gray-500">{{ _("The key shown on your API key page at acoustid.org. A pasted key works with any application, so it survives a change of application key below. Saving one replaces a connected key.") }}</p>
+                  <!-- The refusal AcoustID last gave for the pasted key; the server
+                       drops it once a lookup is answered or the key is changed. -->
+                  <div x-show="acoustidView() === 'pasted' && acoustidRefused('user')" data-testid="acoustid-refused-user"
+                    class="mt-2 flex items-start gap-2 rounded-md border border-red-300 bg-red-50 text-red-800 text-xs px-3 py-2">
+                    <span>{{ _("AcoustID refuses this user key, so tracks stay unchecked. Replace it here.") }}</span>
+                  </div>
+                  <label for="cfg-acoustid-key" class="block text-xs text-gray-500 mb-1 mt-3">{{ _("Your own application key (optional)") }}</label>
+                  <input id="cfg-acoustid-key" x-model="adminConfig.acoustid_api_key" placeholder="{{ _("Leave empty to use Trobar's") }}"
+                    type="password" class="border border-gray-300 rounded px-2 py-1 text-sm w-72 max-w-full">
+                  <p class="mt-1 text-xs text-gray-500">{{ _("Trobar ships its own application key, registered at acoustid.org for this open-source project. Use your own instead if you run Trobar commercially (AcoustID asks for a plan at acoustid.biz) or want your own limits. A connected account works only with the application key it was connected under: changing this key ends the connection, and you connect again.") }}</p>
+                  <div x-show="acoustidRefused('app')" data-testid="acoustid-refused-app"
+                    class="mt-2 flex items-start gap-2 rounded-md border border-red-300 bg-red-50 text-red-800 text-xs px-3 py-2">
+                    <span>{{ _("AcoustID refuses this application key, so tracks stay unchecked. Replace it here.") }}</span>
+                  </div>
+                </div>
+              </details>
             </div>
             <div class="bg-panel-b rounded-lg border border-gray-200 p-3">
               <h3 class="text-sm font-semibold text-gray-900 mb-2">{{ _("Playlist mirroring") }}</h3>
@@ -4217,7 +4213,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                 <label for="cfg-lastfm-key-default" class="block text-xs text-gray-500 mb-1">{{ _("Default Last.fm API key") }}</label>
                 <input id="cfg-lastfm-key-default" x-model="adminConfig.lastfm_api_key_default" placeholder="{{ _('Used if a user has none of their own') }}"
                   type="password" class="border border-gray-300 rounded px-2 py-1 text-sm w-72">
-                <p class="text-xs text-gray-500 mt-1 max-w-lg" data-lastfm-pro-note>{{ _("Since December 1st, 2026, Last.fm only answers a key whose owner has a Last.fm Pro account. That holds for both keys here, and for each person's own.") }}</p>
+                <p class="text-xs text-gray-500 mt-1 max-w-lg" data-lastfm-pro-note>{{ _("Since December 1st, 2026, reading from Last.fm needs a key whose owner has a Last.fm Pro account: this one, or each person's own. The API account for sending plays, below, needs Pro only to create its key.") }}</p>
               </div>
               <div class="mt-3" data-lastfm-app>
                 <label for="cfg-lastfm-app-key" class="block text-xs text-gray-500 mb-1">{{ _("Last.fm API account for sending plays: API key") }}</label>
@@ -4228,6 +4224,13 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                   :placeholder="adminConfig.lastfm_app_secret_set ? t('credentialSaved') : ''"
                   class="border border-gray-300 rounded px-2 py-1 text-sm w-72">
                 <p class="text-xs text-gray-500 mt-1">{{ _("Create an API account at last.fm/api. Members can then connect their own Last.fm to send plays. The shared secret is stored encrypted.") }}</p>
+                <div class="mt-3" data-lastfm-phones>
+                  <label class="flex items-start gap-2 text-sm" :class="lastfmAppSet() ? 'text-gray-900' : 'text-gray-500'">
+                    <input type="checkbox" class="mt-0.5" x-model="adminConfig.lastfm_phones" :disabled="!lastfmAppSet() && !adminConfig.lastfm_phones">
+                    <span class="min-w-0 break-words">{{ _("Phones may send to Last.fm with this server's Last.fm app") }}</span>
+                  </label>
+                  <p class="text-xs text-gray-500 mt-1 ml-6 max-w-lg">{{ _("Off by default. When on, a member who lets their phones send plays themselves also gets this API key and its shared secret on each of those phones, with their own Last.fm session, over an encrypted connection only, so their plays reach Last.fm without this server. Each hand-out is logged. Anyone who can read such a phone's storage could use the secret. Turning this off deletes the copies the next time each phone connects.") }}</p>
+                </div>
               </div>
             </div>
             <div class="bg-panel-b rounded-lg border border-gray-200 p-3" data-similar-artists-admin>
@@ -4738,7 +4741,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
   <!-- Status: what Trobar is doing and how its sources fare. It only
        informs; Administration changes settings. An admin sees everything; a
        member sees their own syncs and accounts, nothing server-wide. -->
-  <section x-show="tab==='status'" x-cloak class="bg-panel rounded-lg border border-gray-200 p-3" data-status>
+  <section x-show="tab==='status' && profileLoaded" x-cloak class="bg-panel rounded-lg border border-gray-200 p-3" data-status>
     <template x-if="profile.is_admin">
       <div class="flex gap-1 flex-wrap">
       <button @click="setSubTab('status', 'health')"
@@ -4813,6 +4816,24 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                 </table>
               </div>
             </div>
+      <template x-if="slowSaves">
+        <div class="bg-panel-b rounded-lg border border-gray-200 p-3" data-slow-saves>
+          <h3 class="text-sm font-semibold text-gray-900 mb-1">{{ _("Slow saves") }}</h3>
+          <p class="text-xs text-gray-500">{{ _("Saves that kept the database busy for 10 seconds or more.") }}</p>
+          <p x-show="!slowSaves.kinds.length" class="text-sm text-gray-700 mt-2"
+            x-text="t('slowSavesNone', {since: localTime(slowSaves.since)})"></p>
+          <ul x-show="slowSaves.kinds.length" class="mt-2 space-y-1 text-sm text-gray-700">
+            <template x-for="s in slowSaves.kinds" :key="s.kind">
+              <li x-text="t('slowSavesLine', {kind: saveKindName(s.kind), n: s.count, since: localTime(slowSaves.since), longest: s.longest})"></li>
+            </template>
+          </ul>
+          <ul x-show="slowSaves.unsaved.length" class="mt-2 space-y-1 text-sm text-red-600">
+            <template x-for="u in slowSaves.unsaved" :key="u.type">
+              <li x-text="t('slowSavesUnsaved', {kind: saveKindName(u.type), when: localTime(u.finished_at)})"></li>
+            </template>
+          </ul>
+        </div>
+      </template>
       <!-- #365: a genuine alert, not a count — every property that belongs
            in this panel (severe, persistent, actionable, invisible in the
            UI otherwise) and rendered distinctly from the pill categories
@@ -4881,7 +4902,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
               <template x-if="cat.k === 'fingerprint_failed'">
                 <p x-show="healthShow[cat.s]" class="px-2 pb-1.5 text-gray-400" x-text="t('healthFpHint')"></p>
               </template>
-              <div x-show="healthShow[cat.s] && (health[cat.k].items.length || (health[cat.k].damaged && health[cat.k].damaged.items.length) || (health[cat.k].unreadable && health[cat.k].unreadable.items.length))"
+              <div x-show="healthShow[cat.s] && (health[cat.k].items.length || (health[cat.k].damaged && health[cat.k].damaged.items.length) || (health[cat.k].unreadable && health[cat.k].unreadable.items.length) || (health[cat.k].unreadable_folders && health[cat.k].unreadable_folders.items.length))"
                 class="border-t border-gray-100 overflow-y-auto divide-y divide-gray-100"
                 :class="cat.k === 'fingerprint_failed' ? 'max-h-96' : 'max-h-48'"
                 tabindex="0" role="region" :aria-label="cat.label">
@@ -4932,6 +4953,24 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     </div>
                     <div class="font-mono text-[11px] text-gray-400 truncate" x-text="it.relative_path" :title="it.relative_path"></div>
                     <div class="mt-0.5"><span class="text-gray-700" x-text="t('healthScanUnreadable')"></span>
+                      <span x-show="it.reason" class="font-mono text-[11px] text-gray-400" x-text="'· ' + it.reason"></span></div>
+                    <div class="text-gray-400" x-text="it.tried_again ? t('healthFpSeen', {first: relativeTime(it.first_at), last: relativeTime(it.last_at)}) : t('healthFpSeenOnce', {first: relativeTime(it.first_at)})"></div>
+                    <div class="text-gray-400" x-text="t('healthFpNextScan')"></div>
+                  </div>
+                </template>
+                <!-- #847: folders the scan couldn't open: the files inside
+                     were never seen, so the folder's name ("." is the music
+                     folder itself), and the system's reason after ours. -->
+                <template x-for="(it, i) in (cat.k === 'fingerprint_failed' && health[cat.k].unreadable_folders ? health[cat.k].unreadable_folders.items : [])" :key="'f' + i">
+                  <div class="px-2 py-1 text-gray-500" data-scan-unreadable-folder>
+                    <div class="flex items-center justify-between gap-2">
+                      <div class="text-gray-700 truncate" x-text="it.relative_path === '.' ? t('healthScanMusicFolder') : it.relative_path.split('/').pop()"></div>
+                      <span class="px-1.5 py-0.5 rounded whitespace-nowrap"
+                        :class="it.tried_again ? 'bg-yellow-100 text-yellow-700' : 'bg-gray-100 text-gray-600'"
+                        x-text="it.tried_again ? t('healthFpStillFails') : t('healthFpFailedOnce')"></span>
+                    </div>
+                    <div x-show="it.relative_path !== '.'" class="font-mono text-[11px] text-gray-400 truncate" x-text="it.relative_path + '/'" :title="it.relative_path"></div>
+                    <div class="mt-0.5"><span class="text-gray-700" x-text="t('healthScanUnreadableFolder')"></span>
                       <span x-show="it.reason" class="font-mono text-[11px] text-gray-400" x-text="'· ' + it.reason"></span></div>
                     <div class="text-gray-400" x-text="it.tried_again ? t('healthFpSeen', {first: relativeTime(it.first_at), last: relativeTime(it.last_at)}) : t('healthFpSeenOnce', {first: relativeTime(it.first_at)})"></div>
                     <div class="text-gray-400" x-text="t('healthFpNextScan')"></div>
@@ -5679,6 +5718,71 @@ SPDX-License-Identifier: AGPL-3.0-or-later
   </div>
 </div>
 
+<!-- ============ REVIEW YOUR SHARED PLAYLISTS ============ -->
+<!-- A row turned private here stays listed, so a slip can be undone on the spot. -->
+<div x-show="sharedReview.open" x-cloak class="fixed inset-0 bg-black/40 flex items-center justify-center z-40 p-4"
+     @click.self="sharedReview.open=false">
+  <div x-dialog="sharedReview.open" @dialog-close="sharedReview.open=false" data-shared-review
+       class="bg-panel rounded-lg p-4 w-full max-w-lg max-h-[90vh] overflow-y-auto">
+    <h3 class="font-semibold text-gray-900 mb-1">{{ _("Your shared playlists") }}</h3>
+    <p class="text-sm text-gray-600 mb-3">{{ _("Every account on this server can see these playlists and put them on its devices. Older versions of Trobar shared playlists by default, so some may be shared without you having chosen it.") }}</p>
+    <div class="divide-y divide-gray-100 border-t border-b border-gray-200 max-h-[55vh] overflow-y-auto">
+      <template x-for="p in sharedReview.rows" :key="p.id">
+        <div class="flex items-center gap-2 py-2" :data-shared-review-row="p.id">
+          <div class="flex-1 min-w-0">
+            <div class="text-sm text-gray-800 truncate" x-text="p.title" :title="p.title"></div>
+            <div x-show="p.on_devices_of.length" class="text-xs text-gray-500"
+              x-text="t('sharedOnDevices', {n: p.on_devices_of.length, names: listNames(p.on_devices_of)})"></div>
+          </div>
+          <button type="button" @click="toggleReviewedShare(p)" :disabled="sharedReview.busy"
+            class="text-[11px] px-1.5 py-0.5 rounded-full border shrink-0"
+            :class="p.shared ? 'border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100' : 'border-gray-300 bg-gray-50 text-gray-600 hover:bg-gray-100'"
+            :title="p.shared ? t('playlistSharedHint') : t('playlistPrivateHint')"
+            :aria-label="p.title + ': ' + (p.shared ? t('shared') : t('private'))"
+            x-text="p.shared ? t('shared') : t('private')"></button>
+        </div>
+      </template>
+    </div>
+    <p x-show="sharedReviewWarning()" class="mt-3 text-sm text-gray-600" x-text="sharedReviewWarning()" data-shared-review-warning></p>
+    <div class="flex justify-end gap-2 mt-4 flex-wrap">
+      <button type="button" x-show="!sharedReviewLeft().length" @click="sharedReview.open=false"
+        class="text-sm px-3 py-1.5 rounded border border-gray-300 text-gray-700 hover:bg-gray-50">{{ _("Close") }}</button>
+      <button type="button" x-show="sharedReviewLeft().length" @click="keepShared()" data-shared-review-keep
+        class="text-sm px-3 py-1.5 rounded border border-gray-300 text-gray-700 hover:bg-gray-50">{{ _("Keep them shared") }}</button>
+      <button type="button" x-show="sharedReviewLeft().length" @click="makeAllPrivate()" :disabled="sharedReview.busy" data-shared-review-all
+        class="text-sm px-3 py-1.5 rounded bg-indigo-600 text-on-primary font-semibold hover:bg-indigo-700 disabled:opacity-50">{{ _("Make all private") }}</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ WHOSE A PLAYLIST IS, WHEN ITS SOURCE DOESN'T SAY ============ -->
+<div x-show="ownerDialog.open" x-cloak class="fixed inset-0 bg-black/40 flex items-center justify-center z-40 p-4"
+     @click.self="ownerDialog.open=false">
+  <div x-dialog="ownerDialog.open" @dialog-close="ownerDialog.open=false" data-owner-dialog
+       class="bg-panel rounded-lg p-4 w-full max-w-lg max-h-[90vh] overflow-y-auto">
+    <h3 class="font-semibold text-gray-900 mb-1 break-words" id="owner-dialog-title" x-text="t('ownerTitle', {title: ownerDialog.title})"></h3>
+    <p class="text-sm text-gray-600 mb-3" x-text="ownerDialogIntro()" data-owner-intro></p>
+    <div class="flex flex-col gap-1 max-h-[55vh] overflow-y-auto" role="radiogroup" aria-labelledby="owner-dialog-title">
+      <template x-for="o in ownerDialog.options" :key="o.id">
+        <label class="flex items-start gap-2 rounded border px-3 py-2 text-sm cursor-pointer" :data-owner-option="o.id"
+          :class="ownerDialog.choice === o.id ? 'border-indigo-600 bg-indigo-50' : 'border-gray-200'">
+          <input type="radio" name="playlist-owner" class="mt-1" :value="o.id" :checked="ownerDialog.choice === o.id" @change="ownerDialog.choice = o.id">
+          <span class="min-w-0 break-words"><span x-text="o.name"></span>
+            <span x-show="o.id === 0 || ownerDialog.choice === o.id" class="block text-xs text-gray-600"
+              x-text="o.id === 0 ? t('ownerEveryoneNote') : t('ownerMemberNote')"></span></span>
+        </label>
+      </template>
+    </div>
+    <p x-show="ownerDialogWarning()" class="mt-3 text-sm text-gray-600" x-text="ownerDialogWarning()" data-owner-warning></p>
+    <div class="flex justify-end gap-2 mt-4">
+      <button type="button" @click="ownerDialog.open=false"
+        class="text-sm px-3 py-1.5 rounded border border-gray-300 text-gray-700 hover:bg-gray-50">{{ _("Cancel") }}</button>
+      <button type="button" @click="saveOwner()" :disabled="ownerDialog.busy" data-owner-save
+        class="text-sm px-3 py-1.5 rounded bg-indigo-600 text-on-primary font-semibold hover:bg-indigo-700 disabled:opacity-50">{{ _("Save") }}</button>
+    </div>
+  </div>
+</div>
+
 <!-- ============ DELETE THE ORIGINAL OF AN ENDED SHARE ============ -->
 <div x-show="deleteOriginalDialog.open" x-cloak class="fixed inset-0 bg-black/40 flex items-center justify-center z-40 p-4"
      @click.self="deleteOriginalDialog.open=false">
@@ -6349,6 +6453,25 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             <p x-show="switchKeptTotal()" class="text-xs text-gray-600" x-text="switchKeptText()"></p>
             <p class="text-xs text-gray-600" x-text="t('switchUntouchedRest')"></p>
           </div>
+          <!-- The connection of the source being left: what still uses it,
+               and whether to keep it. Absent when Trobar holds none. -->
+          <template x-if="switchFlow.preview.old_connection">
+            <fieldset class="rounded-md border border-gray-300 px-3 py-2" data-testid="switch-old">
+              <legend class="sr-only" x-text="t('oldHead', {from: switchFromName()})"></legend>
+              <h4 class="font-semibold text-gray-900 mb-1" aria-hidden="true" x-text="t('oldHead', {from: switchFromName()})"></h4>
+              <p class="text-xs text-gray-600 mb-2" x-text="oldConnectionUses()"></p>
+              <div class="flex flex-col gap-1">
+                <template x-for="o in oldConnectionChoices()" :key="o.id">
+                  <label class="flex items-start gap-2 rounded border px-3 py-2 text-sm cursor-pointer"
+                    :class="switchFlow.old === o.id ? 'border-indigo-600 bg-indigo-50' : 'border-gray-200'">
+                    <input type="radio" name="switch-old" :value="o.id" x-model="switchFlow.old" @change="switchFlow.oldPicked = true" class="mt-1" :disabled="switchFlow.busy">
+                    <span class="flex-1"><span class="text-gray-900" x-text="o.name"></span>
+                      <span class="block text-xs text-gray-600" x-text="o.text"></span></span>
+                  </label>
+                </template>
+              </div>
+            </fieldset>
+          </template>
         </div>
       </template>
     </div>
@@ -6363,6 +6486,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       <p x-show="switchFlow.result && switchFlow.result.devices.length"
         x-text="t('switchDoneDevices', {n: switchFlow.result ? switchFlow.result.devices.length : 0})"></p>
       <p x-show="switchFlow.target === 'roon'" x-text="t('switchDoneRoon')"></p>
+      <p x-show="oldConnectionDone()" x-text="oldConnectionDone()" data-testid="switch-old-done"></p>
       <p role="status" x-text="switchSyncText()"></p>
       <p class="text-xs text-gray-500" x-text="t('switchDoneHint')"></p>
     </div>
@@ -6457,6 +6581,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
   </template>
 </div>
 
+{% include "_page_js.html" %}
 <script>
 // Same Babel catalog the server rendered this page with (see main.py's
 // _build_js_i18n()) — so client-side dynamic strings never drift out of
@@ -6522,6 +6647,8 @@ const CONFIG_SECTION_IDS = ['library', 'sources', 'playlists', 'listening', 'dev
 // this device, and which open on a first visit.
 // #701: which of the Synchro tab's device sections are open.
 const SYNC_OPEN_KEY = 'trobar-sync-devices';
+// Which of the Synchro tab's two views is shown, kept on this device.
+const SYNC_VIEW_KEY = 'trobar-sync-view';
 // Device contents requests in flight, by device id. Each open device section
 // asks for its contents from an x-effect that re-runs whenever any device's
 // contents arrive, so without this one answer set off a new request for every
@@ -6577,6 +6704,8 @@ function readSectionState(key, firstVisit) {
 }
 // Settings no input is bound to (the provider is picked with buttons).
 const CONFIG_FIELDS_WITHOUT_INPUT = {provider: 'library'};
+// The bell's title for a refused AcoustID key, by which key AcoustID refused.
+const ACOUSTID_TITLES = {app: 'notifAcoustidApp', user: 'notifAcoustidUser', none: 'notifAcoustidNoUser', any: 'notifAcoustid'};
 function configFieldInput(field) {
   return document.querySelector(`[x-model="adminConfig.${field}"], [x-model\\.number="adminConfig.${field}"]`);
 }
@@ -6647,80 +6776,14 @@ function ruleNodeFromServer(node) {
   return c;
 }
 
-function t(key, vars) {
-  let entry = key.split('.').reduce((o, k) => o && o[k], I18N);
-  if (entry && typeof entry === 'object' && ('one' in entry || 'other' in entry)) {
-    const n = vars && vars.n;
-    const rule = new Intl.PluralRules(I18N.locale).select(n);
-    entry = entry[rule] ?? entry.other;
-  }
-  if (typeof entry !== 'string') return key;
-  return vars ? entry.replace(/\{(\w+)\}/g, (_, k) => (k in vars ? vars[k] : `{${k}}`)) : entry;
-}
-
-// One way to call the server. api() sends `json` as a JSON body and
-// returns the parsed JSON reply. Anything else throws an ApiError carrying
-// the server's own message: a non-2xx status, a reply that isn't JSON, or no
-// reply at all (status 0). A 401 also sends the page to /login. Every
-// session route answers 401 only for "not signed in" (a wrong current
-// password is a 400), so an expired session leads to the login page instead
-// of a tab that quietly stops working.
 // Why a history rule can't be counted or saved (a 503): 'too_much' when a
 // source has more plays than Trobar reads, else true (it didn't answer).
-// 'refused_own' or 'refused_server' when Last.fm refused whose key.
+// 'refused_own' or 'refused_server' when Last.fm refused whose key. False
+// when no service is at fault: another error, or Trobar's own database busy.
 function ruleUnavailable(e) {
+  if (e.status !== 503 || (e.data && e.data.code === 'database_busy')) return false;
   if (e.data && e.data.code === 'lastfm_refused') return e.data.whose === 'server' ? 'refused_server' : 'refused_own';
   return e.data && e.data.code === 'history_too_much' ? 'too_much' : true;
-}
-
-class ApiError extends Error {
-  constructor(status, message, serverMessage = null, data = null) {
-    super(message);
-    this.name = 'ApiError';
-    this.status = status;
-    // The server's own words, or null when it sent none (message then holds
-    // a generic one): for a caller with a fallback text of its own.
-    this.serverMessage = serverMessage;
-    // The parsed error body, for a caller that reads more than the message
-    // (a `code`, the `field` it names).
-    this.data = data;
-  }
-}
-
-// For a message that wraps the reason ("Failed ({error})"): the server's own
-// words, else the bare HTTP status, else what went wrong in the page.
-function apiErrorDetail(e) {
-  if (e instanceof ApiError) return e.serverMessage || (e.status ? 'HTTP ' + e.status : e.message);
-  return e.message;
-}
-
-async function api(path, {json, ...init} = {}) {
-  if (json !== undefined) {
-    init.body = JSON.stringify(json);
-    init.headers = {'Content-Type': 'application/json', ...init.headers};
-  }
-  let resp;
-  try {
-    resp = await fetch(path, init);
-  } catch {
-    throw new ApiError(0, t('networkError'));
-  }
-  if (resp.status === 401) {
-    window.location.assign('/login');
-    throw new ApiError(401, t('requestFailedStatus', {status: 401}));
-  }
-  const text = await resp.text();
-  let data;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    throw new ApiError(resp.status, resp.ok ? t('unexpectedResponse') : t('requestFailedStatus', {status: resp.status}));
-  }
-  if (!resp.ok) {
-    const said = (data && (data.error || data.description)) || null;
-    throw new ApiError(resp.status, said || t('requestFailedStatus', {status: resp.status}), said, data);
-  }
-  return data;
 }
 
 // The catch for a call whose failure has nowhere better to show: the shared
@@ -6984,6 +7047,8 @@ function app() {
     // triggers Alpine to repaint them; see renderLibraryCharts().
     chartPaletteVals: readChartPalette(),
     artistSearch: '',
+    foundAlbums: [], // the album titles the search led to, in the artist shown
+    foundAlbumScrolled: false,
     artistSort: 'name',
     albums: [],
     similarArtists: [],
@@ -7009,10 +7074,16 @@ function app() {
     playlists: [],
     loadingPlaylists: false,
     playlistsLoaded: false,  // the first answer is in; until then, no empty message
+    artistsLoaded: false,    // the same for the other lists, and for the profile
+    devicesLoaded: false,
+    selectionsLoaded: false,
+    profileLoaded: false,
     playlistSubscriptions: [],
     // False on an install with a Spotify app: it takes no Spotify links.
     spotifyLinks: true,
     sourceHealth: {sources: [], alert_runs: 3, alert_hours: 12},
+    // null until read: "none" is only said once the server has said so.
+    slowSaves: null,
     healthCheckedAt: '',
     statusMine: {syncs: [], accounts: []},
     statusMineLoaded: false,
@@ -7236,6 +7307,9 @@ function app() {
     ruleCountSeq: 0,
     shareSent: '',
     deleteOriginalDialog: {open: false, share: null, busy: false},
+    sharedReview: {open: false, rows: [], busy: false},
+    // Whose a playlist is: 0 stands for everyone, as an option and as the choice.
+    ownerDialog: {open: false, id: null, title: '', source: '', sourceOwner: '', was: 0, choice: 0, options: [], devices: [], busy: false},
     disconnectingSpotify: false,
     spotifyDisconnectOpen: false,
     // Keep a copy (spotify_keep.py): the counts, the playlist when one is
@@ -7259,21 +7333,17 @@ function app() {
     confirmPassword: '',
     passwordFieldError: '',
     passwordError: '',
-    adminConfig: {provider: 'roon', roon_host: '', roon_port: null, subsonic_url: '', subsonic_username: '', subsonic_password: '', jellyfin_url: '', jellyfin_api_key: '', jellyfin_username: '', emby_url: '', emby_api_key: '', emby_username: '', plex_url: '', plex_token: '', lms_url: '', lms_username: '', lms_password: '', music_assistant_url: '', music_assistant_token: '', music_assistant_state: '', filesystem_root: '', itunes_library_path: '', extra_playlist_folder: '', mirror_folder: '', mirror_subsonic_url: '', mirror_subsonic_username: '', mirror_subsonic_password: '', mirror_subsonic_state: 'disconnected', mirror_jellyfin_url: '', mirror_jellyfin_api_key: '', mirror_jellyfin_username: '', mirror_jellyfin_state: 'disconnected', mirror_emby_url: '', mirror_emby_api_key: '', mirror_emby_username: '', mirror_plex_url: '', mirror_plex_token: '', mirror_emby_state: 'disconnected', lidarr_url: '', lidarr_api_key: '', lidarr_state: 'disconnected', lidarr_root_folder_path: '', lidarr_quality_profile_id: '', lidarr_metadata_profile_id: '', tidal_client_id: '', tidal_client_secret: '', tidal_playlists_write: false, listenbrainz_similar_artists: false, musicbrainz_artist_lookup: false, spotify_client_id: '', spotify_client_secret: '', experimental_spotify_enabled: false, spotify_links_to_remove: {links: 0, playlists: 0}, lastfm_api_key_default: '', audiodb_api_key: '', acoustid_api_key: '', acoustid_user_key: '', lastfm_api_base: '', listenbrainz_api_base: '', auth_mode: '', transcode_concurrency: 1, transcode_nice_level: 10, transcode_cache_gb: 2, job_retention_days: 7, scan_interval_hours: 0, next_scheduled_scan_at: null, playlist_sync_interval_hours: 0, next_scheduled_playlist_sync_at: null, playlist_sync_after_scan: true, break_glass_set: true},
-    // Connect Plex, per connection (the library source, the mirror
-    // target): plex_link.state() from the server.
-    plexLinks: {source: {state: 'none'}, mirror: {state: 'none'}},
-    plexBusy: {source: false, mirror: false},
-    plexError: {source: '', mirror: ''},
-    // Jellyfin's Quick Connect for the library source (jellyfin_link.py).
-    jellyfinLink: {state: 'none'},
-    jellyfinBusy: false,
-    jellyfinError: '',
-    jellyfinQcOff: false,
-    jellyfinPollTimer: null,
-    plexNow: Date.now(),
-    plexPollTimer: {source: null, mirror: null},
-    plexPick: {source: '', mirror: ''},
+    adminConfig: {provider: 'roon', roon_host: '', roon_port: null, subsonic_url: '', subsonic_username: '', subsonic_password: '', jellyfin_url: '', jellyfin_api_key: '', jellyfin_username: '', emby_url: '', emby_api_key: '', emby_username: '', plex_url: '', plex_token: '', lms_url: '', lms_username: '', lms_password: '', music_assistant_url: '', music_assistant_token: '', music_assistant_state: '', filesystem_root: '', itunes_library_path: '', extra_playlist_folder: '', mirror_folder: '', mirror_subsonic_url: '', mirror_subsonic_username: '', mirror_subsonic_password: '', mirror_subsonic_state: 'disconnected', mirror_jellyfin_url: '', mirror_jellyfin_api_key: '', mirror_jellyfin_username: '', mirror_jellyfin_state: 'disconnected', mirror_emby_url: '', mirror_emby_api_key: '', mirror_emby_username: '', mirror_plex_url: '', mirror_plex_token: '', mirror_emby_state: 'disconnected', lidarr_url: '', lidarr_api_key: '', lidarr_state: 'disconnected', lidarr_root_folder_path: '', lidarr_quality_profile_id: '', lidarr_metadata_profile_id: '', tidal_client_id: '', tidal_client_secret: '', tidal_playlists_write: false, lastfm_phones: false, listenbrainz_similar_artists: false, musicbrainz_artist_lookup: false, spotify_client_id: '', spotify_client_secret: '', experimental_spotify_enabled: false, spotify_links_to_remove: {links: 0, playlists: 0}, lastfm_api_key_default: '', audiodb_api_key: '', acoustid_api_key: '', acoustid_user_key: '', lastfm_api_base: '', listenbrainz_api_base: '', auth_mode: '', transcode_concurrency: 1, transcode_nice_level: 10, transcode_cache_gb: 2, job_retention_days: 7, scan_interval_hours: 0, next_scheduled_scan_at: null, playlist_sync_interval_hours: 0, next_scheduled_playlist_sync_at: null, playlist_sync_after_scan: true, break_glass_set: true},
+    // Connect Plex and Jellyfin's Quick Connect: their state and calls.
+    ...connectLinks(),
+    // AcoustID Connect: the link's state, from the configuration and from the
+    // connect, link and disconnect calls. Kept apart from adminConfig: it is
+    // not a setting the page saves.
+    acoustidLink: {state: 'none', own_app_key: false},
+    acoustidBusy: false,
+    acoustidError: '',
+    acoustidNow: Date.now(),
+    acoustidPollTimer: null,
     // #494: populated by loadLidarrOptions() — Lidarr's own live lists for the three admin-config dropdowns above.
     lidarrOptions: {root_folders: [], quality_profiles: [], metadata_profiles: []},
     // #509 item 3: {subsonic: {status: 'checking'|'ok'|'invalid_url'|'error'}, ...} —
@@ -7373,7 +7443,7 @@ function app() {
     // devices and the ones they pinned, each a section that opens like
     // Administration's; which are open is remembered (SYNC_OPEN_KEY), and a
     // first visit opens the device synced most recently.
-    syncView: 'device',
+    syncView: (() => { try { return localStorage.getItem(SYNC_VIEW_KEY) === 'item' ? 'item' : 'device'; } catch { return 'device'; } })(),
     syncOpen: null,
     syncContents: {},
     dragWidgetId: null, // #279: widget id currently being drag-reordered in Preferences, else null
@@ -7405,6 +7475,17 @@ function app() {
 
     async init() {
       this.announceFirstScan();  // #309: before the awaits, so it shows at once
+      // The page the URL names, before any load: read after them, a refresh
+      // showed Home until the slowest answer came.
+      // Without history entries of our own, every tab switch / artist
+      // selection was just in-memory Alpine state — the browser never saw a
+      // new "page", so the Android back button had nothing of ours to go back
+      // to and just left the app entirely. pushState on every navigation gives
+      // it something to pop, and popstate restores the corresponding view.
+      window.addEventListener('popstate', (e) => this.applyHistoryState(e.state || this.stateFromHash()));
+      const initial = this.stateFromHash();
+      this.applyHistoryState(initial);
+      history.replaceState(initial, '', this.hashForState(initial));
       // Not in the wait below: the list needs none of those answers, and the
       // slowest of them would hold it back behind the empty message.
       this.loadPlaylists();
@@ -7419,7 +7500,7 @@ function app() {
       // queries for users who've hidden them. A hidden widget's data loads
       // lazily when it's toggled on (toggleDashboardWidget) and, for
       // suggestions, when its dedicated tab is opened (applyHistoryState).
-      if (this.dashboardWidgetVisible('suggestions')) this.loadSuggestions();
+      if (this.dashboardWidgetVisible('suggestions') && !this._suggestionsLoaded) this.loadSuggestions();
       if (this.dashboardWidgetVisible('recently_added')) this.loadRecentlyAdded();
       if (this.dashboardWidgetVisible('recently_released')) this.loadRecentlyReleased();
       if (this.dashboardWidgetVisible('most_played')) this.loadMostPlayed();
@@ -7431,15 +7512,6 @@ function app() {
       window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
         if (this.themePref === 'auto') this.applyTheme();
       });
-      // Without this, every tab switch / artist selection was just in-memory
-      // Alpine state — the browser never saw a new "page", so the Android
-      // back button had nothing of ours to go back to and just left the
-      // app entirely. pushState on every navigation gives it something to
-      // pop, and popstate below restores the corresponding view state.
-      window.addEventListener('popstate', (e) => this.applyHistoryState(e.state || this.stateFromHash()));
-      const initial = this.stateFromHash();
-      this.applyHistoryState(initial);
-      history.replaceState(initial, '', this.hashForState(initial));
 
       // #229: the only way to notice a sync finishing *while this tab is
       // open* (rather than only on next reload) is to actually re-check —
@@ -7472,7 +7544,9 @@ function app() {
     },
 
     stateFromHash() {
-      const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+      let parts;
+      // A hash cut short in the middle of an escape can't be decoded: Home.
+      try { parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent); } catch { parts = []; }
       // #508 (found while e2e-testing the Easter egg, pre-existing and
       // unrelated to it): 'about' is a real destination — reachable from
       // the avatar menu, goToTab('about') pushes '#/about' onto history —
@@ -7485,6 +7559,9 @@ function app() {
       if (parts[0] === 'library' && parts[1]) {
         return {tab: 'library', selectedArtist: parts[1], libraryView: 'albums'};
       }
+      if (parts[0] === 'playlists' && /^\d+$/.test(parts[1] || '')) {
+        return {tab: 'playlists', selectedArtist: null, libraryView: 'artists', playlistPage: Number(parts[1])};
+      }
       // #266: Devices left Profile. A link or bookmark to Profile from
       // someone who last had its Devices sub-tab open, or a #/profile/devices
       // link, opens the Devices tab instead.
@@ -7495,15 +7572,18 @@ function app() {
       return {tab: validTabs.includes(parts[0]) ? parts[0] : 'home', selectedArtist: null, libraryView: 'artists'};
     },
     hashForState(s) {
-      return s.tab === 'library' && s.selectedArtist
-        ? '#/library/' + encodeURIComponent(s.selectedArtist)
-        : '#/' + s.tab;
+      if (s.tab === 'library' && s.selectedArtist) return '#/library/' + encodeURIComponent(s.selectedArtist);
+      if (s.tab === 'playlists' && s.playlistPage) return '#/playlists/' + s.playlistPage;
+      return '#/' + s.tab;
     },
     applyHistoryState(s) {
       this.tab = s.tab;
       this.selectedArtist = s.selectedArtist;
       this.libraryView = s.libraryView;
       if (s.selectedArtist) this.loadAlbumsFor(s.selectedArtist);
+      if (s.playlistPage) this.showPlaylistPage(s.playlistPage);
+      else this.playlistPage = null;
+      if (s.tab === 'about') this.loadAbout();
       // #87: the Suggestions tab renders this.suggestions but has no loader of
       // its own; if init() skipped the fetch (dashboard widget hidden), load
       // it the first time the tab is actually shown (all tab changes — nav,
@@ -7533,6 +7613,7 @@ function app() {
       if (this.profile.is_admin) {
         this.loadHealth();
         this.loadSourceHealth();
+        this.loadSlowSaves();
         if (this.subTab('status') === 'jobs') this.loadJobs();
       } else {
         this.loadStatusMine();
@@ -7708,8 +7789,13 @@ function app() {
       try {
         this.profile = await api('/api/profile');
       } catch (e) {
+        this.profileLoaded = true;
         showApiError(e);
         return;
+      }
+      if (!this.profileLoaded) {
+        this.profileLoaded = true;
+        this.refreshStatus();  // opened on Status: what it loads depends on who asks
       }
       this.snapshotScrobblers();
       this.setPlexMember(this.profile.plex_link);
@@ -7719,6 +7805,7 @@ function app() {
       if (this.sections.profile === null) this.sections = {...this.sections, profile: this.profile.profile_sections ?? null};
       if (this.profile.is_admin) {
         this.loadSourceHealth();
+        this.loadSlowSaves();
         await this.loadAdminConfig();
         await this.loadAdminUsers();
         await this.loadDelegations();
@@ -7783,6 +7870,20 @@ function app() {
       } catch {
         // Leave the last answer: a failed read must not raise or hide the line.
       }
+    },
+    async loadSlowSaves() {
+      try {
+        this.slowSaves = await api('/api/admin/slow-saves');
+      } catch {
+        // Leave the last answer, as for the sources above.
+      }
+    },
+    // A kind of job in words, for the admin who reads the Health page; one
+    // this page doesn't know shows as the server names it.
+    saveKindName(kind) {
+      const key = 'saveKind_' + kind;
+      const name = t(key);
+      return name === key ? kind : name;
     },
     sourceProviderName(provider) {
       return ({...PROVIDER_NAMES, tidal: 'Tidal', spotify: 'Spotify', spotify_public: 'Spotify',
@@ -7867,12 +7968,14 @@ function app() {
     },
     async loadAdminConfig() {
       try {
-        this.adminConfig = this.takePlexLink(await api('/api/admin/config'));
+        this.adminConfig = this.takeAcoustidLink(this.takePlexLink(await api('/api/admin/config')));
         this.adminConfigSnapshot = JSON.stringify(this.adminConfig);
         this.adminConfigLoaded = true;
         // Back from plex.tv: ask at once rather than at the next tick.
         for (const slot of ['source', 'mirror']) if (this.plexLinks[slot].state === 'pending') this.checkPlexLink(slot);
         if (this.jellyfinLink.state === 'pending') this.checkJellyfinLink();
+        // Back from acoustid.org: ask at once rather than at the next tick.
+        if (this.acoustidLink.state === 'pending') this.checkAcoustidLink();
       } catch (e) {
         showApiError(e);
       }
@@ -7908,6 +8011,9 @@ function app() {
     openSwitchFlow() {
       this.switchFlow = {open: true, step: 'choose', target: null, values: {}, test: null, testing: false,
                          preview: null, loading: false, busy: false, error: '', result: null, sync: null,
+                         // 'keep' or 'remove': the connection of the source being left.
+                         // oldPicked once the admin has chosen, not only seen the preselection.
+                         old: '', oldPicked: false,
                          // The targets connected in this dialog: undone unless switched to.
                          made: []};
       this.plexError.source = '';
@@ -7972,8 +8078,11 @@ function app() {
       else await this.disconnectJellyfin();
       return true;
     },
+    // For connectLinks(): polls only while the Administration tab is shown.
+    linksInView() { return this.tab === 'admin' && document.visibilityState === 'visible'; },
+    linkPlace() { return this.switchFlow; },
     // The request was answered after the dialog that made it was left.
-    async dropStaleSwitchLink(flow, target) {
+    async dropStaleLink(flow, target) {
       const now = this.switchFlow;
       if (!flow.open || (now.open && now.step === 'connect' && now.target === target)) return false;
       return this.dropSwitchLink(target);
@@ -8078,6 +8187,10 @@ function app() {
         // A POST with the typed connection: the carry-over is counted from
         // the target's own playlists.
         fl.preview = await api('/api/admin/provider/switch/preview', {method: 'POST', json: this.switchBody()});
+        // Read again, it keeps what the admin picked; an untouched
+        // preselection follows what uses the connection now.
+        const old = fl.preview.old_connection;
+        if (old && !fl.oldPicked) fl.old = old.keep ? 'keep' : 'remove';
       } catch (e) {
         fl.error = apiErrorDetail(e);
       }
@@ -8100,6 +8213,58 @@ function app() {
       const key = notes[p.carried.status];
       return key ? t(key, {to: this.switchTargetName()}) : t('switchCarryNone', {to: this.switchTargetName()});
     },
+    oldConnectionUses() {
+      const {old_connection: old, from} = this.switchFlow.preview;
+      if (from === 'music_assistant') {
+        return t('oldMusicAssistant') + (old.mirror ? ' ' + t('oldMusicAssistantMirror') : '');
+      }
+      const uses = [];
+      if (old.members.length) uses.push(t('oldMembers', this.oldConnectionMembers(old.members.map(m => m.name))));
+      if (old.mirror) uses.push(t('oldMirror', {from: PROVIDER_NAMES[from]}));
+      return uses.join(' ') || t('oldUnused', {to: this.switchTargetName()});
+    },
+    oldConnectionMembers(names) {
+      return {n: names.length, names: this.listNames(names)};
+    },
+    oldConnectionChoices() {
+      return [{id: 'remove', name: t('oldRemove'), text: this.oldConnectionRemoveText()},
+        {id: 'keep', name: t('oldKeep'), text: this.oldConnectionKeepText()}];
+    },
+    oldConnectionKeepText() {
+      const {old_connection: old, from} = this.switchFlow.preview;
+      if (from === 'music_assistant') return t('oldKeepMusicAssistant');
+      if (old.members.length) return t('oldKeepMembers', this.oldConnectionMembers(old.members.map(m => m.name)));
+      return t('oldKeepText', {from: PROVIDER_NAMES[from]});
+    },
+    // What Trobar forgets, and what stays at the other side until it is
+    // removed there.
+    oldConnectionRemoveText() {
+      const {old_connection: old, from} = this.switchFlow.preview;
+      const members = old.members.length ? this.oldConnectionMembers(old.members.map(m => m.name)) : null;
+      const keyMirror = old.mirror ? ' ' + t('oldRemoveKeyMirror') : '';
+      switch (from) {
+        case 'plex':
+          if (!old.linked) return members ? t('oldRemovePlexTokenMembers', members) : t('oldRemovePlexToken');
+          if (members) return t('oldRemovePlexMembers', members) + (old.mirror ? ' ' + t('oldRemovePlexMembersMirror') : '');
+          return t(old.mirror ? 'oldRemovePlexMirror' : 'oldRemovePlex');
+        case 'jellyfin': return old.linked ? t('oldRemoveQuickConnect') : t('oldRemoveJellyfinKey') + keyMirror;
+        case 'emby': return t('oldRemoveEmbyKey') + keyMirror;
+        case 'music_assistant':
+          return t('oldRemoveMusicAssistant') + (old.mirror ? ' ' + t('oldRemoveMusicAssistantMirror') : '');
+        case 'roon': return t('oldRemoveRoon');
+        default: return t('oldRemovePassword');
+      }
+    },
+    // The last step: what is left to remove at the other side.
+    oldConnectionDone() {
+      const {result, preview} = this.switchFlow;
+      const gone = result && result.forgotten;
+      if (!gone) return '';
+      if (gone.signed_out !== null) return t(gone.signed_out ? 'oldDoneSignedOut' : 'oldDoneNotSignedOut');
+      const plexListed = gone.linked && !preview.old_connection.mirror;
+      const text = plexListed ? t('oldDonePlex') : t('oldDone', {from: PROVIDER_NAMES[result.from]});
+      return text + (gone.members.length ? ' ' + t('oldDoneMembers', this.oldConnectionMembers(gone.members)) : '');
+    },
     switchKeptTotal() {
       const kept = (this.switchFlow.preview && this.switchFlow.preview.kept) || {};
       return Object.values(kept).reduce((a, b) => a + b, 0);
@@ -8110,6 +8275,12 @@ function app() {
         t('switchKeptFrom', {n: kept[src], source: I18N.switchSources[src] || PROVIDER_NAMES[src] || src}));
       return t('switchUntouchedPlaylists', {n: this.switchKeptTotal(), sources: parts.join(', ')});
     },
+    // The members named on the page: no other member's key is removed.
+    oldConnectionBody() {
+      const {old, preview} = this.switchFlow;
+      if (old !== 'remove' || !preview.old_connection) return {};
+      return {old_connection: {remove: true, members: preview.old_connection.members.map(m => m.id)}};
+    },
     async confirmSwitch() {
       const fl = this.switchFlow;
       fl.busy = true; fl.error = '';
@@ -8119,7 +8290,7 @@ function app() {
         let data;
         try {
           data = await api('/api/admin/provider/switch', {
-            method: 'POST', json: {...this.switchBody(), carry: fl.preview.carried.ids},
+            method: 'POST', json: {...this.switchBody(), carry: fl.preview.carried.ids, ...this.oldConnectionBody()},
           });
         } catch (e) {
           if (e instanceof ApiError && e.status === 409 && e.data && e.data.code === 'plan_changed') {
@@ -8135,7 +8306,8 @@ function app() {
         fl.step = 'done';
         // Reload what the switch stored, but keep the page's unsaved edits
         // elsewhere: they stay unsaved, for the page's own Save.
-        const written = new Set(['provider', ...(SWITCH_FIELDS[fl.target] || []).map(f => fl.target + '_' + f.key)]);
+        const written = new Set(['provider', ...[fl.target, data.forgotten && data.from].flatMap(id =>
+          (SWITCH_FIELDS[id] || []).map(f => id + '_' + f.key))]);
         const unsaved = Object.fromEntries(this.configChangedFields()
           .filter(k => !written.has(k)).map(k => [k, this.adminConfig[k]]));
         await Promise.all([this.loadAdminConfig(), this.loadProviderStatus()]);
@@ -8313,31 +8485,6 @@ function app() {
       this.setJellyfinLink(jellyfin);
       return rest;
     },
-    setJellyfinLink(link) {
-      const found = link && link.state ? link : {state: 'none'};
-      this.jellyfinLink = found;
-      this.plexNow = Date.now();
-      clearTimeout(this.jellyfinPollTimer);
-      this.jellyfinPollTimer = null;
-      // While a code waits for approval, the page asks again every few
-      // seconds, as long as the Administration tab is in view.
-      if (found.state === 'pending') {
-        this.jellyfinPollTimer = setTimeout(() => {
-          if (this.tab === 'admin' && document.visibilityState === 'visible') this.checkJellyfinLink();
-          else this.setJellyfinLink(this.jellyfinLink);
-        }, 3000);
-      }
-    },
-    async checkJellyfinLink() {
-      const before = this.jellyfinLink.state;
-      try {
-        this.setJellyfinLink(await api('/api/admin/jellyfin/link'));
-      } catch {
-        // Not shown: the next tick asks again.
-        this.setJellyfinLink(this.jellyfinLink);
-      }
-      if (this.jellyfinLink.state !== before) this.jellyfinLinkChanged();
-    },
     // Connected (or no longer): the URL and the pasted key the server
     // changed on connecting, the status line and the bell follow.
     async jellyfinLinkChanged() {
@@ -8356,96 +8503,12 @@ function app() {
       this.loadProviderStatus();
       this.loadNotifications();
     },
-    async connectJellyfin(url) {
-      const flow = this.switchFlow;
-      this.jellyfinError = '';
-      this.jellyfinQcOff = false;
-      this.jellyfinBusy = true;
-      try {
-        this.setJellyfinLink(await api('/api/admin/jellyfin/connect', {method: 'POST', json: {url}}));
-        await this.dropStaleSwitchLink(flow, 'jellyfin');
-      } catch (e) {
-        if (e instanceof ApiError && e.data && e.data.error === 'quick_connect_off') this.jellyfinQcOff = true;
-        else this.jellyfinError = apiErrorDetail(e);
-      } finally {
-        this.jellyfinBusy = false;
-      }
-    },
-    async disconnectJellyfin() {
-      this.jellyfinError = '';
-      this.jellyfinBusy = true;
-      try {
-        this.setJellyfinLink(await api('/api/admin/jellyfin/disconnect', {method: 'POST'}));
-        this.jellyfinLinkChanged();
-      } catch (e) {
-        this.jellyfinError = apiErrorDetail(e);
-      } finally {
-        this.jellyfinBusy = false;
-      }
-    },
-    // The six digits in two groups of three, as Jellyfin's apps show them.
-    jellyfinCodeText() {
-      const code = String(this.jellyfinLink.code || '');
-      return code.length === 6 ? code.slice(0, 3) + ' ' + code.slice(3) : code;
-    },
-    jellyfinExpiresText() {
-      const when = Date.parse(this.jellyfinLink.expires || '');
-      if (Number.isNaN(when)) return '';
-      const time = new Date(when).toLocaleTimeString(I18N.locale, {hour: '2-digit', minute: '2-digit'});
-      return t('jellyfinExpires', {time, n: Math.max(0, Math.ceil((when - this.plexNow) / 60000))});
-    },
-    jellyfinQuickConnectPage(url) {
-      return String(url || '').replace(/\/+$/, '') + '/web/#/quickconnect';
-    },
-    jellyfinStatusText() {
-      const link = this.jellyfinLink;
-      if (link.state === 'pending') return t('jellyfinWaiting');
-      if (link.state !== 'connected') return null;
-      const when = Date.parse(link.connected_at || '');
-      const date = Number.isNaN(when) ? '' : new Date(when).toLocaleDateString(I18N.locale, {day: 'numeric', month: 'long', year: 'numeric'});
-      return t('jellyfinConnectedAs', {date, account: link.account || ''});
-    },
     // "Paste an API key instead": open when a pasted key is in use, or its
     // field failed to save.
     jellyfinPasteOpen() {
       const state = this.jellyfinLink.state;
       return state === 'pasted'
         || (['jellyfin_api_key', 'jellyfin_username', 'jellyfin_url'].includes(this.configErrorField) && state !== 'connected');
-    },
-    setPlexLink(slot, link) {
-      const found = link && link.state ? link : {state: 'none'};
-      this.plexLinks[slot] = found;
-      this.plexNow = Date.now();
-      if (found.state === 'choose' && !(found.servers || []).some(s => s.id === this.plexPick[slot])) {
-        this.plexPick[slot] = (found.servers || []).length ? found.servers[0].id : '';
-      }
-      clearTimeout(this.plexPollTimer[slot]);
-      this.plexPollTimer[slot] = null;
-      // While a PIN waits for approval, the page asks again every few
-      // seconds, as long as the Administration tab is in view. The server
-      // itself asks plex.tv every second.
-      if (found.state === 'pending') {
-        this.plexPollTimer[slot] = setTimeout(() => {
-          if (this.tab === 'admin' && document.visibilityState === 'visible') this.checkPlexLink(slot);
-          else this.setPlexLink(slot, this.plexLinks[slot]);
-        }, 3000);
-      }
-    },
-    // A Plex route's request for this connection: the library source's
-    // calls keep the plain form they had, the mirror's name their slot.
-    plexRequest(slot, body) {
-      if (slot === 'source') return body ? {method: 'POST', json: body} : {method: 'POST'};
-      return {method: 'POST', json: {...(body || {}), slot}};
-    },
-    async checkPlexLink(slot) {
-      const before = this.plexLinks[slot].state;
-      try {
-        this.setPlexLink(slot, await api('/api/admin/plex/link' + (slot === 'source' ? '' : '?slot=' + slot)));
-      } catch {
-        // Not shown: the next tick asks again.
-        this.setPlexLink(slot, this.plexLinks[slot]);
-      }
-      if (this.plexLinks[slot].state !== before) this.plexLinkChanged(slot);
     },
     // Connected (or no longer): the URL the server saved and the
     // connection's status line follow; for the source, the bell too.
@@ -8471,66 +8534,6 @@ function app() {
         this.loadNotifications();
       }
     },
-    async connectPlex(slot, typed) {
-      const flow = this.switchFlow;
-      this.plexError[slot] = '';
-      // Opened during the click: a tab opened once the server has answered
-      // would be blocked as a pop-up. Without it, "Open plex.tv again" works.
-      const tab = window.open('', '_blank');
-      if (tab) tab.opener = null;
-      this.plexBusy[slot] = true;
-      try {
-        const url = typed ?? (slot === 'source' ? this.adminConfig.plex_url : this.adminConfig.mirror_plex_url);
-        this.setPlexLink(slot, await api('/api/admin/plex/connect', this.plexRequest(slot, {url})));
-        if (await this.dropStaleSwitchLink(flow, 'plex')) { if (tab) tab.close(); }
-        else if (tab && this.plexLinks[slot].url) tab.location.href = this.plexLinks[slot].url;
-        else if (tab) tab.close();
-      } catch (e) {
-        if (tab) tab.close();
-        this.plexError[slot] = apiErrorDetail(e);
-      } finally {
-        this.plexBusy[slot] = false;
-      }
-    },
-    async choosePlexServer(slot) {
-      this.plexError[slot] = '';
-      this.plexBusy[slot] = true;
-      try {
-        this.setPlexLink(slot, await api('/api/admin/plex/choose', this.plexRequest(slot, {server: this.plexPick[slot]})));
-        this.plexLinkChanged(slot);
-      } catch (e) {
-        this.plexError[slot] = apiErrorDetail(e);
-        if (e instanceof ApiError && e.data && e.data.state) this.setPlexLink(slot, e.data);
-      } finally {
-        this.plexBusy[slot] = false;
-      }
-    },
-    async disconnectPlex(slot) {
-      this.plexError[slot] = '';
-      this.plexBusy[slot] = true;
-      try {
-        this.setPlexLink(slot, await api('/api/admin/plex/disconnect', this.plexRequest(slot)));
-        this.plexLinkChanged(slot);
-      } catch (e) {
-        this.plexError[slot] = apiErrorDetail(e);
-      } finally {
-        this.plexBusy[slot] = false;
-      }
-    },
-    plexStatusText(slot) {
-      const link = this.plexLinks[slot];
-      switch (link.state) {
-        case 'connected': {
-          const when = Date.parse(link.connected_at || '');
-          const date = Number.isNaN(when) ? '' : new Date(when).toLocaleDateString(I18N.locale, {day: 'numeric', month: 'long', year: 'numeric'});
-          return link.account ? t('plexConnectedAs', {date, account: link.account, server: link.server_name})
-            : t('plexConnected', {date, server: link.server_name});
-        }
-        case 'pending': return t('plexWaiting');
-        case 'choose': return link.account ? t('plexChooseAs', {account: link.account}) : t('plexChoose');
-        default: return null;
-      }
-    },
     // The library source's status line, when Connect Plex has more to say
     // than the plain state: connected (while the server answers), waiting,
     // or asking which server. Else null.
@@ -8548,12 +8551,6 @@ function app() {
     mirrorLinkText() {
       if (this.plexLinks.mirror.state === 'connected' && this.adminConfig.mirror_plex_state !== 'paired') return null;
       return this.plexStatusText('mirror');
-    },
-    plexExpiresText(slot) {
-      const when = Date.parse(this.plexLinks[slot].expires || '');
-      if (Number.isNaN(when)) return '';
-      const time = new Date(when).toLocaleTimeString(I18N.locale, {hour: '2-digit', minute: '2-digit'});
-      return t('plexExpires', {time, n: Math.max(0, Math.ceil((when - this.plexNow) / 60000))});
     },
     // "Paste a Plex token instead": open when a pasted token is in use, or
     // its field failed to save.
@@ -8606,11 +8603,13 @@ function app() {
           }
           throw e;
         }
-        this.adminConfig = this.takePlexLink(saved);
+        this.adminConfig = this.takeAcoustidLink(this.takePlexLink(saved));
         this.adminConfigSnapshot = JSON.stringify(this.adminConfig);
         this.adminConfigSaved = true;
         setTimeout(() => this.adminConfigSaved = false, 3000);
         this.loadProviderStatus();
+        // A setting can be what a notice asks for (a pasted key).
+        this.loadNotifications();
         // #509 item 3: the saved *_state lines take back over from here —
         // a live-check result for what's now actually persisted would be
         // redundant with them, and one for anything since abandoned
@@ -8872,12 +8871,14 @@ function app() {
           ? {title: t('notifSourcePending'), detail: t('notifSourcePendingDetail', {provider: this.sourceProviderName(p.provider)})}
           : {title: t('notifSourceDown'), detail: t('notifSourceDownDetail', {provider: this.sourceProviderName(p.provider)})};
         case 'target_disconnected': return {title: t('notifTargetDown', {service: this.targetServiceName(p.service)}), detail: t('notifTargetDownDetail')};
-        case 'acoustid_key_refused': return {title: t('notifAcoustid'), detail: t('notifAcoustidDetail')};
+        case 'acoustid_key_refused': return {title: t(ACOUSTID_TITLES[p.which === 'app' ? 'app' : p.code === 21 ? 'none' : p.which === 'user' ? 'user' : 'any']),
+          detail: t(p.code === 21 && p.which !== 'app' ? 'notifAcoustidNoUserDetail' : 'notifAcoustidDetail')};
+        case 'acoustid_link_ended': return {title: t('notifAcoustidEnded'), detail: t('notifAcoustidEndedDetail')};
         case 'job_failed': return {title: t('notifJobFailed'), detail: p.error ? p.job_type + ': ' + p.error : p.job_type};
         case 'job_stuck': return {title: t('notifJobStuck'), detail: t('notifJobStuckDetail', {job: p.job_type, n: this.minutesSince(n.since)})};
-        case 'write_lock_held': return {title: t('notifWriteLock', {n: p.seconds}), detail: t('notifWriteLockDetail', {holder: p.holder})};
         case 'spotify_mirrors_stopped': return {title: t('notifSpotifyMirrorsStopped', {n: p.count}), detail: t('notifSpotifyMirrorsStoppedDetail')};
         case 'spotify_links_removed': return {title: t('notifSpotifyLinksRemoved', {n: p.count}), detail: t('notifSpotifyLinksRemovedDetail')};
+        case 'playlists_shared_by_default': return {title: t('notifSharedByDefault', {n: p.count}), detail: t('notifSharedByDefaultDetail')};
         case 'no_break_glass': return {title: t('notifBreakGlass'), detail: t('notifBreakGlassDetail')};
         default: return {title: n.kind, detail: ''};
       }
@@ -8888,6 +8889,111 @@ function app() {
     targetServiceName(service) {
       return ({subsonic: 'Subsonic', jellyfin: 'Jellyfin', emby: 'Emby', lidarr: 'Lidarr',
                music_assistant: 'Music Assistant'})[service] || service;
+    },
+    // The configuration without acoustid_link, which goes to acoustidLink.
+    takeAcoustidLink(config) {
+      const {acoustid_link: link, ...rest} = config || {};
+      this.setAcoustidLink(link);
+      return rest;
+    },
+    setAcoustidLink(link) {
+      this.acoustidLink = link && link.state ? link : {state: 'none', own_app_key: false};
+      this.acoustidNow = Date.now();
+      clearTimeout(this.acoustidPollTimer);
+      this.acoustidPollTimer = null;
+      // While a link waits for approval, the page asks again every few
+      // seconds, as long as the Administration tab is in view.
+      if (this.acoustidLink.state === 'pending') {
+        this.acoustidPollTimer = setTimeout(() => {
+          if (this.tab === 'admin' && document.visibilityState === 'visible') this.checkAcoustidLink();
+          else this.setAcoustidLink(this.acoustidLink);
+        }, 5000);
+      }
+    },
+    async checkAcoustidLink() {
+      const before = this.acoustidLink.state;
+      try {
+        this.setAcoustidLink(await api('/api/admin/acoustid/link'));
+      } catch {
+        // Not shown: the next tick asks again.
+        this.setAcoustidLink(this.acoustidLink);
+      }
+      if (this.acoustidLink.state !== before) this.loadNotifications();
+    },
+    async connectAcoustid() {
+      this.acoustidError = '';
+      // Opened during the click: a tab opened once the server has answered
+      // would be blocked as a pop-up. Without it, the code and the link in
+      // the waiting panel still work.
+      const tab = window.open('', '_blank');
+      if (tab) tab.opener = null;
+      this.acoustidBusy = true;
+      try {
+        this.setAcoustidLink(await api('/api/admin/acoustid/connect', {method: 'POST'}));
+        if (tab && this.acoustidLink.url) tab.location.href = this.acoustidLink.url;
+        else if (tab) tab.close();
+        this.loadNotifications();
+      } catch (e) {
+        if (tab) tab.close();
+        this.acoustidError = apiErrorDetail(e);
+      } finally {
+        this.acoustidBusy = false;
+      }
+    },
+    async disconnectAcoustid() {
+      this.acoustidError = '';
+      this.acoustidBusy = true;
+      try {
+        this.setAcoustidLink(await api('/api/admin/acoustid/disconnect', {method: 'POST'}));
+        this.loadNotifications();
+      } catch (e) {
+        this.acoustidError = apiErrorDetail(e);
+      } finally {
+        this.acoustidBusy = false;
+      }
+    },
+    // What the section shows: connected, pending, pasted; "legacy" for an
+    // install with its own application key and no user key (lookups go on
+    // until AcoustID refuses them); else "off".
+    acoustidView() {
+      const state = this.acoustidLink.state;
+      if (['connected', 'pending', 'pasted'].includes(state)) return state;
+      return this.acoustidLink.own_app_key ? 'legacy' : 'off';
+    },
+    // The refusal AcoustID last gave: 'app', 'user' (the user key in use), or
+    // 'none' (error 21: no user key at all).
+    acoustidRefused(which) {
+      const refused = this.acoustidLink.refused;
+      if (!refused) return false;
+      if (which === 'none') return refused.key === 'user' && refused.code === 21;
+      if (which === 'user') return refused.key === 'user' && refused.code !== 21;
+      return refused.key === which;
+    },
+    acoustidStatusText() {
+      const link = this.acoustidLink;
+      switch (this.acoustidView()) {
+        case 'connected': {
+          const when = Date.parse(link.connected_at || '');
+          const date = Number.isNaN(when) ? '' : new Date(when).toLocaleDateString(I18N.locale, {day: 'numeric', month: 'long', year: 'numeric'});
+          return t(link.own_app_key ? 'acoustidConnectedOwn' : 'acoustidConnectedShipped', {date});
+        }
+        case 'pending': return t('acoustidWaiting');
+        case 'pasted': return t('acoustidPasted');
+        case 'legacy': return t('acoustidLegacy');
+        default: return t('acoustidNotConnected');
+      }
+    },
+    acoustidExpiresText() {
+      const when = Date.parse(this.acoustidLink.expires || '');
+      if (Number.isNaN(when)) return '';
+      const time = new Date(when).toLocaleTimeString(I18N.locale, {hour: '2-digit', minute: '2-digit'});
+      return t('acoustidExpires', {time, n: Math.max(0, Math.ceil((when - this.acoustidNow) / 60000))});
+    },
+    // The keys behind "Paste a key instead…": open when one is in use, is
+    // refused, or failed to save.
+    acoustidAdvancedOpen() {
+      return ['pasted', 'legacy'].includes(this.acoustidView()) || this.acoustidRefused('app')
+        || ['acoustid_api_key', 'acoustid_user_key'].includes(this.configErrorField);
     },
     minutesSince(when) {
       // The server's times are UTC, as SQLite's datetime('now') writes them.
@@ -8902,6 +9008,7 @@ function app() {
       this.goToTab(target.tab);
       if (target.sub) this.setSubTab(target.tab, target.sub);
       if (target.tab === 'status' && target.sub === 'jobs') await this.loadJobs();
+      if (n.kind === 'playlists_shared_by_default') await this.openSharedReview();
       if (n.kind === 'device_review') {
         const device = this.devices.find((d) => 'device-' + d.id === target.field);
         if (device && this.unknownReviewFor !== device.id) this.toggleUnknownReview(device);
@@ -8914,6 +9021,7 @@ function app() {
       if (!el) return;
       const tabs = {cfg: 'config', mirror: 'mirrors', users: 'users', profile: 'profile'};
       for (let node = el; node; node = node.parentElement) {
+        if (node.tagName === 'DETAILS') node.open = true;
         const m = /^(cfg|mirror|users|profile)-section-(.+)$/.exec(node.id || '');
         if (m && SECTION_TABS[tabs[m[1]]] && !this.sectionOpen(tabs[m[1]], m[2])) this.toggleSection(tabs[m[1]], m[2]);
       }
@@ -9423,6 +9531,8 @@ function app() {
       if (target && !this.mirrorShown(target)) this.mirrorAdding = target;
       const source = el.closest('[data-source-card]')?.dataset.sourceCard;
       if (source && !this.sourceShown(source)) this.sourceAdding = source;
+      const details = el.closest('details');
+      if (details) details.open = true;
       let tries = 10;
       const focusWhenShown = () => {
         el.focus();
@@ -9792,7 +9902,10 @@ function app() {
         }
         if (c.lidarr_url && c.lidarr_state !== 'paired') err(t('cfgWarnLidarrDown'));
         else if (this.lidarrSetupIncomplete()) warn(t('cfgWarnLidarrIncomplete'));
-        if (c.acoustid_api_key && !c.acoustid_user_key) warn(t('cfgWarnAcoustidUserKey'));
+        const refused = this.acoustidLink.refused;
+        if (refused) err(t(ACOUSTID_TITLES[refused.key === 'app' ? 'app' : refused.code === 21 ? 'none' : 'user']));
+        if (this.acoustidLink.state === 'ended') err(t('notifAcoustidEnded'));
+        if (this.acoustidView() === 'legacy' && !refused) warn(t('cfgWarnAcoustidUserKey'));
       } else if (id === 'security') {
         if (c.auth_mode === 'oidc' && !c.break_glass_set) err(t('cfgWarnBreakGlass'));
       }
@@ -9859,7 +9972,8 @@ function app() {
         const set = [c.extra_playlist_folder || c.itunes_library_path, c.music_assistant_url, c.tidal_client_id, c.experimental_spotify_enabled];
         parts.push(t('cfgSumSources', {n: set.filter(Boolean).length, total: set.length}));
       } else if (id === 'playlists') {
-        parts.push(c.acoustid_api_key ? t('cfgSumAcoustidOn') : t('cfgSumAcoustidOff'));
+        parts.push(t({connected: 'cfgSumAcoustidConnected', pending: 'cfgSumAcoustidWaiting', pasted: 'cfgSumAcoustidOn',
+                      legacy: 'cfgSumAcoustidNoUserKey', off: 'cfgSumAcoustidOff'}[this.acoustidView()]));
         const targets = [c.mirror_folder, c.mirror_subsonic_url, c.mirror_jellyfin_url, c.mirror_emby_url,
           c.music_assistant_url && c.music_assistant_token, c.mirror_plex_url].filter(Boolean).length;
         parts.push(targets ? t('cfgSumMirrorTargets', {n: targets}) : t('cfgSumMirrorNone'));
@@ -10058,6 +10172,7 @@ function app() {
       try {
         this.artists = await api('/api/library/artists', {cache: 'no-store'});
       } catch (e) {
+        this.artistsLoaded = true;
         showApiError(e);
         return;
       }
@@ -10074,6 +10189,7 @@ function app() {
           this.pollScan();
         }
       } catch { /* ignore: the "nothing found" state is the safe default */ }
+      this.artistsLoaded = true;
     },
     async loadLibraryStats() {
       // Best-effort, decorative — a failure here shouldn't affect anything
@@ -10343,6 +10459,7 @@ function app() {
       return (a.albums || []).filter((_, i) => f.albums[i].includes(q));
     },
     async loadAlbumsFor(artist) {
+      this.foundAlbums = [];
       this.selectedArtist = artist;
       this.libraryView = 'albums';
       this.selectedAlbums = [];
@@ -10370,6 +10487,12 @@ function app() {
       api('/api/library/similar-artists?artist=' + encodeURIComponent(artist))
         .then(r => {
           if (this.selectedArtist !== artist) return;
+          // This arrives late and above the albums, so it can push the album
+          // just brought into view out of it: bring it back, unless the
+          // person has scrolled away from it meanwhile.
+          const found = this.foundAlbumShown();
+          const box = found && found.getBoundingClientRect();
+          if (box && (!this.foundAlbumScrolled || (box.top >= 0 && box.bottom <= window.innerHeight))) this.scrollToFoundAlbum();
           this.similarArtists = r.artists || [];
           this.similarSource = r.source || '';
           this.similarReason = r.reason || '';
@@ -10377,10 +10500,33 @@ function app() {
         })
         .catch(() => {});
     },
-    async selectArtist(artist) {
-      await this.loadAlbumsFor(artist);
+    // [found]: the album titles the search found this artist by. They are
+    // marked among the artist's albums, and the first one is brought into view.
+    async selectArtist(artist, found = []) {
+      // In the URL at once: pushed after a slow answer, it could name this
+      // artist on a page opened since.
       const s = {tab: 'library', selectedArtist: artist, libraryView: 'albums'};
       history.pushState(s, '', this.hashForState(s));
+      await this.loadAlbumsFor(artist);
+      if (!found.length || this.selectedArtist !== artist) return;
+      this.foundAlbums = found;
+      this.foundAlbumScrolled = false;
+      this.scrollToFoundAlbum();
+    },
+    // Two frames on: a hidden line of the page is only revealed in the next
+    // one, and would move the album after the scroll.
+    scrollToFoundAlbum() {
+      this.$nextTick(() => requestAnimationFrame(() => requestAnimationFrame(() => {
+        const first = this.foundAlbumShown();
+        if (!first) return;
+        first.scrollIntoView({block: 'center'});
+        this.foundAlbumScrolled = true;
+      })));
+    },
+    // The first marked album. The list and the covers are both in the page;
+    // one is hidden.
+    foundAlbumShown() {
+      return [...document.querySelectorAll('[data-album-found]')].find((el) => el.offsetParent !== null);
     },
     async loadProviderStatus() {
       try {
@@ -10559,14 +10705,13 @@ function app() {
     },
     // "2 albums · appears on 1": an artist known only from others' albums
     // shows just the second part.
-    // The Library header's counts: artists (as the column lists them, search
-    // included), and the whole library's albums and tracks. Every track has
-    // one album artist, so the artists' own counts add up to the library's.
+    // The Library header's counts, always the whole library's, whatever is
+    // typed in the search. Every track has one album artist, so the artists'
+    // own counts add up to the library's.
     libraryCountsText() {
-      const shown = this.filteredArtists();
       const albums = this.artists.reduce((n, a) => n + (a.album_count || 0), 0);
       const tracks = this.artists.reduce((n, a) => n + (a.track_count || 0), 0);
-      const parts = [t('artistCount', {n: shown.length})];
+      const parts = [t('artistCount', {n: this.artists.length})];
       if (albums) parts.push(t('albumCount', {n: albums}));
       if (tracks) parts.push(t('trackCount', {n: tracks}));
       return parts.join(' · ');
@@ -10782,10 +10927,40 @@ function app() {
     playSend(target) {
       return (this.profile.play_sends || {})[target] || {on: false, ready: false, error: null};
     },
-    // Why a switch is greyed out, or what its last send met.
+    // Whether the phones send to this service themselves (play_direct.py):
+    // ListenBrainz, a Maloja at an https address, and Last.fm once the
+    // administrator allows it, with the switch on.
+    phonesSendTo(target) {
+      const p = this.profile;
+      if (!p.phones_send_plays) return false;
+      if (target === 'listenbrainz') return true;
+      if (target === 'lastfm') return !!p.lastfm_phones;
+      return target === 'maloja' && /^https:\/\//i.test(p.maloja_url || '');
+    },
+    // Whether the Last.fm API account phones would get is there: saved, or
+    // both fields typed in this save.
+    lastfmAppSet() {
+      const c = this.adminConfig;
+      return !!(c.lastfm_app_api_key || '').trim() && (c.lastfm_app_secret_set || !!(c.lastfm_app_secret || '').trim());
+    },
+    phoneCopyLine(phone) {
+      const names = {listenbrainz: 'ListenBrainz', maloja: 'Maloja', lastfm: 'Last.fm'};
+      return t('phoneCopyLine', {name: phone.name, services: phone.services.map(s => names[s] || s).join(', '),
+                                 when: this.shortTime(phone.copied_at)});
+    },
+    // Why a switch is greyed out, what its last send met, or, with the
+    // phones sending themselves, which way its plays go.
     playSendHint(target) {
       const p = this.profile;
       const send = this.playSend(target);
+      if (send.ready && send.on && p.phones_send_plays) {
+        const direct = this.phonesSendTo(target);
+        if (!p.device_plays_enabled) return direct ? t('playSendPhonesOnly') : t('playSendServerOnlyKeepOff');
+        if (!send.error && !send.rejected) {
+          if (direct) return t('playSendFromPhones');
+          if (target === 'maloja') return t('playSendMalojaNoHttps');
+        }
+      }
       if (!send.ready) {
         if (target === 'maloja') {
           if (!p.maloja_url) return t('playSendMalojaUrl');
@@ -10817,6 +10992,19 @@ function app() {
       } catch (e) {
         showApiError(e);
         box.checked = this.playSend(target).on;
+      }
+    },
+    async setPhonesSendPlays(box) {
+      this.devicePlaysBusy = true;
+      try {
+        const profile = await api('/api/profile/phones-send-plays', {method: 'PUT', json: {enabled: box.checked}});
+        this.profile.phones_send_plays = profile.phones_send_plays;
+        this.profile.phones_holding_keys = profile.phones_holding_keys;
+      } catch (e) {
+        showApiError(e);
+        box.checked = !!this.profile.phones_send_plays; // nothing was saved
+      } finally {
+        this.devicePlaysBusy = false;
       }
     },
     async setDevicePlays(box) {
@@ -11039,7 +11227,7 @@ function app() {
         invalid = e.status === 400;
         // A history source that didn't answer, or has more plays than Trobar
         // reads: said in the count line, not a toast.
-        unavailable = e.status === 503 && this.ruleDialog.kind === 'history' && ruleUnavailable(e);
+        unavailable = this.ruleDialog.kind === 'history' && ruleUnavailable(e);
         if (!invalid && !unavailable) showApiError(e);
       }
       if (seq !== this.ruleCountSeq) return;
@@ -11088,8 +11276,10 @@ function app() {
       } catch (e) {
         if (!(e instanceof ApiError)) throw e;
         if (e.status === 400) d.invalid = true;
-        else if (e.status === 503 && d.kind === 'history') d.unavailable = ruleUnavailable(e);
-        else showApiError(e);
+        else {
+          if (d.kind === 'history') d.unavailable = ruleUnavailable(e);
+          if (!d.unavailable) showApiError(e);
+        }
         return;
       } finally {
         d.busy = false;
@@ -11167,14 +11357,27 @@ function app() {
     },
     async openPlaylistPage(p) {
       this.actionsMenuFor = null;
-      this.playlistPage = p.id;
+      const s = {tab: 'playlists', selectedArtist: null, libraryView: 'artists', playlistPage: p.id};
+      history.pushState(s, '', this.hashForState(s));
+      window.scrollTo(0, 0);
+      await this.showPlaylistPage(p.id);
+    },
+    // The page itself, for a click as for a refresh, a link or Back.
+    async showPlaylistPage(id) {
+      this.playlistPage = id;
       this.playlistPageTracks = null;
       this.playlistPageDevices = null;
-      window.scrollTo(0, 0);
-      await Promise.all([this.loadPlaylistPageTracks(p.id), this.loadPlaylistPageDevices(p.id)]);
+      await Promise.all([this.loadPlaylistPageTracks(id), this.loadPlaylistPageDevices(id)]);
     },
     closePlaylistPage() {
       this.playlistPage = null;
+      const s = {tab: 'playlists', selectedArtist: null, libraryView: 'artists'};
+      history.pushState(s, '', this.hashForState(s));
+    },
+    // A link to a playlist since deleted, or not visible to this person,
+    // opens the list, which needs no error on top.
+    playlistPageError(e) {
+      if (!(e instanceof ApiError && e.status === 404 && !this.playlistPageOf())) showApiError(e);
     },
     async loadPlaylistPageTracks(id) {
       try {
@@ -11182,7 +11385,7 @@ function app() {
         if (this.playlistPage === id) this.playlistPageTracks = r.tracks;
       } catch (e) {
         if (this.playlistPage === id) this.playlistPageTracks = [];
-        showApiError(e);
+        this.playlistPageError(e);
       }
     },
     async loadPlaylistPageDevices(id) {
@@ -11191,13 +11394,14 @@ function app() {
         if (this.playlistPage === id) this.playlistPageDevices = r;
       } catch (e) {
         if (this.playlistPage === id) this.playlistPageDevices = [];
-        showApiError(e);
+        this.playlistPageError(e);
       }
     },
     // The source line: where it comes from, its owner when it isn't the
     // viewer, and for a playlist another service keeps, that it's read-only here.
     playlistPageSource(p) {
-      const source = this.playlistSourceLabel(p.source_provider);
+      const source = p.source_provider === 'device' && p.source_device_name
+        ? t('fromDevice', {name: p.source_device_name}) : this.playlistSourceLabel(p.source_provider);
       const parts = [source];
       if (p.owner_username && !p.is_own) parts.push(t('playlistPageOwner', {name: p.owner_username}));
       if (!['trobar', 'rule', 'upload', 'device'].includes(p.source_provider)) parts.push(t('playlistPageReadOnly', {source}));
@@ -11349,6 +11553,111 @@ function app() {
         showApiError(e);
       }
     },
+    ownSharedCount() {
+      return this.playlists.filter((p) => p.is_own && p.shared).length;
+    },
+    async openSharedReview() {
+      let rows;
+      try {
+        rows = await api('/api/provider/playlists/shared');
+      } catch (e) {
+        showApiError(e);
+        return;
+      }
+      this.sharedReview = {open: true, rows: rows.map((r) => ({...r, shared: true})), busy: false};
+    },
+    sharedReviewLeft() {
+      return this.sharedReview.rows.filter((r) => r.shared);
+    },
+    // What making the rest private would take off other people's devices.
+    sharedReviewWarning() {
+      const on = this.sharedReviewLeft().filter((r) => r.on_devices_of.length);
+      if (!on.length) return '';
+      const names = [...new Set(on.flatMap((r) => r.on_devices_of))];
+      return t(names.length > 1 ? 'sharedReviewWarnSeveral' : 'sharedReviewWarn', {n: on.length, names: this.listNames(names)});
+    },
+    async toggleReviewedShare(row) {
+      if (this.sharedReview.busy) return;
+      this.sharedReview.busy = true;
+      try {
+        await api('/api/provider/playlists/' + row.id, {method: 'PATCH', json: {shared: !row.shared}});
+        row.shared = !row.shared;
+        // Whoever had it lost it when it turned private; sharing it again
+        // doesn't put it back on their device.
+        row.on_devices_of = [];
+      } catch (e) {
+        showApiError(e);
+      } finally {
+        this.sharedReview.busy = false;
+      }
+      await Promise.all([this.loadPlaylists(), this.loadNotifications()]);
+    },
+    // Ends the notice for good, also when it isn't showing yet (it waits for
+    // a second account).
+    async keepShared() {
+      this.sharedReview.open = false;
+      await this.dismissNotification({key: 'playlists:shared_by_default', instance: '1'});
+    },
+    async makeAllPrivate() {
+      if (this.sharedReview.busy) return;
+      this.sharedReview.busy = true;
+      try {
+        await api('/api/provider/playlists/shared/private', {method: 'POST', json: {ids: this.sharedReviewLeft().map((r) => r.id)}});
+        this.sharedReview.open = false;
+      } catch (e) {
+        showApiError(e);
+      } finally {
+        this.sharedReview.busy = false;
+      }
+      await Promise.all([this.loadPlaylists(), this.loadNotifications()]);
+    },
+    async openOwnerDialog(p) {
+      let r;
+      try {
+        r = await api('/api/provider/playlists/' + p.id + '/owner', {cache: 'no-store'});
+      } catch (e) {
+        showApiError(e);
+        return;
+      }
+      const now = r.owner_user_id || 0;
+      this.ownerDialog = {open: true, id: p.id, title: p.title, source: p.source_provider, sourceOwner: r.source_owner || '',
+                          was: now, choice: now, devices: r.devices, busy: false,
+                          options: [{id: 0, name: t('ownerEveryone')}, ...r.users.map((u) => ({id: u.id, name: u.username}))]};
+    },
+    ownerDialogIntro() {
+      const d = this.ownerDialog;
+      if (d.source === 'filesystem') return t('ownerFromFiles');
+      const source = this.playlistSourceLabel(d.source);
+      return d.sourceOwner ? t('ownerFromOther', {source, owner: d.sourceOwner}) : t('ownerFromConnection', {source});
+    },
+    // The devices it would leave: those that have it by neither the chosen
+    // member's own selection nor an admin's.
+    ownerDialogWarning() {
+      const d = this.ownerDialog;
+      if (!d.choice || d.choice === d.was) return '';
+      const kept = new Set(d.devices.filter((x) => x.selected_by === d.choice).map((x) => x.device_id));
+      const lost = d.devices.filter((x) => !kept.has(x.device_id));
+      const n = new Set(lost.map((x) => x.device_id)).size;
+      return n ? t('ownerWarn', {n, names: this.listNames([...new Set(lost.map((x) => x.username))])}) : '';
+    },
+    async saveOwner() {
+      const d = this.ownerDialog;
+      if (d.busy) return;
+      if (d.choice === d.was) {
+        d.open = false;
+        return;
+      }
+      d.busy = true;
+      try {
+        await api('/api/provider/playlists/' + d.id + '/owner', {method: 'PUT', json: {owner_user_id: d.choice || null}});
+        d.open = false;
+      } catch (e) {
+        showApiError(e);
+      } finally {
+        d.busy = false;
+      }
+      await this.loadPlaylists();
+    },
     async togglePlaylistShared(p) {
       await api('/api/provider/playlists/' + p.id, {method: 'PATCH', json: {shared: !p.shared}}).catch(showApiError);
       await this.loadPlaylists();
@@ -11495,6 +11804,7 @@ function app() {
       try {
         fresh = await api('/api/devices');
       } catch (e) {
+        this.devicesLoaded = true;
         showApiError(e);
         return;
       }
@@ -11519,6 +11829,7 @@ function app() {
       }
       this._devicesPolled = true;
       this.devices = fresh;
+      this.devicesLoaded = true;
     },
     async loadDevicesAndUsage() {
       await this.loadDevices();
@@ -11585,14 +11896,22 @@ function app() {
       // reason Trobar's own overrun does — a breakdown with negative
       // headroom draws nothing useful.
       if (!u || !u.max_size_bytes || u.over_limit || u.folder_over_limit) return null;
-      const autofitBytes = (d.autofit && d.autofit.enabled) ? d.autofit.bytes : 0;
-      const manualBytes = Math.max(0, u.used_bytes - autofitBytes);
+      // Both shares without the selected tracks that are the person's own
+      // files: those are in the grey slice.
+      const autofitBytes = (d.autofit && d.autofit.enabled) ? d.autofit.bytes - (u.autofit_own_bytes || 0) : 0;
+      const trobars = u.on_device_bytes == null ? u.used_bytes : u.on_device_bytes + u.waiting_bytes;
+      const manualBytes = Math.max(0, trobars - autofitBytes);
       // null means this device has never measured its folder, which is not
       // the same claim as an empty one — drawn as no slice, and said in
       // words below rather than shown as a zero-width nothing.
-      const foreignBytes = u.reported_foreign_bytes || 0;
+      const foreignBytes = this.notTrobarsBytes(u);
       return {manualBytes, autofitBytes, foreignBytes, maxBytes: u.max_size_bytes,
               foreignKnown: u.reported_foreign_bytes != null};
+    },
+    // The music in the device's folder Trobar didn't put there: what the
+    // device reports, and the person's own copies of library tracks.
+    notTrobarsBytes(u) {
+      return (u.reported_foreign_bytes || 0) + (u.own_file_bytes || 0);
     },
     storageBreakdownLabel(d) {
       const b = this.storageBreakdown(d);
@@ -11617,10 +11936,14 @@ function app() {
     usageSummary(deviceId) {
       const u = this.usage[deviceId];
       if (!u) return '';
+      // What is there now; what is still to be sent is said apart, or the
+      // device would seem to hold more than its storage says.
+      const used = this.formatGB(u.on_device_bytes ?? u.used_bytes);
       const base = u.max_size_bytes
-        ? t('usageWithLimit', {used: this.formatGB(u.used_bytes), max: this.formatGB(u.max_size_bytes)})
-        : t('usageNoLimit', {used: this.formatGB(u.used_bytes)});
-      return base + (u.over_limit ? t('overLimitSuffix') : '');
+        ? t('usageWithLimit', {used, max: this.formatGB(u.max_size_bytes)})
+        : t('usageNoLimit', {used});
+      return base + (u.waiting_bytes > 0 ? ' · ' + t('usageWaiting', {size: this.syncSize(u.waiting_bytes)}) : '')
+        + (u.over_limit ? t('overLimitSuffix') : '');
     },
     // #322: absolute timestamps were rendered raw. Every stored time comes from
     // SQLite datetime('now'), which is ALWAYS UTC and carries no timezone marker
@@ -11693,9 +12016,17 @@ function app() {
     syncStatusText(d) {
       const s = d.sync_status;
       if (!s) return '';
-      if (s.pending_count > 0) return t('syncStatusSyncing', {n: s.pending_count});
-      if (!s.last_synced_at) return t('syncStatusNeverSynced');
-      return t('syncStatusSynced', {time: this.relativeTime(s.last_synced_at)});
+      // Tracks can wait for days for a device that is off: only one the
+      // server has just heard from is syncing.
+      if (d.syncing) return t('syncStatusSyncing', {n: s.pending_count});
+      const last = s.last_synced_at ? t('syncStatusSynced', {time: this.relativeTime(s.last_synced_at)}) : t('syncStatusNeverSynced');
+      return last + (s.pending_count > 0 ? ' · ' + t('statusMineWaiting', {n: s.pending_count}) : '');
+    },
+    // Files on the device the library doesn't have. A single one is named.
+    unknownTracksText(d) {
+      return d.unknown_track_path
+        ? t('unknownTrackNamed', {file: d.unknown_track_path.split('/').pop()})
+        : t('unknownTracksNote', {count: d.unknown_track_count});
     },
     pushToast(text) {
       // The 20 s devices poll reports the same failure every time.
@@ -11839,7 +12170,7 @@ function app() {
       return {roon: 'Roon', subsonic: 'Subsonic', jellyfin: 'Jellyfin', emby: 'Emby', plex: 'Plex',
         lms: 'Lyrion Music Server', filesystem: 'Filesystem', tidal: 'Tidal', spotify: 'Spotify',
         spotify_public: 'Spotify', tidal_public: 'Tidal', ytmusic: 'YouTube Music', music_assistant: 'Music Assistant',
-        trobar: t('playlistSourceTrobar'), upload: t('playlistSourceUpload'),
+        trobar: t('playlistSourceTrobar'), device: t('playlistSourceDevice'), upload: t('playlistSourceUpload'),
         rule: t('playlistSourceRule')}[provider] || provider || t('unknownProvider');
     },
     // The Gaps sub-tab. One group per album, or one for every track with
@@ -11894,7 +12225,7 @@ function app() {
       if (l.status === 'requested') return t('gapsRequested', {when: this.localTime(l.at)});
       if (l.status === 'failed' && l.error === 'no_artist_match') return t('gapsNoSuchArtist');
       return (l.status === 'partial' ? t('lidarrRequestErrorPartial') : t('lidarrRequestErrorFailed'))
-        + ' ' + (l.error || '');
+        + ' ' + this.lidarrReasonText(l.error);
     },
     async excludeTickedGaps(excluded) {
       const ids = excluded ? this.gapsTickedOpenIds() : this.gapsTickedExcludedIds();
@@ -12047,14 +12378,17 @@ function app() {
         if (!(e instanceof ApiError)) throw e;
       }
     },
-    // The same min(share, limit - foreign) - manual bound refresh_autofit
+    // The same min(share, limit - foreign - own) - manual bound refresh_autofit
     // applies server-side. Kept in one helper so the slider preview and the
     // breakdown below cannot drift apart from each other or from the real
     // fill — three copies of this arithmetic is how a preview starts
     // promising space the sync will not use.
     autofitBudgetBytes(basis, device) {
       const share = Math.floor(basis.max_size_bytes * this.autofitPercentFor(device) / 100);
-      const leftInFolder = basis.max_size_bytes - (basis.foreign_bytes || 0);
+      // The person's own files that no manual selection covers: those one
+      // covers are in manual_bytes.
+      const ownBytes = (basis.own_bytes || 0) - (basis.manual_own_bytes || 0);
+      const leftInFolder = basis.max_size_bytes - (basis.foreign_bytes || 0) - ownBytes;
       return Math.max(0, Math.min(share, leftInFolder) - basis.manual_bytes);
     },
     autofitPreviewSummary(device) {
@@ -12073,10 +12407,10 @@ function app() {
       const basis = this.autofitFillBasis[device.id];
       if (!basis || !basis.max_size_bytes) return null;
       const autofitBytes = this.autofitBudgetBytes(basis, device);
+      // The person's own files are in the grey share, as in storageBreakdown().
       return {
-        manualBytes: basis.manual_bytes, autofitBytes, maxBytes: basis.max_size_bytes,
-        foreignBytes: basis.foreign_bytes || 0,
-        foreignKnown: !!basis.foreign_bytes_known,
+        manualBytes: basis.manual_bytes - (basis.manual_own_bytes || 0), autofitBytes, maxBytes: basis.max_size_bytes,
+        foreignBytes: (basis.foreign_bytes || 0) + (basis.own_bytes || 0),
       };
     },
     autofitPreviewBreakdownLabel(device) {
@@ -12085,7 +12419,7 @@ function app() {
       const parts = [];
       // Listed first because it is the share the user did not choose, and
       // the one that explains a smaller-than-expected auto-fit figure.
-      if (b.foreignKnown && b.foreignBytes > 0) {
+      if (b.foreignBytes > 0) {
         parts.push(t('storageForeignShare', {gb: this.formatGB(b.foreignBytes)}));
       }
       parts.push(t('storageManualShare', {gb: this.formatGB(b.manualBytes)}));
@@ -12467,8 +12801,13 @@ function app() {
       } catch (e) {
         showApiError(e);
       }
+      this.selectionsLoaded = true;
       // What By device shows comes from the same selections: keep it current.
       for (const id of Object.keys(this.syncContents)) this.loadSyncContents(Number(id), true);
+    },
+    setSyncView(view) {
+      this.syncView = view;
+      try { localStorage.setItem(SYNC_VIEW_KEY, view); } catch { /* private mode: not remembered */ }
     },
     syncDevices() {
       return this.devices.filter(d => d.is_own || d.is_pinned);
@@ -12528,7 +12867,7 @@ function app() {
       const u = this.usage[d.id];
       if (!u) return '';
       let text = this.usageSummary(d.id);
-      if (u.reported_free_bytes != null) text += ' · ' + t('syncFreeOnCard', {gb: this.formatGB(u.reported_free_bytes)});
+      if (u.reported_free_bytes != null) text += ' · ' + t('syncFreeOnDevice', {gb: this.formatGB(u.reported_free_bytes)});
       return text;
     },
     syncDeviceSpacePct(d) {
@@ -13028,8 +13367,22 @@ function app() {
         failed: 'lidarrRequestErrorFailed',
       };
       const key = prefixKeys[playlist.lidarr_request_last_error_code];
-      if (!key) return detail || '';
-      return t(key) + (detail ? ' ' + detail : '');
+      if (!key) return this.lidarrReasonText(detail);
+      return t(key) + (detail ? ' ' + this.lidarrReasonText(detail) : '');
+    },
+    // Why an album wasn't requested, from lidarr_requests.py's reason code; a
+    // code from a newer server is shown as it is.
+    lidarrReasonText(code) {
+      const key = {
+        no_artist_match: 'gapsNoSuchArtist',
+        not_configured: 'lidarrReasonNotSetUp',
+        unreachable: 'lidarrReasonNoAnswer',
+        create_failed: 'lidarrReasonRefused',
+        candidate_missing_ids: 'lidarrReasonIncomplete',
+        create_response_missing_id: 'lidarrReasonIncomplete',
+        monitor_failed: 'lidarrReasonNotMonitored',
+      }[code];
+      return key ? t(key) : (code || '');
     },
     // Name reads A to Z by default; the others put the most, the newest and
     // the most available first.
@@ -13074,7 +13427,8 @@ function app() {
     // #303: `surface` is the cheap smart-default's key (e.g. 'suggestions',
     // 'library', 'basket') — optional, and only ever set by call sites that
     // have one well-defined surface to remember a destination for. Omitted,
-    // the picker opens with nothing pre-selected, exactly as before #303.
+    // the picker opens with nothing pre-selected, unless it offers a single
+    // device: then there is no choice to make.
     //
     // #501: the picker is now ALWAYS "adding/staging a new item" — the old
     // picker.type === 'basket' mode (opened from the basket panel's own
@@ -13119,9 +13473,10 @@ function app() {
       // pick and no send to protect, so skipping the filter for an empty
       // array costs nothing and closes the window.
       const live = new Set(this.devices.map((d) => Number(d.id)));
-      const preselected = (remembered && live.size)
-        ? remembered.filter((id) => live.has(Number(id)))
-        : (remembered ? [...remembered] : []);
+      const preselected = live.size === 1 ? [this.devices[0].id]
+        : (remembered && live.size)
+          ? remembered.filter((id) => live.has(Number(id)))
+          : (remembered ? [...remembered] : []);
       this.picker = {open: true, type, target, surface, deviceIds: preselected, projection: null};
       this.loadPickerProjection();
     },

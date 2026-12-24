@@ -38,6 +38,7 @@ def _make_conn() -> sqlite3.Connection:
     conn.executescript(db.SCHEMA)
     db._run_migrations(conn)
     db._migrate_device_own_files(conn)
+    db._migrate_device_own_coverage(conn)
     db._migrate_devices_player_profile(conn)
     db._migrate_tracks_disc_total(conn)
     db._migrate_devices_last_sync_completed_at(conn)
@@ -1120,6 +1121,177 @@ class DeviceManifestTests(unittest.TestCase):
 
 
 
+class UnselectedOwnFilesTests(unittest.TestCase):
+    """A file the person copied themselves, which a selection covered: once
+    none does, the device asks whether to keep it. Never for a file no
+    selection covered, nor on a device that keeps its content."""
+
+    TAGS = {"artist": "Aphelion", "album": "Event Horizon", "title": "Ascent", "duration": 241}
+    MINE = "Mine/ascent.flac"
+
+    def setUp(self):
+        self.conn = _make_conn()
+        self.user = _make_user(self.conn)
+        self.device, _ = sync_state.create_device(self.conn, self.user, "player")
+        self.t1 = _make_track(self.conn, "Aphelion", "Event Horizon", "Ascent", "Aphelion/EH/1.flac", track_no=1)
+        self.conn.execute("UPDATE tracks SET duration = 241 WHERE id = ?", (self.t1,))
+        self.conn.commit()
+
+    def select(self):
+        return sync_state.create_selection(self.conn, "artist", "Aphelion", self.user, [self.device])
+
+    def held(self):
+        return device_store.record_held_wanted(self.conn, self.device, [self.MINE], [{"path": self.MINE, **self.TAGS}])
+
+    def asked(self, device=None):
+        """The files the device asks about; none is ever in to_delete."""
+        changes = sync_state.get_changes(self.conn, device or self.device)
+        self.assertEqual(changes["to_delete"], [])
+        names = [t["relative_path"] for t in changes["unselected"]]
+        self.assertLessEqual(set(names), {t["relative_path"] for t in changes["downloaded"]})
+        return names
+
+    def unselected(self):
+        """The file matched, its selection made and dropped."""
+        sel = self.select()
+        self.assertEqual(self.held()["matched"], 1)
+        self.assertEqual(self.asked(), [])
+        sync_state.delete_selection(self.conn, sel)
+        self.assertEqual(self.asked(), [self.MINE])
+
+    def keep_content(self, on):
+        self.conn.execute("UPDATE devices SET source_of_truth = ? WHERE id = ?",
+                          ("device" if on else "server", self.device))
+        self.conn.commit()
+        sync_state.recompute_device_state(self.conn, self.device)
+
+    def test_selected_again_the_question_goes_and_comes_back_when_dropped_again(self):
+        self.unselected()
+        sel = self.select()
+        self.assertEqual(self.asked(), [])
+        self.assertEqual(_status(self.conn, self.device, self.t1), "downloaded")
+        sync_state.delete_selection(self.conn, sel)
+        self.assertEqual(self.asked(), [self.MINE])
+
+    def test_it_is_asked_until_answered(self):
+        self.unselected()
+        sync_state.recompute_device_state(self.conn, self.device)
+        self.assertEqual(self.asked(), [self.MINE])
+
+    def test_a_file_no_selection_covered_is_never_asked_about(self):
+        self.keep_content(True)
+        sync_state.record_device_manifest(self.conn, self.device, [self.MINE], [{"path": self.MINE, **self.TAGS}])
+        self.keep_content(False)
+        self.assertEqual(self.asked(), [])
+        self.assertIsNone(_status(self.conn, self.device, self.t1))
+
+    def test_a_queued_track_the_pairing_matches_counts_as_covered(self):
+        sel = self.select()
+        sync_state.record_device_manifest(self.conn, self.device, [self.MINE], [{"path": self.MINE, **self.TAGS}])
+        sync_state.delete_selection(self.conn, sel)
+        self.assertEqual(self.asked(), [self.MINE])
+
+    def test_a_device_that_keeps_its_content_asks_nothing_until_it_stops(self):
+        self.unselected()
+        self.keep_content(True)
+        self.assertEqual(self.asked(), [])
+        self.assertEqual(_status(self.conn, self.device, self.t1), "downloaded")
+        self.keep_content(False)
+        self.assertEqual(self.asked(), [self.MINE])
+
+    def test_keep_forgets_it_and_a_track_selected_again_meanwhile_is_left_alone(self):
+        self.unselected()
+        sel = self.select()
+        self.assertEqual(device_store.keep_unselected_tracks(self.conn, self.device, [self.t1]), 0)
+        self.assertEqual(_status(self.conn, self.device, self.t1), "downloaded")
+        sync_state.delete_selection(self.conn, sel)
+        self.assertEqual(device_store.keep_unselected_tracks(self.conn, self.device, [self.t1]), 1)
+        self.assertIsNone(_status(self.conn, self.device, self.t1))
+        self.assertEqual(device_store.keep_unselected_tracks(self.conn, self.device, []), 0)
+
+    def test_the_devices_delete_applies_only_while_it_is_asked(self):
+        self.unselected()
+        sel = self.select()
+        self.assertFalse(sync_state.ack(self.conn, self.device, self.t1, "removed"))
+        sync_state.delete_selection(self.conn, sel)
+        self.assertTrue(sync_state.ack(self.conn, self.device, self.t1, "removed"))
+        self.assertIsNone(_status(self.conn, self.device, self.t1))
+
+    def test_when_the_library_loses_the_track_too_it_is_forgotten(self):
+        self.unselected()
+        self.conn.execute("UPDATE tracks SET deleted_at = '2026-12-03' WHERE id = ?", (self.t1,))
+        self.conn.commit()
+        sync_state.recompute_device_state(self.conn, self.device)
+        self.assertEqual(self.asked(), [])
+        self.assertIsNone(_status(self.conn, self.device, self.t1))
+
+    def test_dropped_while_its_converted_copy_is_queued_it_is_asked_about_not_fetched(self):
+        sel = self.select()
+        self.held()
+        self.conn.execute("UPDATE devices SET transcode_format = 'mp3_320' WHERE id = ?", (self.device,))
+        self.conn.execute("UPDATE device_track_state SET status = 'pending'")
+        self.conn.commit()
+        sync_state.delete_selection(self.conn, sel)
+        self.assertEqual(self.asked(), [self.MINE])
+        self.assertEqual(sync_state.get_changes(self.conn, self.device)["to_download"], [])
+
+    def test_left_deleted_on_the_device_it_is_forgotten_when_dropped(self):
+        sel = self.select()
+        self.held()
+        sync_state.resolve_missing_tracks(self.conn, self.device, [], [self.t1])
+        sync_state.delete_selection(self.conn, sel)
+        self.assertEqual(self.asked(), [])
+        self.assertIsNone(_status(self.conn, self.device, self.t1))
+
+    def test_missing_from_the_device_it_is_forgotten_never_fetched(self):
+        both: tuple[tuple[list[int], list[int]], ...] = (([self.t1], []), ([], [self.t1]))
+        for lists in both:
+            with self.subTest(lists=lists):
+                self.unselected()
+                sync_state.resolve_missing_tracks(self.conn, self.device, *lists)
+                self.assertIsNone(_status(self.conn, self.device, self.t1))
+
+    def test_a_replacement_device_is_not_told_a_file_it_may_not_have_is_replaced(self):
+        for present in (True, False):
+            with self.subTest(present=present):
+                self.select()
+                self.held()
+                self.conn.execute("UPDATE devices SET transcode_format = 'mp3_320' WHERE id = ?", (self.device,))
+                device_store.requeue_downloaded(self.conn, self.device)
+                new, _ = sync_state.create_device(self.conn, self.user, "new card")
+                sync_state.transfer_device(self.conn, self.device, new, assume_present=present)
+                [item] = sync_state.get_changes(self.conn, new)["to_download"]
+                self.assertEqual(item.get("replaces"), self.MINE if present else None)
+                self.device, _ = sync_state.create_device(self.conn, self.user, "player")
+
+    def test_a_replacement_device_asks_only_when_it_holds_the_files(self):
+        for present in (True, False):
+            with self.subTest(present=present):
+                self.unselected()
+                new, _ = sync_state.create_device(self.conn, self.user, "new card")
+                sync_state.transfer_device(self.conn, self.device, new, assume_present=present)
+                self.assertEqual(self.asked(new), [self.MINE] if present else [])
+                self.device = new
+                self.conn.execute("DELETE FROM device_track_state")
+
+    def test_on_a_replacement_device_a_file_still_selected_is_matched_again(self):
+        self.select()
+        self.held()
+        new, _ = sync_state.create_device(self.conn, self.user, "new card")
+        sync_state.transfer_device(self.conn, self.device, new)
+        self.device = new
+        [item] = sync_state.get_changes(self.conn, new)["to_download"]
+        self.assertNotIn("replaces", item)  # not known to be on the new card
+        self.assertEqual(self.held()["matched"], 1)
+
+    def test_unticking_doesnt_count_it_as_deleted(self):
+        self.select()
+        self.held()
+        self.assertEqual(sync_state.removal_count(self.conn, self.user, "artist", "Aphelion", self.device), 0)
+        self.conn.execute("UPDATE device_track_state SET own_file = 0")
+        self.assertEqual(sync_state.removal_count(self.conn, self.user, "artist", "Aphelion", self.device), 1)
+
+
 class HeldWantedTests(unittest.TestCase):
     """Files a device holds that Trobar didn't put there, reported before it
     downloads: only a track it is about to download is matched."""
@@ -1157,10 +1329,11 @@ class HeldWantedTests(unittest.TestCase):
         self.assertEqual(self.delivered(self.t1), ("downloaded", "Mine/ascent.flac"))
         selection_store.delete_selection(self.conn, sel)
         sync_state.recompute_device_state(self.conn, self.device)
-        self.assertIsNone(self.delivered(self.t1))
-        to_delete = sync_state.get_changes(self.conn, self.device)["to_delete"]
-        self.assertNotIn("Mine/ascent.flac", [d["relative_path"] for d in to_delete])
-        self.assertNotIn(self.t1, [d["track_id"] for d in to_delete])
+        changes = sync_state.get_changes(self.conn, self.device)
+        self.assertNotIn("Mine/ascent.flac", [d["relative_path"] for d in changes["to_delete"]])
+        self.assertNotIn(self.t1, [d["track_id"] for d in changes["to_delete"]])
+        # The device asks about it instead.
+        self.assertEqual(changes["unselected"], [{"track_id": self.t1, "relative_path": "Mine/ascent.flac"}])
 
     def _switched_to_mp3(self):
         """t1 was delivered as FLAC, then the device switched to MP3: pending
@@ -1210,6 +1383,48 @@ class HeldWantedTests(unittest.TestCase):
         [item] = sync_state.get_changes(self.conn, self.device)["to_download"]
         self.assertNotIn("replaces", item)
 
+    def _delivered_here(self):
+        [item] = sync_state.get_changes(self.conn, self.device)["to_download"]
+        return item["delivered_here"]
+
+    def test_a_track_says_whether_trobar_put_it_at_that_path_before(self):
+        name = sync_state.get_changes(self.conn, self.device)["to_download"][0]["relative_path"]
+        self.assertIs(self._delivered_here(), False)  # never delivered
+        device_store.ack(self.conn, self.device, self.t1, "downloaded", 1000)
+        device_store.resolve_missing_tracks(self.conn, self.device, [self.t1], [])
+        self.assertIs(self._delivered_here(), True)
+        # A retag that changed only its case: the same file on a card's storage.
+        self.conn.execute("UPDATE device_track_state SET delivered_path = ? WHERE track_id = ?",
+                          (name.upper(), self.t1))
+        self.assertIs(self._delivered_here(), True)
+
+    def test_a_file_of_the_persons_at_that_path_is_not_trobars(self):
+        name = sync_state.get_changes(self.conn, self.device)["to_download"][0]["relative_path"]
+        self.assertEqual(self.held([name])["matched"], 1)
+        device_store.requeue_downloaded(self.conn, self.device)
+        self.conn.commit()
+        self.assertIs(self._delivered_here(), False)
+
+    def test_trobars_file_under_another_name_is_not_at_that_path(self):
+        self._switched_to_mp3()
+        self.assertIs(self._delivered_here(), False)
+
+    def test_two_tracks_that_swap_names_go_where_trobar_put_the_other(self):
+        # Both delivered, then a retag swaps their titles and numbers, and
+        # both are queued again: neither file is the person's.
+        self.conn.execute("INSERT INTO device_track_state (device_id, track_id, status) VALUES (?, ?, 'pending')",
+                          (self.device, self.t2))
+        for track in (self.t1, self.t2):
+            device_store.ack(self.conn, self.device, track, "downloaded", 1000)
+        self.conn.execute("UPDATE tracks SET title = 'Bloom', track_no = 2 WHERE id = ?", (self.t1,))
+        self.conn.execute("UPDATE tracks SET title = 'Ascent', track_no = 1 WHERE id = ?", (self.t2,))
+        device_store.requeue_downloaded(self.conn, self.device)
+        self.conn.commit()
+        items = {i["track_id"]: i for i in sync_state.get_changes(self.conn, self.device)["to_download"]}
+        first, second = "Aphelion/Event Horizon/01 - Ascent.flac", "Aphelion/Event Horizon/02 - Bloom.flac"
+        self.assertEqual({t: (i["relative_path"], i["replaces"], i["delivered_here"]) for t, i in items.items()},
+                         {self.t1: (second, first, True), self.t2: (first, second, True)})
+
     def test_a_name_that_differs_only_by_case_replaces_nothing(self):
         # Delivered before a retag changed the title's case, then queued
         # again: on case-insensitive storage that is the file being written.
@@ -1227,16 +1442,31 @@ class HeldWantedTests(unittest.TestCase):
                                                       {"path": "Mine/ascent.mp3", **self.TAGS}])
         self.assertEqual(result, {"matched": 1, "paths": ["Mine/ascent.mp3"]})
 
-    def test_after_a_format_switch_a_file_matched_before_is_still_the_persons(self):
-        mine = [{"path": "Mine/ascent.flac", **self.TAGS}]
-        self.assertEqual(self.held(["Mine/ascent.flac"], mine)["matched"], 1)
-        # The switch as the PATCH runs it: every downloaded row back to pending.
+    def _own_file_then_mp3(self, path):
+        """The person's own file, matched, then the switch as the PATCH runs
+        it: every downloaded row back to pending."""
+        mine = [{"path": path, **self.TAGS}]
+        self.assertEqual(self.held([path], mine)["matched"], 1)
         self.conn.execute("UPDATE devices SET transcode_format = 'mp3_320' WHERE id = ?", (self.device,))
         self.conn.execute("UPDATE device_track_state SET status = 'pending', bytes_on_device = NULL "
                           "WHERE device_id = ? AND status = 'downloaded'", (self.device,))
         self.conn.commit()
-        self.assertEqual(self.held(["Mine/ascent.flac"], mine), {"matched": 1, "paths": ["Mine/ascent.flac"]})
-        self.assertEqual(self.delivered(self.t1), ("downloaded", "Mine/ascent.flac"))
+        return mine
+
+    def test_after_a_format_switch_trobars_version_goes_beside_the_persons_file(self):
+        mine = self._own_file_then_mp3("Mine/ascent.flac")
+        self.assertEqual(self.held(["Mine/ascent.flac"], mine), {"matched": 0, "paths": []})
+        [item] = sync_state.get_changes(self.conn, self.device)["to_download"]
+        self.assertEqual((item["relative_path"], item["replaces"]),
+                         ("Aphelion/Event Horizon/01 - Ascent.mp3", "Mine/ascent.flac"))
+        # The new file is Trobar's, and goes with its selection like any other.
+        device_store.ack(self.conn, self.device, self.t1, "downloaded", 1000)
+        self.assertEqual(tuple(self.conn.execute(
+            "SELECT own_file, own_coverage FROM device_track_state WHERE track_id = ?", (self.t1,)).fetchone()), (0, 0))
+
+    def test_after_a_format_switch_the_persons_file_in_that_format_still_counts(self):
+        mine = self._own_file_then_mp3("Mine/ascent.MP3")
+        self.assertEqual(self.held(["Mine/ascent.MP3"], mine), {"matched": 1, "paths": ["Mine/ascent.MP3"]})
         self.assertEqual(sync_state.get_changes(self.conn, self.device)["to_download"], [])
 
     def test_a_wanted_track_matched_by_path(self):
@@ -2036,6 +2266,105 @@ class AutofitAgainstPreExistingContentTests(unittest.TestCase):
         self.assertTrue(basis["foreign_bytes_known"])
 
 
+class AutofitBesideHandCopiedTracksTests(unittest.TestCase):
+    """Library tracks the person copied into the folder by hand. The device
+    doesn't report them as foreign, so auto-fit counts them itself."""
+
+    def setUp(self):
+        self.conn = _make_conn()
+        self.user = _make_user(self.conn)
+
+    def _device(self, budget, **kwargs):
+        device, _ = sync_state.create_device(self.conn, self.user, "phone", max_size_bytes=budget, **kwargs)
+        return device, sync_state.create_autofit_selection(self.conn, device, self.user)
+
+    def _album(self, artist, tracks=2):
+        return [_make_track_sd(self.conn, artist, "H", str(n), f"{artist}/{n}.flac", size=1000)
+                for n in range(tracks)]
+
+    def _copied(self, device, tracks, status="downloaded"):
+        for track in tracks:
+            self.conn.execute(
+                "INSERT INTO device_track_state (device_id, track_id, status, own_file, own_coverage) "
+                "VALUES (?, ?, ?, 1, 1) ON CONFLICT(device_id, track_id) DO UPDATE SET "
+                "status = excluded.status, own_file = 1, own_coverage = 1",
+                (device, track, status))
+        self.conn.commit()
+
+    def _fit(self, sel, *artists):
+        summary = sync_state.refresh_autofit(self.conn, sel, [(a, "h") for a in artists])
+        return summary, {r["track_id"] for r in self.conn.execute(
+            "SELECT track_id FROM autofit_tracks WHERE selection_id = ?", (sel,))}
+
+    def test_they_come_off_the_room_left_in_the_folder(self):
+        device, sel = self._device(5000)
+        self._copied(device, self._album("mine"))
+        first = self._album("aa")
+        self._album("bb")
+        summary, fitted = self._fit(sel, "aa", "bb")
+        # 5000 - 2000 copied = 3000: one 2000 B album, not two.
+        self.assertEqual(fitted, set(first))
+        self.assertEqual((summary["used_by_own_bytes"], summary["used_by_foreign_bytes"]), (2000, 0))
+
+    def test_only_a_file_of_theirs_that_is_there_counts(self):
+        device, sel = self._device(4000)
+        self._copied(device, self._album("mine"), status="pending")
+        removed = self._album("left the library")
+        self._copied(device, removed)
+        self.conn.execute("UPDATE tracks SET deleted_at = datetime('now') WHERE artist = 'left the library'")
+        sent = self._album("sent")
+        self._copied(device, sent)
+        self.conn.execute("UPDATE device_track_state SET own_file = 0 WHERE track_id IN (?, ?)", sent)
+        self.conn.commit()
+        summary, fitted = self._fit(sel, "sent")
+        self.assertEqual(summary["used_by_own_bytes"], 0)
+        self.assertEqual(fitted, set(sent))
+
+    def test_one_a_manual_selection_covers_is_counted_once(self):
+        device, sel = self._device(4000)
+        self._copied(device, self._album("mine"))
+        sync_state.create_selection(self.conn, "artist", "mine", self.user, [device])
+        first = self._album("aa")
+        summary, fitted = self._fit(sel, "aa")
+        self.assertEqual((summary["used_by_manual_bytes"], summary["used_by_own_bytes"]), (2000, 0))
+        self.assertEqual(fitted, set(first))
+
+    def test_an_album_partly_there_needs_room_for_the_rest_only(self):
+        device, sel = self._device(3000)
+        album = self._album("aa", tracks=3)
+        self._copied(device, album[:2])
+        summary, fitted = self._fit(sel, "aa")
+        self.assertEqual(fitted, set(album))
+        self.assertEqual(summary["bytes"], 3000)
+        self.assertEqual(summary["bytes"], sync_state.autofit_status(self.conn, device)["bytes"])
+
+    def test_a_folder_full_of_them_keeps_the_albums_they_are(self):
+        # Dropped, the device would ask whether to delete the person's files.
+        for budget in (2000, 1500):
+            with self.subTest(budget=budget):
+                device, sel = self._device(budget)
+                mine = self._album(f"mine{budget}")
+                self._copied(device, mine)
+                self._album(f"aa{budget}")
+                summary, fitted = self._fit(sel, f"aa{budget}", f"mine{budget}")
+                self.assertEqual(fitted, set(mine))
+                self.assertIsNone(summary["reason"])
+                sync_state.recompute_device_state(self.conn, device)
+                self.assertEqual(sync_state.get_changes(self.conn, device)["unselected"], [])
+                summary, fitted = self._fit(sel, f"aa{budget}")
+                self.assertEqual((fitted, summary["reason"]), (set(), "budget_full"))
+                sync_state.recompute_device_state(self.conn, device)
+                self.assertEqual(len(sync_state.get_changes(self.conn, device)["unselected"]), 2)
+
+    def test_the_fill_basis_tells_them_apart(self):
+        device, _ = self._device(9000)
+        self._copied(device, self._album("mine") + self._album("picked", tracks=1))
+        sync_state.create_selection(self.conn, "artist", "picked", self.user, [device])
+        basis = sync_state.autofit_fill_basis(self.conn, device)
+        assert basis is not None
+        self.assertEqual((basis["own_bytes"], basis["manual_own_bytes"], basis["manual_bytes"]), (3000, 1000, 1000))
+
+
 class AutofitFillBasisTests(unittest.TestCase):
     """#217: the percent-independent basis for the slider-preview estimate
     (max_size_bytes/manual_bytes/avg_track_bytes) — must never write
@@ -2058,6 +2387,7 @@ class AutofitFillBasisTests(unittest.TestCase):
         self.assertEqual(
             sync_state.autofit_fill_basis(self.conn, device),
             {"max_size_bytes": 0, "manual_bytes": 0, "avg_track_bytes": 0,
+             "own_bytes": 0, "manual_own_bytes": 0,
              # False rather than absent: with no limit there is nothing to
              # measure the folder against, but the caller still has to be
              # able to tell "not measured" from "measured empty".

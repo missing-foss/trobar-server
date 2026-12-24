@@ -65,8 +65,9 @@ to `DATA_DIR` or the host.
   do not expose a local-mode instance until you have completed first login.**
  (`oidc`/`forward` modes provision the admin externally and are unaffected.)
 - **Session cookies** are set `Secure`, `SameSite=Lax`, `HttpOnly`
- explicitly. `Secure` can be disabled for plain-HTTP local development with
- `SESSION_COOKIE_SECURE=0`.
+ explicitly. `Secure` can be disabled with `SESSION_COOKIE_SECURE=0`, for
+ plain-HTTP local development or a server reached only over HTTP on a home
+ network; passwords and the cookie then travel unencrypted.
 - **Sessions expire** after `SESSION_LIFETIME_DAYS` (default 30) without a
  visit; each request renews the cookie, and its age is checked server-side
  when it's read. Logging out ends the session on the server too, so a copy

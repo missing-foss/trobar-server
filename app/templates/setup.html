@@ -10,6 +10,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 {% include "_theme_head.html" %}
+{% from "_connect.html" import plex_connect, jellyfin_connect %}
+{% set administration = '<a href="/#/admin" class="text-indigo-600 underline">'|safe ~ _("Administration") ~ '</a>'|safe %}
 <title>{{ _("Trobar — Setup") }}</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/fonts.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/logo.css') }}">
@@ -18,12 +20,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 <script defer src="{{ url_for('static', filename='js/alpine-3.14.9.min.js') }}"></script>
 <script>
   const I18N = {{ js_i18n | tojson }};
-  function t(key, vars) {
-    let s = I18N[key] || key;
-    for (const k in (vars || {})) s = s.replace('{' + k + '}', vars[k]);
-    return s;
-  }
 </script>
+{% include "_page_js.html" %}
 </head>
 <body class="h-full ss-app-bg font-sans text-gray-900 flex items-center justify-center p-4">
   <div class="w-full max-w-lg" x-data="setupWizard()">
@@ -99,9 +97,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
           <div class="flex gap-1 flex-wrap">
             <template x-for="opt in [{id: 'filesystem', label: 'Filesystem'}, {id: 'roon', label: 'Roon'}, {id: 'subsonic', label: 'Subsonic'}, {id: 'jellyfin', label: 'Jellyfin'}, {id: 'emby', label: 'Emby'}, {id: 'plex', label: 'Plex'}, {id: 'lms', label: 'LMS'}, {id: 'music_assistant', label: 'Music Assistant'}]" :key="opt.id">
-              <button type="button" @click="adminConfig.provider = opt.id; providerStatus = null"
+              <button type="button" @click="pickProvider(opt.id)"
                 :disabled="again && adminConfig.provider !== opt.id" :aria-pressed="adminConfig.provider === opt.id"
-                :class="adminConfig.provider===opt.id ? 'bg-indigo-50 text-accent' : 'text-gray-400 hover:bg-gray-100'"
+                :class="adminConfig.provider===opt.id ? 'bg-indigo-50 text-pill-active' : 'text-gray-400 hover:bg-gray-100'"
                 class="text-xs px-2 py-1 rounded-md border border-gray-300 disabled:opacity-40">
                 <span x-text="opt.label"></span>
               </button>
@@ -143,22 +141,42 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                 class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full sm:w-32 bg-transparent">
             </div>
           </div>
-          <div x-show="adminConfig.provider === 'jellyfin'" class="flex flex-wrap items-end gap-2">
+          <div x-show="adminConfig.provider === 'jellyfin'" class="space-y-3">
+            <p x-show="!again && !linkBusy() && !linked()" class="text-xs text-gray-700">{{ _("Type Jellyfin's address, then connect.") }}</p>
             <div>
               <label for="setup-jellyfin-url" class="block text-xs text-gray-400 mb-1">{{ _("Jellyfin URL") }}</label>
-              <input id="setup-jellyfin-url" x-model="adminConfig.jellyfin_url" placeholder="http://192.168.1.10:8096"
-                class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full sm:w-56 bg-transparent">
+              <input id="setup-jellyfin-url" x-model="adminConfig.jellyfin_url" placeholder="http://192.168.1.10:8096" :disabled="linkBusy() || linked()"
+                class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full bg-transparent disabled:opacity-50">
             </div>
-            <div>
-              <label for="setup-jellyfin-api-key" class="block text-xs text-gray-400 mb-1">{{ _("API key") }}</label>
-              <input id="setup-jellyfin-api-key" x-model="adminConfig.jellyfin_api_key" type="password"
-                class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full sm:w-40 bg-transparent">
+            <div x-show="adminConfig.provider === 'jellyfin' && linkText()">
+              <p class="text-xs text-gray-700" role="status" data-testid="setup-jellyfin-status" x-text="linkText() || ''"></p>
+              <p x-show="linkAnswer()" class="mt-1 text-xs" role="status" data-testid="setup-jellyfin-answer"
+                :class="linkTest && linkTest.ok ? 'text-green-700' : (linkTest ? 'text-red-600' : 'text-gray-500')" x-text="linkAnswer()"></p>
             </div>
-            <div>
-              <label for="setup-jellyfin-username" class="block text-xs text-gray-400 mb-1">{{ _("Username") }}</label>
-              <input id="setup-jellyfin-username" x-model="adminConfig.jellyfin_username"
-                class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full sm:w-32 bg-transparent">
-            </div>
+            <template x-if="!again">
+              <div>
+                {{ jellyfin_connect('setup-jellyfin', 'adminConfig.jellyfin_url', notes=false) }}
+              </div>
+            </template>
+            <p x-show="again" class="text-xs text-gray-700" data-testid="setup-jellyfin-again">
+              <span x-show="linked()">{{ _("This connection stays as it is. To change it, use %(link)s.", link=administration) }}</span>
+              <span x-show="!linked()">{{ _("To connect without pasting anything, use %(link)s.", link=administration) }}</span>
+            </p>
+            <details x-show="!linkBusy() && !(again && linked())" :open="again || link()?.state === 'pasted'" data-testid="setup-jellyfin-paste">
+              <summary class="text-xs text-gray-600 cursor-pointer">{{ _("Paste an API key instead") }}</summary>
+              <div class="mt-2 pl-3 border-l border-gray-200 space-y-2">
+                <div>
+                  <label for="setup-jellyfin-api-key" class="block text-xs text-gray-400 mb-1">{{ _("API key") }}</label>
+                  <input id="setup-jellyfin-api-key" x-model="adminConfig.jellyfin_api_key" type="password"
+                    class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full bg-transparent disabled:opacity-50">
+                </div>
+                <div>
+                  <label for="setup-jellyfin-username" class="block text-xs text-gray-400 mb-1">{{ _("Username") }}</label>
+                  <input id="setup-jellyfin-username" x-model="adminConfig.jellyfin_username" type="text"
+                    class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full bg-transparent disabled:opacity-50">
+                </div>
+              </div>
+            </details>
           </div>
           <div x-show="adminConfig.provider === 'emby'" class="flex flex-wrap items-end gap-2">
             <div>
@@ -177,17 +195,40 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                 class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full sm:w-32 bg-transparent">
             </div>
           </div>
-          <div x-show="adminConfig.provider === 'plex'" class="flex flex-wrap items-end gap-2">
+          <div x-show="adminConfig.provider === 'plex'" class="space-y-3">
+            <p x-show="!again && !linkBusy() && !linked()" class="text-xs text-gray-700">{{ _("Type Plex's address, then connect.") }}</p>
             <div>
               <label for="setup-plex-url" class="block text-xs text-gray-400 mb-1">{{ _("Plex URL") }}</label>
-              <input id="setup-plex-url" x-model="adminConfig.plex_url" placeholder="http://192.168.1.10:32400"
-                class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full sm:w-56 bg-transparent">
+              <input id="setup-plex-url" x-model="adminConfig.plex_url" placeholder="http://192.168.1.10:32400" :disabled="linkBusy() || linked()"
+                class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full bg-transparent disabled:opacity-50">
             </div>
-            <div>
-              <label for="setup-plex-token" class="block text-xs text-gray-400 mb-1">{{ _("Plex token") }}</label>
-              <input id="setup-plex-token" x-model="adminConfig.plex_token" type="password"
-                class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full sm:w-40 bg-transparent">
+            <div x-show="adminConfig.provider === 'plex' && linkText()">
+              <p class="text-xs text-gray-700" role="status" data-testid="setup-plex-status" x-text="linkText() || ''"></p>
+              <p x-show="linkAnswer()" class="mt-1 text-xs" role="status" data-testid="setup-plex-answer"
+                :class="linkTest && linkTest.ok ? 'text-green-700' : (linkTest ? 'text-red-600' : 'text-gray-500')" x-text="linkAnswer()"></p>
             </div>
+            <template x-if="!again">
+              <div>
+                {{ plex_connect('source', 'setup-plex', '', '',
+                     _("Plex no longer accepts Trobar's key. It was removed under Authorized Devices, or you signed out everywhere. Playlists stay as they were until you connect again."),
+                     _("Your Plex account reaches more than one server, and none answers at the URL above. Pick the one with your music:"),
+                     url='adminConfig.plex_url', notes=false) }}
+              </div>
+            </template>
+            <p x-show="again" class="text-xs text-gray-700" data-testid="setup-plex-again">
+              <span x-show="linked()">{{ _("This connection stays as it is. To change it, use %(link)s.", link=administration) }}</span>
+              <span x-show="!linked()">{{ _("To connect without pasting anything, use %(link)s.", link=administration) }}</span>
+            </p>
+            <details x-show="!linkBusy() && !(again && linked())" :open="again || link()?.state === 'pasted'" data-testid="setup-plex-paste">
+              <summary class="text-xs text-gray-600 cursor-pointer">{{ _("Paste a Plex token instead") }}</summary>
+              <div class="mt-2 pl-3 border-l border-gray-200 space-y-2">
+                <div>
+                  <label for="setup-plex-token" class="block text-xs text-gray-400 mb-1">{{ _("Plex token") }}</label>
+                  <input id="setup-plex-token" x-model="adminConfig.plex_token" type="password"
+                    class="border border-gray-300 rounded px-2 py-1 text-base sm:text-sm w-full bg-transparent disabled:opacity-50">
+                </div>
+              </div>
+            </details>
           </div>
           <div x-show="adminConfig.provider === 'music_assistant'" class="flex flex-wrap items-end gap-2">
             <div>
@@ -219,12 +260,12 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             </div>
           </div>
 
-          <div class="flex items-center gap-2" x-show="adminConfig.provider !== 'filesystem'">
-            <button @click="testProviderConnection()" :disabled="testing" type="button"
+          <div class="flex items-center gap-2" x-show="adminConfig.provider !== 'filesystem' && testable()">
+            <button @click="linked() ? testLink() : testProviderConnection()" :disabled="testing" type="button"
               class="text-sm px-3 py-1.5 rounded border border-gray-300 hover:bg-gray-100 disabled:opacity-50">
               <span x-text="testing ? t('testingLabel') : t('testConnectionLabel')"></span>
             </button>
-            <template x-if="providerStatus">
+            <template x-if="providerStatus && !linked()">
               <span class="text-xs" :class="{
                 'text-green-500': providerStatus.state === 'paired',
                 'text-yellow-500': providerStatus.state === 'pending_approval',
@@ -234,8 +275,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
           </div>
 
           <div class="flex gap-2">
-            <button @click="step = 'music'" type="button" class="text-sm px-3 py-2 text-gray-400 hover:underline">{{ _("Back") }}</button>
-            <button @click="continueFromProvider()" :disabled="saving"
+            <button @click="backToMusic()" type="button" class="text-sm px-3 py-2 text-gray-400 hover:underline">{{ _("Back") }}</button>
+            <button @click="continueFromProvider()" :disabled="saving || linkBusy()"
               class="flex-1 text-sm px-3 py-2 rounded bg-burgundy text-on-primary hover:bg-burgundy-lo disabled:opacity-50">
               <span x-text="saving ? t('savingLabel') : t('continueLabel')"></span>
             </button>
@@ -247,14 +288,27 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       <template x-if="!loading && step === 'lastfm'">
         <div class="space-y-3">
           <h1 class="font-semibold">{{ _("Listening history (optional)") }}</h1>
-          <p class="text-xs text-gray-400">{{ _("Powers the Suggestions tab's top-played/recently-played sections, via Last.fm or ListenBrainz. Each user connects their own account in their profile; ListenBrainz needs no key at all. The only app-wide setting is an optional default Last.fm API key below — leave blank to skip, everything can be set later.") }}</p>
+          <p class="text-xs text-gray-500">{{ _("Suggestions, history playlists and auto-fit work from what each member has listened to. Trobar reads it from any of these. Each member adds their own in Profile › Scrobbler accounts, so there is nothing to connect here.") }}</p>
+          <ul class="rounded-md border border-gray-200 divide-y divide-gray-200" data-testid="setup-listening-services">
+            {% for name, needs in [
+              ("ListenBrainz", _("Needs a username. No key.")),
+              ("Last.fm", _("Needs a username, and an API key whose owner has Last.fm Pro: the member's own, or the one below.")),
+              ("Maloja", _("Self-hosted. Needs its address. No key to read it.")),
+              ("Koito", _("Self-hosted. Needs its address, and an API key if its login gate is on.")),
+            ] %}
+            <li class="px-3 py-2">
+              <span class="block text-sm font-medium text-gray-900">{{ name }}</span>
+              <span class="block text-xs text-gray-600">{{ needs }}</span>
+            </li>
+            {% endfor %}
+          </ul>
           <div>
-            <label for="setup-lastfm-api-key-default" class="block text-xs text-gray-400 mb-1">{{ _("Default Last.fm API key") }}</label>
+            <label for="setup-lastfm-api-key-default" class="block text-xs text-gray-400 mb-1">{{ _("Default Last.fm API key (optional)") }}</label>
             <input id="setup-lastfm-api-key-default" x-model="adminConfig.lastfm_api_key_default" placeholder="{{ _('Used if a user has none of their own') }}"
               type="password" class="w-full border border-gray-300 rounded px-2 py-1.5 text-base sm:text-sm bg-transparent">
           </div>
           <div class="flex gap-2">
-            <button @click="step = 'provider'" type="button" class="text-sm px-3 py-2 text-gray-400 hover:underline">{{ _("Back") }}</button>
+            <button @click="openProvider()" type="button" class="text-sm px-3 py-2 text-gray-400 hover:underline">{{ _("Back") }}</button>
             <button @click="finish()" :disabled="saving"
               class="flex-1 text-sm px-3 py-2 rounded bg-burgundy text-on-primary hover:bg-burgundy-lo disabled:opacity-50">
               <span x-text="saving ? t('finishingLabel') : t('finishSetupLabel')"></span>
@@ -273,6 +327,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
   <script>
     function setupWizard() {
       return {
+        ...connectLinks(),
         step: 'music',
         // Opened from Administration's "Run setup again" (?again=1).
         again: new URLSearchParams(window.location.search).get('again') === '1',
@@ -281,6 +336,10 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         testing: false,
         error: '',
         providerStatus: null,
+        // The test of a connection made with Connect Plex or Quick Connect.
+        linkTest: null,
+        // The providers connected here, undone when another one is picked.
+        made: [],
         musicRoot: '',
         musicRootWritable: false,
         adminConfig: {
@@ -305,7 +364,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             const resp = await fetch('/api/admin/config');
             const config = await resp.json().catch(() => ({}));
             if (!resp.ok) throw new Error(config.error || ('HTTP ' + resp.status));
-            this.adminConfig = Object.assign({}, this.adminConfig, config);
+            this.takeConfig(config);
           } catch (e) {
             this.error = t('genericFailure', {error: e.message});
           }
@@ -325,7 +384,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             this.musicRootWritable = !!data.music_root_writable;
             // if the mount is writable, stay on this step so the
             // warning is seen; the explicit "Continue anyway" passes true.
-            if (!this.musicRootWritable || proceedIfWritable) this.step = 'provider';
+            if (!this.musicRootWritable || proceedIfWritable) this.openProvider();
           } catch (e) {
             this.error = e.message;
           }
@@ -343,7 +402,109 @@ SPDX-License-Identifier: AGPL-3.0-or-later
           });
           const body = await resp.json().catch(() => ({}));
           if (!resp.ok) throw new Error(body.error || ('HTTP ' + resp.status));
-          this.adminConfig = body;
+          this.takeConfig(body);
+        },
+
+        // The connections' states go to connectLinks(), not to the settings
+        // the wizard saves.
+        takeConfig(config) {
+          const {plex_link: plex, jellyfin_link: jellyfin, ...rest} = config;
+          delete rest.mirror_plex_link;
+          this.adminConfig = Object.assign({}, this.adminConfig, rest);
+          if (plex) this.setPlexLink('source', plex);
+          if (jellyfin) this.setJellyfinLink(jellyfin);
+        },
+
+        // Plex or Jellyfin, connected without a pasted credential. Null for
+        // the other sources.
+        link() {
+          return {plex: this.plexLinks.source, jellyfin: this.jellyfinLink}[this.adminConfig.provider] || null;
+        },
+        // A re-run doesn't show the Connect block: a request left unfinished in
+        // Administration is finished or cancelled there, and holds up nothing here.
+        linkBusy() { return !this.again && ['pending', 'choose'].includes(this.link()?.state); },
+        // A token or an API key typed over a connection replaces it.
+        pasted() {
+          const field = {plex: 'plex_token', jellyfin: 'jellyfin_api_key'}[this.adminConfig.provider];
+          return !!field && !!String(this.adminConfig[field] ?? '').trim();
+        },
+        linked() { return this.link()?.state === 'connected' && !this.pasted(); },
+        testable() {
+          if (this.linked()) return !!this.linkTest && !this.linkTest.ok;
+          return !this.link() || this.pasted();
+        },
+        linkText() {
+          return this.adminConfig.provider === 'plex' ? this.plexStatusText('source') : this.jellyfinStatusText();
+        },
+        linkAnswer() {
+          if (!this.linked()) return '';
+          if (!this.linkTest) return this.testing ? t('testingLabel') : '';
+          const provider = this.adminConfig.provider === 'plex' ? 'Plex' : 'Jellyfin';
+          return t(this.linkTest.ok ? 'linkAnswers' : 'linkNoAnswer', {provider});
+        },
+        async testLink() {
+          const provider = this.adminConfig.provider;
+          this.testing = true; this.linkTest = null;
+          let result = {ok: false};
+          try {
+            result = await api('/api/admin/provider/switch/test', {method: 'POST', json: {provider, linked: true}});
+          } catch { /* shown as not answering */ }
+          this.testing = false;
+          if (this.adminConfig.provider !== provider || !this.linked()) return;
+          this.linkTest = result;
+          // The connection may have ended at the other side: ask, and show it.
+          if (!result.ok) await (provider === 'plex' ? this.checkPlexLink('source') : this.checkJellyfinLink());
+        },
+
+        // For connectLinks().
+        linksInView() { return document.visibilityState === 'visible'; },
+        linkPlace() { return null; },
+        async dropStaleLink(_place, target) {
+          if (this.step === 'provider' && this.adminConfig.provider === target) return false;
+          return this.dropLink(target);
+        },
+        plexLinkChanged() { return this.linkChanged('plex', ['plex_url', 'plex_token']); },
+        jellyfinLinkChanged() { return this.linkChanged('jellyfin', ['jellyfin_url', 'jellyfin_api_key', 'jellyfin_username']); },
+        async linkChanged(target, keys) {
+          this.linkTest = null;
+          const link = {plex: this.plexLinks.source, jellyfin: this.jellyfinLink}[target];
+          if (link.state !== 'connected') return;
+          if (!this.made.includes(target)) this.made.push(target);
+          // The address the server saved, and the pasted key it replaced.
+          try {
+            const config = await api('/api/admin/config');
+            for (const k of keys) this.adminConfig[k] = config[k];
+          } catch { /* what was typed stays */ }
+          if (this.adminConfig.provider === target && this.linked()) await this.testLink();
+        },
+        // Drops a request still waiting, or a connection made here. A re-run
+        // makes none, and leaves Administration's as it is.
+        async dropLink(target) {
+          if (this.again) return false;
+          const link = {plex: this.plexLinks.source, jellyfin: this.jellyfinLink}[target];
+          if (!link) return false;
+          const made = link.state === 'connected' && this.made.includes(target);
+          if (!made && !['pending', 'choose'].includes(link.state)) return false;
+          this.made = this.made.filter(id => id !== target);
+          if (target === 'plex') await this.disconnectPlex('source');
+          else await this.disconnectJellyfin();
+          return true;
+        },
+        openProvider() {
+          this.step = 'provider';
+          if (this.linked()) this.testLink();
+        },
+        pickProvider(id) {
+          const before = this.adminConfig.provider;
+          if (id === before) return;
+          this.adminConfig.provider = id;
+          this.providerStatus = null; this.linkTest = null;
+          this.dropLink(before);
+          if (this.linked()) this.testLink();
+        },
+        backToMusic() {
+          this.step = 'music';
+          this.dropLink(this.adminConfig.provider);
         },
 
         async testProviderConnection() {

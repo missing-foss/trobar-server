@@ -19,6 +19,150 @@ history is in the git log.
 
 ## [Unreleased]
 
+## [2.20.0]
+
+### Added
+
+- **Changing the library source asks what to do with the old connection.** The
+  review step says what still uses it, such as a playlist mirror or members'
+  own Plex accounts, and lets you keep it or remove it. Until now it was
+  always kept, with nothing said. See
+  [Changing the library source](docs/administration.md#changing-the-library-source).
+- **Connect AcoustID with one button.** Under Administration → Playlists,
+  **Connect AcoustID…** opens acoustid.org, where you approve Trobar, instead
+  of registering an application and copying keys. Pasting a user key still
+  works. **From 1 January 2027 AcoustID refuses lookups without a user key**:
+  if yours has only an application key, connect before then. See
+  [Upgrading](docs/operations/upgrading.md#acoustid-connect-and-trobars-own-application-key-2200).
+- **Connect Plex or Jellyfin in the setup wizard.** The wizard has **Connect
+  Plex…** and **Connect with Quick Connect…**, as Administration does, instead
+  of asking for a token or an API key. Pasting one still works. See
+  [First run](docs/getting-started/first-run.md).
+- **The login page says why it keeps coming back over http.** Browsers keep
+  the login cookie only over https, so logging in over plain http led back to
+  the login page with no message. It now says so, with what to do. The new
+  [Without https](docs/getting-started/installation.md#without-https) section
+  covers a server reached only over http on a home network, and
+  `SESSION_COOKIE_SECURE` can be set in `.env`: the reference
+  `docker-compose.yaml` didn't pass it on. The default hasn't changed.
+- **Check which of your playlists are shared.** Older versions shared
+  playlists by default, and never told their owners. On a server with two
+  accounts or more, a notice under the bell now tells each owner how many of
+  theirs the other accounts can see. It opens a list, with whose devices each
+  one is on, where you turn them private one by one or all at once. The same
+  list opens from the Playlists page as long as you share one. Upgrading
+  changes nobody's sharing. See
+  [Playlists](docs/using/playlists.md#checking-what-you-share).
+- **Say whose a playlist is.** Some playlists arrive without an owner, from a
+  shared Music Assistant connection or a playlist file for example, so every
+  account sees them. An admin can now give one to a member from its **No
+  owner** pill: it is private to them until they share it, and later syncs
+  keep that. See
+  [Playlists](docs/using/playlists.md#giving-a-playlist-to-a-member).
+
+- **Phones can send plays themselves.** With **Let my phones send plays
+  themselves** on your Profile, off by default, a phone sends what it played
+  straight to your ListenBrainz or Maloja, also when it can't reach the
+  server. It gets a copy of your own keys for that, over https only, and your
+  Profile lists the phones that hold one. Last.fm too, once an administrator
+  allows it under Administration. It needs an Android app newer than 2.17.0,
+  and `TROBAR_TRUSTED_PROXY` naming your proxy. See
+  [Privacy](docs/privacy.md#what-it-keeps) and
+  [Networking](docs/operations/networking.md#trusted-proxy-and-rate-limiting).
+
+- **Folders the library scan couldn't open.** **Status → Health** names each
+  one with the system's reason. Until now the page said nothing about the
+  files inside. See
+  [Troubleshooting](docs/troubleshooting.md#library-scanning).
+
+- **Music you copied by hand is asked about before it goes.** When a file you
+  copied to a device yourself was covered by a selection and no longer is,
+  the server now tells the device's app, so that it can ask whether to keep
+  or delete it. Until you answer, the file stays and still plays; an app that
+  doesn't ask yet keeps it. See [Devices](docs/using/devices.md).
+
+- **A download leaves a file that isn't Trobar's alone.** The server now tells
+  a device's app whether Trobar itself put a file where a download would go,
+  so that the app can leave one you copied there yourself.
+
+### Changed
+
+- **The setup wizard names every listening history service**, with what each
+  needs: ListenBrainz, Last.fm, Maloja and Koito. It used to ask for a Last.fm
+  key alone, which is optional and now says so.
+- **Your own files and a device's format.** After a format change, Trobar
+  writes its version beside a file you copied by hand in the old format, and
+  offers yours for deletion. Before, your file stood in for the new format.
+- **A busy database no longer notifies anyone.** The notice under the bell and
+  on phones is gone. **Status → Health** has **Slow saves** instead: how many
+  saves kept the database busy for 10 seconds or more, by what was saving. A
+  change you make that can't be saved says so on the page, and a background
+  task that couldn't save is tried again before it shows there. See
+  [Troubleshooting](docs/troubleshooting.md#database-is-locked-http-503).
+- **Sync to… ticks your device when there is only one.** With two or more, it
+  still ticks the ones you last chose.
+
+- **Auto-fit leaves room for music you copied by hand.** On a device with a
+  storage limit, tracks you copied there yourself that are also in the
+  library now count against the limit when auto-fit chooses albums. Before,
+  it could fill the space they take, and the folder went over its limit. At
+  its next refresh, auto-fit may pick fewer albums on such a device, and those
+  that no longer fit are removed at the next sync. Your own files stay.
+
+### Fixed
+
+- When AcoustID refuses a key, the bell's notice says which one, the
+  application key or the user key, and opens that field; it used to open the
+  user key field every time. Under Administration → Playlists, the refused
+  field and the section's header say so too, until AcoustID answers a lookup
+  or that key is changed.
+- Administration and the documentation said that sending plays to Last.fm needs
+  a Last.fm Pro account. Only reading does, and creating a new key: Last.fm
+  changed this on 26 November 2026.
+- **A hidden notice shows again when its problem comes back.** One about a
+  connection, a history service, a device's files to review or a missing
+  break-glass password could stay hidden for good once hidden.
+- **A notice goes as soon as the setting is corrected.** After a connection
+  or a history service was fixed in Trobar, its notice could stay for up to
+  five minutes.
+- A program that opens connections and leaves them open no longer keeps
+  everyone else out. The server stopped accepting anyone at 100 open
+  connections and kept an unused one for an hour; it now accepts about 500 and
+  closes an unused one after 5 minutes. When the limit is reached, the log says
+  how many are idle and which addresses hold them. See
+  [Troubleshooting](docs/troubleshooting.md#the-server-answers-nobody-for-a-few-minutes-then-recovers).
+- **A playlist sync no longer blocks other saves.** Matching a large playlist
+  to a large library could keep the database busy for many seconds. It is now
+  done before anything is written.
+- A phone gets the notices about its owner's history services too: a
+  ListenBrainz, Last.fm, Maloja or Koito that refuses or doesn't answer. Only
+  the web page had them, and each time a phone asked, the server logged
+  "the history checks failed".
+- **Refreshing the web page keeps you on it.** The page showed Home until
+  everything had loaded. An open playlist now has its own address too, so a
+  refresh or a bookmark reopens it, and the browser's Back button closes it.
+  Status and About show their content when opened that way, and a list says
+  it is loading rather than that it is empty.
+
+- **Searching the Library for an album.** Opening the artist it finds now
+  brings the album into view and marks it. The counts above the list no
+  longer change during a search: they are the whole library's.
+
+- **A playlist's page.** A playlist made on a player names the player, and
+  says it is already there. A track with no artist in the playlist file
+  shows the one its folder names, or says the artist is unknown.
+
+- **Lidarr.** The playlist list says in words why an album couldn't be
+  requested, instead of a code.
+
+- **Devices: figures that agree.** A device's card says what Trobar put on it
+  and, apart, what is still to be sent; before, both were counted as used, and
+  a track to be converted at its full size. Tracks you copied by hand that
+  are also in the library now count as music already in the folder. A device
+  that is off no longer says "Syncing…" for the tracks waiting for it. A
+  single file the library doesn't have is named. Free space is "on the
+  device", not "on the card".
+
 ## [2.19.0]
 
 ### Added
@@ -28,7 +172,7 @@ history is in the git log.
   for how long; at 10 seconds administrators also get a notice under the
   bell, once a day for each holder. "Database is locked" is logged with
   whoever held the lock. See
-  [Troubleshooting](docs/troubleshooting.md#database-is-locked-http-500).
+  [Troubleshooting](docs/troubleshooting.md#database-is-locked-http-503).
 
 - **Members confirm their own Jellyfin account.** With a Jellyfin library
   source read with an API key, a member can confirm on Profile which

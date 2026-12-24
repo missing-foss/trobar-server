@@ -18,6 +18,7 @@ import db
 import device_plays
 import notification_text
 import notifications
+import play_direct
 import play_forward
 import playlist_sync
 import sync_state
@@ -36,6 +37,7 @@ from web_common import (
     _artist_image_config,
     _artist_image_response,
     _authenticated_device,
+    _trusted_proxy_is_named,
     _basket_add,
     _basket_fan_out,
     _basket_last_destinations_dict,
@@ -155,7 +157,9 @@ def _require_app_admin(is_admin: bool) -> None:
 
 
 _APP_PLAYLIST_OMITTED_PREFIXES = ("mirror_", "subsonic_mirror_", "jellyfin_mirror_", "emby_mirror_",
-                                  "music_assistant_mirror_", "plex_mirror_")
+                                  "music_assistant_mirror_", "plex_mirror_",
+                                  # For the page's owner dialog, which the apps don't have.
+                                  "owner_settable")
 
 
 def _playlist_entry_list(conn, playlist_id: int) -> list:
@@ -324,7 +328,10 @@ def _with_excluded(conn, user_id: int, selections: list[dict]) -> list[dict]:
     Only for devices this user may manage (_require_device_access: owner,
     admin, delegate), the ones the browser's By device view answers for: a
     selection shared with someone else's device never tells what they
-    removed from theirs."""
+    removed from theirs.
+
+    `excluded_ids_by_device` carries the same tracks' ids, so a phone can
+    put them back on itself (`redownload` on /api/device/missing-tracks)."""
     excluded: dict[str, set[int]] = {}
     for row in conn.execute(
             "SELECT s.device_id, s.track_id FROM device_track_state s JOIN devices d ON d.id = s.device_id "
@@ -334,13 +341,15 @@ def _with_excluded(conn, user_id: int, selections: list[dict]) -> list[dict]:
         excluded.setdefault(str(row["device_id"]), set()).add(row["track_id"])
     for sel in selections:
         sel["excluded_by_device"] = {}
+        sel["excluded_ids_by_device"] = {}
         devices = [d for d in (sel["device_ids"] or "").split(",") if d in excluded]
         if not devices:
             continue
         tracks = sync_state._resolve_selection_track_ids(conn, sel["type"], sel["target"], sel["id"])
         for device in devices:
-            if n := len(tracks & excluded[device]):
-                sel["excluded_by_device"][device] = n
+            if ids := sorted(tracks & excluded[device]):
+                sel["excluded_by_device"][device] = len(ids)
+                sel["excluded_ids_by_device"][device] = ids
     return selections
 
 
@@ -653,7 +662,9 @@ def api_app_notifications_dismiss():
 def _plays_reply(conn, user_id: int) -> dict:
     status = play_forward.status(conn, user_id)
     return {"keep": device_plays.is_enabled(conn, user_id),
-            "services": {t: {k: s[k] for k in ("on", "ready", "error")} for t, s in status.items()}}
+            "services": {t: {k: s[k] for k in ("on", "ready", "error")} for t, s in status.items()},
+            "direct": {"allowed": play_direct.is_allowed(conn, user_id),
+                       "keys": play_direct.stamps(conn, user_id)}}
 
 
 def _plays_patch_from(body) -> tuple:
@@ -684,10 +695,84 @@ def api_app_plays():
     none), and "services", each send target's {"on", "ready", "error"}: on
     when plays go there, ready when its account is set up, and the last
     error, if any. The account's own settings, no credentials. Since App API
-    10; PATCH below switches them."""
+    10; PATCH below switches them.
+
+    Since App API 12, "direct": whether the account lets its phones send
+    plays themselves ("allowed"), and "keys", for each service a phone can
+    send to, the stamp of the key it may hold, or null when it may hold
+    none. A phone told null, or not allowed, deletes its copy now: this
+    answer is that contact, so the hand-out log records it then.
+
+    Since App API 13, "keys" also has "lastfm": a stamp only while an
+    admin lets phones send to Last.fm with this server's Last.fm app."""
     with db.connection() as conn:
-        _, user_id, _ = _authenticated_app_user(conn)
-        return jsonify(_plays_reply(conn, user_id))
+        device, user_id = _authenticated_app_user(conn)[:2]
+        reply = _plays_reply(conn, user_id)
+        gone = tuple(t for t, stamp in reply["direct"]["keys"].items() if stamp is None)
+        if gone:
+            play_direct.dropped(conn, device["id"], gone)
+        return jsonify(reply)
+
+
+def _services_from(body, default: tuple) -> tuple:
+    """The services a keys request names, {"services": [...]}, or `default`
+    without one: no body, or {} (what App API 12 phones send to POST). A 400
+    for anything else, or an empty list or an unknown name."""
+    if body is None or body == {}:
+        return default
+    services = body.get("services") if isinstance(body, dict) else None
+    if (not isinstance(body, dict) or set(body) != {"services"} or not isinstance(services, list)
+            or not services or not all(isinstance(t, str) and t in play_direct.TARGETS for t in services)):
+        abort(400, description=_("That value can't be used."))
+    return tuple(dict.fromkeys(services))
+
+
+@bp.route("/api/app/plays/keys", methods=["POST"])
+def api_app_plays_keys():
+    """The account's own ListenBrainz and Maloja keys, for this phone to send
+    plays itself: {"listenbrainz": {"api_base", "token", "stamp"}, "maloja":
+    {"url", "key", "stamp"}}, each only while GET above gives it a stamp.
+    Since App API 13 also "lastfm": {"api_base", "api_key", "secret",
+    "session", "stamp"}, the install's Last.fm API account with the
+    account's own session, only while an admin allows it, and only to a
+    phone that names it in {"services": [...]}. Without that body, the
+    answer is ListenBrainz and Maloja only, as before.
+    Only once the account allows it on its Profile (403 otherwise), and only
+    over an encrypted connection (403 over plain http, before anything is
+    read). The forwarded protocol counts only once TROBAR_TRUSTED_PROXY
+    names the proxy: under its "*" default, every hand-out is a 403 that
+    names the setting. Never another account's key. Each key handed out
+    is logged: which phone, which service, when; never the key. POST, not
+    GET: it writes that log. Since App API 12."""
+    with db.connection() as conn:
+        # Not "_": that would hide gettext for the refusals below.
+        device, user_id = _authenticated_app_user(conn)[:2]
+        # Behind "*", any client can claim https with its own
+        # X-Forwarded-Proto, so the check below would prove nothing.
+        if not _trusted_proxy_is_named():
+            abort(403, description=_(
+                "Keys are only handed out once TROBAR_TRUSTED_PROXY names this server's reverse proxy. "
+                "With it at \"*\", an encrypted connection can't be told from a forged one."))
+        if not request.is_secure:
+            abort(403, description=_("Keys are only handed out over an encrypted connection (https)."))
+        if not play_direct.is_allowed(conn, user_id):
+            abort(403, description=_("Your profile doesn't let your phones send plays themselves."))
+        wanted = _services_from(request.get_json(force=True, silent=True), play_direct.DEFAULT_TARGETS)
+        resp = jsonify(play_direct.hand_out(conn, user_id, device, wanted))
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+
+@bp.route("/api/app/plays/keys", methods=["DELETE"])
+def api_app_plays_keys_delete():
+    """This phone deleted its copies: of every service's key, or of those
+    named in {"services": [...]}. Recorded in the hand-out log, so the
+    Profile stops listing the phone for them. Since App API 12."""
+    with db.connection() as conn:
+        device = _authenticated_app_user(conn)[0]
+        targets = _services_from(request.get_json(force=True, silent=True), play_direct.TARGETS)
+        play_direct.dropped(conn, device["id"], targets)
+        return jsonify({"ok": True})
 
 
 @bp.route("/api/app/plays", methods=["PATCH"])

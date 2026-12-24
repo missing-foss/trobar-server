@@ -86,17 +86,20 @@ is empty too, the deployment's `LASTFM_API_KEY` environment variable.
 
 ## Last.fm keys need Last.fm Pro
 
-Since 1 December 2026, Last.fm answers an API key only when the key's owner
+Since 1 December 2026, Last.fm lets an API key read only when the key's owner
 has a Last.fm Pro subscription. It is the key's owner who needs Pro, not the
 person whose history is read. Trobar uses three Last.fm keys:
 
-- your own key, set on your Profile;
-- the admin's **Default Last.fm API key**, used when you have none;
+- your own key, set on your Profile: it reads, so it needs Pro;
+- the admin's **Default Last.fm API key**, used when you have none: it reads
+  too, so it needs Pro;
 - the admin's **Last.fm API account for sending plays**, which connects your
-  Last.fm account and sends plays to it.
+  Last.fm account and sends plays to it: it works without Pro. Only creating
+  a new key takes a Pro account, and the key goes on sending after that
+  subscription ends.
 
-So a Pro subscription on the admin's keys keeps reading and sending working
-for everyone who leaves their own key empty.
+So a Pro subscription on the admin's default key keeps reading working for
+everyone who leaves their own key empty.
 
 **When Last.fm refuses a key,** Trobar says whose key it was, wherever you
 would otherwise read "didn't answer": the Last.fm dot at the top of the page,
@@ -122,10 +125,10 @@ none.
 
 ## Moving off Last.fm
 
-**What stops without Last.fm Pro:** everything Trobar does with Last.fm.
-Reading it for suggestions, Most played, auto-fit and rule playlists; similar
-artists on an artist page; connecting your account and sending plays to it.
+**What stops without Last.fm Pro:** reading Last.fm for suggestions, Most
+played, auto-fit and rule playlists, and similar artists on an artist page.
 Each place says the key was refused and whose it was, as described above.
+Connecting your account and sending plays to it go on.
 
 **What takes over** (see the table above):
 

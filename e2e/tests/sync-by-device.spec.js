@@ -84,7 +84,7 @@ test("By device opens first, on the device synced last, and lists only own and p
   await expect(section(page, "Player").getByRole("button").first()).toHaveAttribute("aria-expanded", "true");
   await expect(section(page, "Phone").getByRole("button").first()).toHaveAttribute("aria-expanded", "false");
   await expect(section(page, "Player")).toContainText("last synced 2 hours ago · 9 tracks waiting for the next sync");
-  await expect(section(page, "Player")).toContainText("6.1 / 32.0 GB · 41.0 GB free on the card");
+  await expect(section(page, "Player")).toContainText("6.1 / 32.0 GB · 41.0 GB free on the device");
   await expect(section(page, "Kitchen speaker")).toContainText("Nothing synced yet");
   const results = await new AxeBuilder({ page }).include("[data-sync-by-device]").analyze();
   expect(results.violations).toEqual([]);

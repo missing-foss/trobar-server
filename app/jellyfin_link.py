@@ -352,25 +352,28 @@ def _connection_to_end(conn) -> tuple[str, str, str] | None:
     return (db.get_config(conn, URL) or "", device_id(conn), found) if found else None
 
 
-def _logout(url: str, device: str, token: str) -> None:
+def _logout(url: str, device: str, token: str) -> bool:
     """Signs the dropped token out, so Trobar leaves the user's devices.
     Best effort: a server that can't be reached keeps the device listed
-    until the admin removes it."""
+    until the admin removes it. Answers whether the token no longer works:
+    a 401 means it had ended already."""
     try:
-        _call("POST", url, "/Sessions/Logout", device, token=token)
+        status, _body = _call("POST", url, "/Sessions/Logout", device, token=token)
     except LinkError as e:
         _log.warning("Jellyfin sign-out not sent: %s", e)
+        return False
+    return status < 400 or status == 401
 
 
-def disconnect(conn) -> None:
+def disconnect(conn) -> bool | None:
     """Forgets the connected token and a pending code, and signs the token
-    out at the server."""
+    out at the server. Answers whether that worked, or None when there
+    was no token."""
     with _transition:
         stale = _connection_to_end(conn)
         _delete(conn, *CONNECTION_KEYS, *FLOW_KEYS)
         conn.commit()
-    if stale is not None:
-        _logout(*stale)
+    return _logout(*stale) if stale is not None else None
 
 
 # The watcher: one thread while a code is pending. A thread, not a queued

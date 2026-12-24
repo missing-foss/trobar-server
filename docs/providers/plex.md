@@ -45,8 +45,8 @@ Saving a pasted token replaces a connected key, and connecting replaces a
 pasted token.
 
 [**Change library source…**](../administration.md#changing-the-library-source)
-connects the same way when you switch to Plex. The setup wizard still takes a
-pasted token; connect once the source is Plex.
+connects the same way when you switch to Plex, and so does the
+[setup wizard](../getting-started/first-run.md).
 
 The connected key is stored encrypted, like the other credentials Trobar
 keeps, and never appears in the page or in a log.

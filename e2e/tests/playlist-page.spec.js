@@ -14,6 +14,8 @@ const PLAYLISTS = [
   { id: 71, title: "Garden mix", source_provider: "trobar", is_own: 1, track_count: 3, matched_count: 3 },
   { id: 72, title: "From the shop", source_provider: "tidal", is_own: 0, owner_username: "bob",
     track_count: 3, matched_count: 2 },
+  { id: 73, title: "Made on the go", source_provider: "device", source_device_name: "Ana's player", source_device_type: "dap",
+    source_device_icon: "dap-buttons", is_own: 1, track_count: 1, matched_count: 0 },
 ];
 const TRACKS = {
   71: [
@@ -26,6 +28,7 @@ const TRACKS = {
     { entry_id: 5, track_id: null, artist: "Nobody Here", title: "Elsewhere", album: "Gone", duration: null },
     { entry_id: 6, track_id: 15, artist: "Ilse", title: "North", album: "Maps", duration: 180 },
   ],
+  73: [{ entry_id: 7, track_id: null, artist: "", title: "01 Song", album: null, duration: null }],
 };
 const DEVICES = {
   71: [
@@ -33,6 +36,7 @@ const DEVICES = {
     { device_id: 902, name: "Player", device_type: "dap", icon: "dap-buttons", tracks: 3, pending: 2, mine: true, selected_by: [] },
   ],
   72: [{ device_id: 902, name: "Player", device_type: "dap", icon: "dap-buttons", tracks: 2, pending: 0, mine: false, selected_by: ["bob"] }],
+  73: [],
 };
 
 async function setup(page) {
@@ -78,6 +82,16 @@ test("the name opens the page: source, tracks in order, where it syncs; Back ret
   await pg.locator("[data-playlist-page-back]").click();
   await expect(page.locator("[data-playlists-list-view]")).toBeVisible();
   await expect(pg).toBeHidden();
+});
+
+test("a playlist made on a player names it, and a track with no artist says so", async ({ page }) => {
+  await setup(page);
+  await page.getByRole("button", { name: "Open Made on the go" }).click();
+  const pg = page.locator("[data-playlist-page]");
+  await expect(pg.locator("[data-playlist-page-source]")).toHaveText("From Ana's player");
+  await expect(pg.locator("[data-playlist-page-nowhere]")).toHaveText(
+    "It's already on Ana's player, where it was made. No other device gets it yet.");
+  await expect(pg.locator("[data-playlist-page-track]")).toContainText("unknown artist");
 });
 
 test("another service's playlist: read-only, owner named, a missing track greyed, someone else's device locked", async ({ page }) => {

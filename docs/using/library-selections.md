@@ -65,7 +65,8 @@ Tick the ones the music should go to, then:
   button says how many items will go.
 
 The dialog remembers the devices you last chose, separately for the Library,
-Playlists, Suggestions, Recently added and Recently released.
+Playlists, Suggestions, Recently added and Recently released. When it lists
+only one device, that one is always ticked.
 
 The **Basket** button at the top of the page (shown while something waits in
 it or is on its way to a device) opens one section per device. Its number

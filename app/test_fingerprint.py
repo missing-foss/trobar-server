@@ -13,6 +13,7 @@ never hits a real external service.
     python3 -m unittest test_fingerprint -v      # from app/
 """
 import shutil
+import sqlite3
 import tempfile
 import pathlib
 import unittest
@@ -578,6 +579,117 @@ class AcoustidUserKeyTests(_FingerprintTestBase):
             result = fingerprint.resolve_pending_fingerprints()
         self.assertEqual(result, {"checked": 1, "resolved": 0})
         self.assertIsNotNone(self._track_row(track_id)["fingerprint_checked_at"])
+
+
+class RefusalRecordTests(_FingerprintTestBase):
+    """A refusal is kept for the Administration page, naming the key, until
+    a lookup is answered or that key is changed."""
+
+    def _config(self, **values):
+        conn = db.get_conn()
+        try:
+            for key, value in values.items():
+                db.set_config(conn, key, value)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _refusal(self):
+        conn = db.get_conn()
+        try:
+            return fingerprint.refusal(conn)
+        finally:
+            conn.close()
+
+    def _refused(self, code):
+        self._add_track("A/A/%d.flac" % code)
+        with mock.patch("fingerprint._lookup", side_effect=fingerprint.KeyRefused(code, "no")):
+            with self.assertRaises(fingerprint.KeyRefused):
+                fingerprint.resolve_pending_fingerprints()
+
+    def test_every_refusing_code_has_a_key(self):
+        # A code added to one table only would raise KeyError inside the
+        # refusal handler, and the bell's notice would silently go away.
+        self.assertEqual(set(fingerprint._KEY_ERROR_CODES), set(fingerprint._KEY_OF_CODE))
+
+    def test_each_code_names_its_key(self):
+        self._config(acoustid_api_key="app-key", acoustid_user_key="user-key")
+        self.assertIsNone(self._refusal())
+        for code, key in ((4, "app"), (6, "user")):
+            self._refused(code)
+            self.assertEqual(self._refusal(), {"key": key, "code": code})
+        self._config(acoustid_user_key=None)
+        self._refused(21)
+        self.assertEqual(self._refusal(), {"key": "user", "code": 21})
+
+    def test_changing_the_refused_key_drops_it_and_changing_the_other_does_not(self):
+        self._config(acoustid_api_key="app-key", acoustid_user_key="user-key")
+        self._refused(4)
+        self._config(acoustid_user_key="another-user-key")
+        self.assertEqual(self._refusal(), {"key": "app", "code": 4})
+        self._config(acoustid_api_key="new-app-key")
+        self.assertIsNone(self._refusal())
+
+    def test_a_missing_user_key_stands_until_one_is_set(self):
+        self._config(acoustid_api_key="app-key")
+        self._refused(21)
+        self._config(acoustid_user_key="")
+        self.assertEqual(self._refusal(), {"key": "user", "code": 21})
+        self._config(acoustid_user_key="user-key")
+        self.assertIsNone(self._refusal())
+
+    def test_an_answered_lookup_drops_it(self):
+        self._config(acoustid_api_key="app-key")
+        # An earlier run that was answered: each run forgets on its own answer.
+        self._add_track("A/A/earlier.flac")
+        with mock.patch("fingerprint._lookup", return_value={"status": "ok", "results": []}):
+            fingerprint.resolve_pending_fingerprints()
+        self._refused(4)
+        with mock.patch("fingerprint._lookup", side_effect=RuntimeError("AcoustID error 3: bad fingerprint")):
+            fingerprint.resolve_pending_fingerprints()
+        self.assertEqual(self._refusal(), {"key": "app", "code": 4}, "an error that isn't an answer keeps it")
+        self._add_track("A/A/later.flac")
+        with mock.patch("fingerprint._lookup", return_value={"status": "ok", "results": []}):
+            fingerprint.resolve_pending_fingerprints()
+        self.assertIsNone(self._refusal())
+
+    def test_an_answered_lookup_is_kept_when_the_refusal_cannot_be_cleared(self):
+        self._config(acoustid_api_key="app-key")
+        self._refused(4)
+        self._add_track("A/A/later.flac")
+        real = db.get_conn
+        failures: list[str] = []
+
+        class _Locked:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, *args):
+                if sql.startswith("DELETE FROM app_config") and not failures:
+                    failures.append(sql)
+                    raise sqlite3.OperationalError("database is locked")
+                return self._conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        answer = {"status": "ok", "results": [{"id": "x", "score": 0.99, "recordings": [{"id": "mbid-1"}]}]}
+        with mock.patch("fingerprint._lookup", return_value=answer), \
+                mock.patch("fingerprint._fetch_musicbrainz_isrc", return_value="ISRC1"), \
+                mock.patch.object(fingerprint.db, "get_conn", side_effect=lambda: _Locked(real())), \
+                self.assertLogs(fingerprint._log, "WARNING"):
+            result = fingerprint.resolve_pending_fingerprints()
+        self.assertEqual(len(failures), 1)
+        # The refused track, whose lookup met the failed write, and the later one.
+        self.assertEqual(result, {"checked": 2, "resolved": 2})
+        # The next answered lookup cleared it.
+        self.assertIsNone(self._refusal())
+
+    def test_a_record_it_cannot_read_is_no_refusal(self):
+        self._config(acoustid_api_key="app-key")
+        for raw in ("not json", "[]", '{"key": "other"}', '{"key": "app", "code": 4}'):
+            self._config(**{fingerprint.REFUSAL_CONFIG: raw})
+            self.assertIsNone(self._refusal(), raw)
 
 
 if __name__ == "__main__":

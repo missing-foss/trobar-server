@@ -33,6 +33,26 @@ start.
 Sections below that need something from you say so up front; a section with no
 such flag needs nothing.
 
+## AcoustID: Connect, and Trobar's own application key (2.20.0)
+
+!!! warning "Action needed before 1 January 2027, if you use AcoustID lookups without a user key"
+    Press **Connect AcoustID…** under **Administration → Playlists**, or paste
+    a user key there.
+
+Playlist track matching now connects to AcoustID with one button, and Trobar
+ships its own application key, so you no longer register an application at
+acoustid.org. See [Playlist track matching](../administration.md#playlists).
+
+What this upgrade changes, by how your install was set up:
+
+- **No AcoustID key**: nothing. Lookups stay off until you connect.
+- **An application key and a user key**: nothing. Both are kept, now under
+  **Paste a key instead, or use your own application key**, and lookups go on
+  as before.
+- **An application key and no user key**: lookups go on, and the section warns
+  that from 1 January 2027 AcoustID refuses them. Connect, or paste a user key,
+  before then; after it, the bell says **AcoustID asks you to connect**.
+
 ## Disc 1 of a single-disc album loses its CD1- prefix; a one-time tag re-read (2.19.0)
 
 A track tagged as disc 1 used to be named `CD1-NN - Title` on a device, even on

@@ -49,14 +49,14 @@ Authorization: Bearer <device token>
 
 ```json
 {"user_id": 1, "username": "alice", "is_admin": false,
- "device_id": 3, "device_name": "Phone", "app_api": 11}
+ "device_id": 3, "device_name": "Phone", "app_api": 12}
 ```
 
 ## Versioning: the `app_api` level
 
 `GET /api/device/info` carries `"app_api": <integer>` beside the fields it
 always had. It is the level of this contract the server speaks —
-**11** today. A server from before the App API sends no such field.
+**12** today. A server from before the App API sends no such field.
 
 | level | brought |
 |---|---|
@@ -71,6 +71,8 @@ always had. It is the level of this contract the server speaks —
 | 9 | the account's notifications, as the web bell shows them |
 | 10 | where the account's plays go: whether it keeps them, and which services they are sent to |
 | 11 | switching where the account's plays go: keeping them, and each service |
+| 12 | phones that send plays themselves: the account's switch, the ListenBrainz and Maloja keys a phone copies, and the `sent` marks on its plays |
+| 13 | phones that send plays to Last.fm themselves, once an administrator allows it: the Last.fm copy and its `sent` mark |
 
 The rule for a client: read it as an integer and as nothing else — absent,
 `0` or anything that is not a number means *no App API*, and the screens
@@ -156,7 +158,7 @@ than failing the whole send.
 
 | Route | Returns |
 |---|---|
-| `GET /api/app/selections` | the selections the owner can see: their own, plus any linked to a device they own or have pinned; every selection for an admin. Each carries `title`, what to show for it, `null` once its playlist or track has gone |
+| `GET /api/app/selections` | the selections the owner can see: their own, plus any linked to a device they own or have pinned; every selection for an admin. Each carries `title`, what to show for it, `null` once its playlist or track has gone; `excluded_by_device`, `{"<device id>": n}`, how many of its tracks each device was told to stop syncing (*remove from sync*); and `excluded_ids_by_device`, `{"<device id>": [track ids]}`, the same tracks' ids, sorted. Both list only devices with such tracks, and only devices the owner may manage. A phone puts its own back with `redownload` on `POST /api/device/missing-tracks` |
 | `POST /api/app/selections/removal-count` `{device_id, type, target}` | `{"tracks": n}`, what removing it would delete from that device. Level 4 |
 | `POST /api/app/selections/remove` `{device_id, type, target}` | takes the owner's selection off that device and leaves any others it covers. `409` with `selected_by` when someone else's selection keeps it there; `400` for `autofit`, which is set in the browser. Level 4 |
 | `GET /api/app/devices` | the devices the owner may stage to, each with `sync_status` and `autofit` — the same shape as the browser's device list, `is_own`/`is_pinned` as real booleans |
@@ -182,10 +184,17 @@ Usage:
  "reported_free_bytes": 100, "reported_total_bytes": 2000, "device_used_bytes": 1900,
  "reported_foreign_bytes": 300, "folder_used_bytes": 1200,
  "free_bytes_reported_at": "…", "foreign_bytes_reported_at": "…",
- "limit_exceeds_physical_capacity": false}
+ "limit_exceeds_physical_capacity": false,
+ "on_device_bytes": 600, "waiting_bytes": 300, "own_file_bytes": 0,
+ "autofit_own_bytes": 0}
 ```
 
-`used_bytes` is Trobar's own share; every `reported_*` figure is what the
+`used_bytes` is every selected track, sent or not: `on_device_bytes` is what
+Trobar put there, `waiting_bytes` what is still to be sent, and the rest is
+selected tracks that are the person's own files. `own_file_bytes` is all of
+those files, selected or not: library tracks copied there by hand, which
+`reported_foreign_bytes` leaves out. `autofit_own_bytes` is the part of them
+that auto-fit chose, and `autofit.bytes` counts too. Every `reported_*` figure is what the
 device last sent and is **`null` when it never has** — a folder nobody
 measured is not an empty folder, and the two `*_reported_at` timestamps
 say when a figure was true.
@@ -346,6 +355,35 @@ relies on it, and change it.
 |---|---|
 | `GET /api/app/plays` | `{keep, services}`: `keep` is whether the account keeps plays from its devices (without it, sent plays are not stored); `services` holds `maloja`, `listenbrainz` and `lastfm`, each `{on, ready, error}`: `on` when plays are sent there, `ready` when its account is set up, `error` the last send's error or `null`. The account's own settings, no credentials |
 | `PATCH /api/app/plays` | `{"keep": bool}` and/or `{"services": {"<service>": {"on": bool}}}`, for one or more services; any other key or value is a `400`. The web Profile's rules: a service turns on only once it is `ready` (`409` otherwise, with the Profile's message), turning `keep` off keeps the plays already stored, and a service turned on sends only plays stored from then on. All or nothing: a `400` or `409` writes nothing, `keep` included. Answers as `GET` does |
+
+### Phones that send plays themselves
+
+Level 12. Once the account turns on *Let my phones send plays themselves*
+on its Profile (web only: a phone can't turn it on), a phone can copy the
+account's own ListenBrainz and Maloja keys and send its plays there
+itself, also when it can't reach the server.
+
+Level 13 adds Last.fm. Last.fm signs every request with the install's API
+account secret, so a phone gets Last.fm only while an administrator also
+turns on *Phones may send to Last.fm with this server's Last.fm app*
+(Administration, off by default), and only when it asks for it by name.
+It then gets that account's API key and shared secret with the account's
+own Last.fm session. Under the same rules as the other keys: https only,
+logged, deleted when told `null`.
+
+| Route | |
+|---|---|
+| `GET /api/app/plays` | Also `direct`: `{allowed, keys}`. `allowed` is the account's switch; `keys` holds `listenbrainz`, `maloja` and, from level 13, `lastfm`, each the **stamp** of the key a phone may hold now, or `null` when it may hold none: the switch off, the service off or not set up, a Maloja whose address isn't https, or, for Last.fm, the administrator's switch off, no API account, or an API address that isn't https. A stamp changes when the key or its address changes (for Last.fm, also the install's API key or secret), and says nothing about the key. This answer is the phone's contact: a phone told `null`, or not `allowed`, deletes its copy, and the hand-out log records it then |
+| `POST /api/app/plays/keys` | The keys whose stamp `GET` gives: `{"listenbrainz": {"api_base", "token", "stamp"}, "maloja": {"url", "key", "stamp"}}`, each only when it may be held. From level 13 the body may name the services wanted, `{"services": ["listenbrainz", "maloja", "lastfm"]}`, and `lastfm` comes only when named: `{"api_base", "api_key", "secret", "session", "stamp"}`. No body, or `{}`, means ListenBrainz and Maloja, as at level 12; an empty list or an unknown name is a `400`. `403` over plain http (behind the proxy, the forwarded protocol counts), and `403` while `TROBAR_TRUSTED_PROXY` is left at `*`, since any client could then claim https; both checked before anything is read, and `403` while the switch is off. Answered with `Cache-Control: no-store`. Each key handed out is logged: which phone, which service, when; never the key |
+| `DELETE /api/app/plays/keys` | The phone deleted its copies: of every key with no body, or of those named in `{"services": [...]}` (`listenbrainz`, `maloja`, `lastfm`); an empty list or an unknown name is a `400`. The Profile then stops listing the phone for them. For a phone whose own setting stops it sending itself |
+
+A play a phone already sent to a service carries it in `sent` on
+`POST /api/device/plays` (`{"artist", "title", "played_at", "sent":
+["listenbrainz"]}`, or with a `track_id`). The server stores it as any
+other play, and its forwarding skips those services for that play. Only
+`listenbrainz`, `maloja` and, from level 13, `lastfm`, each at most once;
+anything else refuses the whole request with a `400`. Whether the account keeps plays decides only
+the server's own history: a phone sends either way.
 
 ## What the browser has that the phone does not
 

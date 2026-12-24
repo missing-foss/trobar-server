@@ -279,6 +279,34 @@ test.describe("cross-surface staging basket (#303/#501)", () => {
     expect(sel.device_ids.split(",").map(Number)).toContain(device.id);
   });
 
+  for (const count of [1, 2]) {
+    test(`the picker with ${count} device(s): ${count === 1 ? "the only one is ticked" : "none is ticked for you"}`, async ({ page }) => {
+      // The household's devices are shared by every test: the page is given
+      // its own list.
+      await page.route("**/api/devices", async (route) => {
+        if (route.request().method() !== "GET") return route.fallback();
+        const response = await route.fetch();
+        const [first] = await response.json();
+        await route.fulfill({ response, json: Array.from({ length: count }, (_, i) => ({ ...first, id: 9000 + i, name: `Player ${i + 1}` })) });
+      });
+      await page.request.post("/api/devices", { data: { name: "basket-only-device" } });
+      await gotoHome(page);
+      await appData(page, "app.openDevicePicker('artist', 'E2E Only Artist', 'never-used-surface');");
+      const boxes = page.locator("[data-picker-device]").getByRole("checkbox");
+      await expect(boxes).toHaveCount(count);
+      const send = page.getByRole("button", { name: "Add & send now", exact: true });
+      if (count === 1) {
+        await expect(boxes).toBeChecked();
+        await expect(send).toBeEnabled();
+        await boxes.uncheck();
+        await expect(send).toBeDisabled();
+      } else {
+        for (const box of await boxes.all()) await expect(box).not.toBeChecked();
+        await expect(send).toBeDisabled();
+      }
+    });
+  }
+
   test("a remembered destination that no longer exists is dropped when the picker opens", async ({ page }) => {
     // The reported failure: deleting a device left its id in
     // basket_last_destinations, the picker copied it into deviceIds, and

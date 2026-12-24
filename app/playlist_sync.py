@@ -494,7 +494,11 @@ def plan_carry_over(conn, old_provider: str, target_id: str, client) -> dict:
 
     ph = ",".join("?" for _ in old_ids)
     old_groups: dict[tuple[str, int | None], list[int]] = {}
-    for r in conn.execute(f"SELECT id, title, owner_user_id FROM playlists WHERE id IN ({ph})", old_ids):
+    # One an admin gave to a member is unowned to its source, as the listing has it.
+    for r in conn.execute(
+            f"SELECT p.id, p.title, CASE WHEN g.user_id = p.owner_user_id THEN NULL ELSE p.owner_user_id END "
+            f"AS owner_user_id FROM playlists p LEFT JOIN playlist_given_owners g "
+            f"ON g.playlist_id = p.id AND g.source_named = 0 WHERE p.id IN ({ph})", old_ids):
         old_groups.setdefault((_norm_title(r["title"]), r["owner_user_id"]), []).append(r["id"])
     new_groups: dict[tuple[str, int | None], list[dict]] = {}
     for pl in listing:
@@ -608,6 +612,48 @@ def _matched_track_ids(conn, playlist_id: int) -> set[int]:
         (playlist_id,))}
 
 
+def _folder_artist(path: str | None) -> str:
+    """The artist a track's folders name, for an entry whose playlist gives
+    none (a file with only paths in it): Artist/Album/Track in the music
+    root, else "". An absolute path is outside it, where that folder can be
+    anything. Only shown, never matched with."""
+    parts = (path or "").split("/")
+    return parts[0] if len(parts) == 3 and parts[0] and ":" not in parts[0] and parts[0] != ".." else ""
+
+
+def _match_entry(conn, t: dict) -> int | None:
+    """The library track of one fetched entry, or None. identity.py's tiered
+    resolver: the provider's ISRC first (Tidal, Spotify and Navidrome give
+    one), then its MusicBrainz recording id (Jellyfin and Navidrome), then
+    path and artist/title matching, where the entry's album breaks ties. See
+    its docstring for the full cascade."""
+    return identity.resolve_playlist_track(
+        conn, artist=t["artist"], title=t["title"], path=t.get("path"), isrc=t.get("isrc"),
+        album=t.get("album"), mbid=t.get("mbid"),
+    )
+
+
+def _match_entries(conn, entries: list[dict]) -> list[int | None]:
+    """Each fetched entry's library track, in order. Only reads. An entry that
+    carries a guess is left None: whether the guess was accepted is asked when
+    the playlist is written."""
+    return [None if "suggested_track_id" in t else _match_entry(conn, t) for t in entries]
+
+
+def _rematch_gone(conn, entries: list[dict], matches: list[int | None]) -> None:
+    """Match again, in place, the entries whose track left the library since
+    _match_entries read it: a scan can run in between, and removes a track or
+    folds it into another. Called with the write lock held, so what it finds
+    stays true until the commit."""
+    ids = sorted({m for m in matches if m is not None})
+    here = {r["id"] for r in conn.execute(
+        "SELECT id FROM tracks WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))",
+        (json.dumps(ids),))}
+    for i, matched_id in enumerate(matches):
+        if matched_id is not None and matched_id not in here:
+            matches[i] = _match_entry(conn, entries[i])
+
+
 def _sync_one_playlist(
     conn, provider, provider_id: str, title: str, source_playlist_id: str | None = None,
     owner_user_id: int | None = None, mirror_caches: dict[str, dict] | None = None,
@@ -663,6 +709,11 @@ def _sync_one_playlist(
                      result.get("reason") or result.get("error") or "no reason given")
         return None
 
+    # Before the first write, so the write lock isn't held meanwhile: matching
+    # is most of a sync's work, tens of milliseconds an entry on a large
+    # library, and every other save would wait behind it.
+    matches = _match_entries(conn, result["tracks"])
+
     if source_playlist_id is not None:
         row = conn.execute(
             "SELECT id, owner_user_id, source_private FROM playlists "
@@ -716,6 +767,9 @@ def _sync_one_playlist(
         playlist_id = cur.lastrowid
     else:
         playlist_id = row["id"]
+        source_named = owner_user_id is not None
+        if owner_user_id is None and not source_private:
+            owner_user_id = given_owner(conn, playlist_id)
         # `shared` is deliberately left untouched on a normal re-sync (same
         # owner) — that's load-bearing, it's what stops every scheduled
         # sync from silently resetting a user's own sharing choice back to
@@ -754,12 +808,16 @@ def _sync_one_playlist(
              int(source_private), playlist_id, provider_id),
         ).rowcount == 0:
             return None
+        # After the check above: the sync's first write to this playlist is that one.
+        conn.execute("UPDATE playlist_given_owners SET source_named = ? WHERE playlist_id = ?",
+                     (int(source_named), playlist_id))
         if (owner_changed and owner_user_id is not None) or became_private:
             # Now private to its new owner, or to admins: whoever else had it
             # on a device can no longer see it, so it goes from there, as
             # when an owner stops sharing.
             revoke_non_owner_selections(conn, playlist_id, owner_user_id)
 
+    _rematch_gone(conn, result["tracks"], matches)
     matched_before = _matched_track_ids(conn, playlist_id)
     conn.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?", (playlist_id,))
     track_count = matched_count = 0
@@ -769,12 +827,7 @@ def _sync_one_playlist(
     # up here and isn't itself a bug; it's what the review list lets an
     # owner acknowledge.
     unresolved: list[dict] = []
-    for t in result["tracks"]:
-        # identity.py's tiered resolver: the provider's ISRC first (Tidal,
-        # Spotify and Navidrome give one), then its MusicBrainz recording id
-        # (Jellyfin and Navidrome), then path and artist/title matching, where the
-        # entry's album breaks ties. See its docstring for the full cascade.
-        path = t.get("path")
+    for t, matched_id in zip(result["tracks"], matches):
         if "suggested_track_id" in t:
             # A guess (from a device playlist's file name): matched only once
             # accepted, and kept in the review list either way, so the
@@ -787,16 +840,11 @@ def _sync_one_playlist(
                 "album": t.get("album"), "isrc": None,
                 "suggested_track_id": guess, "source_path": t.get("source_path"),
             })
-        else:
-            matched_id = identity.resolve_playlist_track(
-                conn, artist=t["artist"], title=t["title"], path=path, isrc=t.get("isrc"),
-                album=t.get("album"), mbid=t.get("mbid"),
-            )
-            if matched_id is None:
-                unresolved.append({
-                    "position": t["position"], "artist": t["artist"], "title": t["title"],
-                    "album": t.get("album"), "isrc": t.get("isrc"),
-                })
+        elif matched_id is None:
+            unresolved.append({
+                "position": t["position"], "artist": t["artist"], "title": t["title"],
+                "album": t.get("album"), "isrc": t.get("isrc"),
+            })
         if matched_id is not None:
             matched_count += 1
         track_count += 1
@@ -804,7 +852,9 @@ def _sync_one_playlist(
             "INSERT INTO playlist_tracks "
             "(playlist_id, position, artist, title, album, matched_track_id) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (playlist_id, t["position"], t["artist"], t["title"], t.get("album"), matched_id),
+            # An artist read from the entry's folders is stored to be shown; the
+            # review list keeps the source's own, which it knows a row by.
+            (playlist_id, t["position"], t["artist"] or _folder_artist(t.get("path")), t["title"], t.get("album"), matched_id),
         )
     sync_state.record_unresolved_playlist_tracks(conn, playlist_id, unresolved)
     # A device selecting this playlist hears of a track it gained or lost now,
@@ -1165,6 +1215,31 @@ def ma_account_owners(conn) -> dict[str, int]:
     it belongs to, as an admin set it."""
     return {r["instance_id"]: r["user_id"] for r in conn.execute(
         "SELECT instance_id, user_id FROM ma_account_owners")}
+
+
+def given_owner(conn, playlist_id: int) -> int | None:
+    """The member an admin gave this playlist to, if any. Used only where the
+    source names no member and doesn't have it private to someone else there."""
+    row = conn.execute("SELECT user_id FROM playlist_given_owners WHERE playlist_id = ?", (playlist_id,)).fetchone()
+    return row["user_id"] if row else None
+
+
+def set_given_owner(conn, playlist_id: int, user_id: int | None) -> None:
+    """Gives a playlist to a member, or back to everyone (None), at once: as
+    when a sync finds a new owner, it is private to them and leaves other
+    members' devices. Commits. Its mirror copies follow at the next sync."""
+    if user_id is None:
+        conn.execute("DELETE FROM playlist_given_owners WHERE playlist_id = ?", (playlist_id,))
+    else:
+        conn.execute("INSERT INTO playlist_given_owners (playlist_id, user_id) VALUES (?, ?) "
+                     "ON CONFLICT(playlist_id) DO UPDATE SET user_id = excluded.user_id", (playlist_id, user_id))
+    changed = conn.execute(
+        "UPDATE playlists SET owner_user_id = ?, shared = ?, shared_unreviewed = 0 "
+        "WHERE id = ? AND owner_user_id IS NOT ?",
+        (user_id, int(user_id is None), playlist_id, user_id)).rowcount
+    if changed and user_id is not None:
+        revoke_non_owner_selections(conn, playlist_id, user_id)
+    conn.commit()
 
 
 def ma_playlist_owner(pl: dict, owners: dict[str, int]) -> int | None:
@@ -2109,6 +2184,8 @@ def _sync_playlists(provider, provider_id: str, report=None) -> dict:
         ma_sources = _ma_sources(listing if provider is music_assistant_client else ma_listing)
         if provider is roon_client or ma_sources is not None:
             _infer_playlist_origins(conn, ma_sources)
+            # Before the rule playlists: a history rule asks outside services.
+            conn.commit()
 
         # Rule playlists are computed from the library, not listed by any
         # source, so "rule" never joins provider_ids and the cleanup below

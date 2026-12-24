@@ -59,7 +59,8 @@ class WindowPlaysTests(unittest.TestCase):
         self.assertTrue(all("min_ts" not in c.kwargs["params"] for c in get.call_args_list))
 
     def test_a_listen_without_a_time_is_skipped_not_the_end(self):
-        listens = [_listen(T0 + 9), {"listened_at": None, "track_metadata": {}}, _listen(T0 + 7, title="Two Suns")]
+        listens: list[dict] = [_listen(T0 + 9), {"listened_at": None, "track_metadata": {}},
+                               _listen(T0 + 7, title="Two Suns")]
         with mock.patch("listenbrainz.requests.get", side_effect=[_page(listens), _page([])]):
             plays = listenbrainz.window_plays("alice", START)
         assert plays is not None

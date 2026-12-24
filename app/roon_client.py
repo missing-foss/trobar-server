@@ -125,6 +125,14 @@ def stop() -> None:
         _stop_locked()
 
 
+def forget_pairing() -> None:
+    """Stops talking to Roon and drops the pairing token. Roon keeps listing
+    the extension until it is removed there."""
+    with _conn_lock:
+        _stop_locked()
+        TOKEN_FILE.unlink(missing_ok=True)
+
+
 def _connect_locked() -> None:
     global _roon, _last_connect_attempt
     _stop_locked()

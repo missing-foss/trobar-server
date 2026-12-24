@@ -20,10 +20,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from flask import jsonify, request, abort, Blueprint
+from urllib.parse import urlsplit
+
+from flask import jsonify, request, abort, Blueprint, url_for
 from flask_babel import gettext as _
 from werkzeug.security import generate_password_hash
 
+import acoustid_link
 import album_lookup
 import artist_images
 import artist_mbid_lookup
@@ -32,6 +35,7 @@ import db
 import source_health
 import emby_client
 import filesystem_client
+import fingerprint
 import jellyfin_client
 import jobs
 import lidarr_client
@@ -40,6 +44,9 @@ import lms_client
 import music_assistant_client
 import mirror
 import mirror_runs
+import notifications
+import old_connection
+import play_direct
 import play_forward
 import playlist_sync
 import provenance
@@ -55,6 +62,7 @@ import spotify_forget
 import spotify_expiry
 import spotify_public_removal
 import transcode
+import write_lock_guard
 from web_common import (
     _PROVIDERS,
     _PROVIDER_SWITCH_LOCK,
@@ -70,6 +78,7 @@ from web_common import (
     _invalid_url_message,
     _is_valid_url,
     _music_root_is_readonly,
+    _owner_from_body,
     _trusted_proxy,
     get_current_user_id,
     oauth,
@@ -687,6 +696,15 @@ def api_admin_config():
             if "lastfm_api_key_default" in body:
                 db.set_config(conn, "lastfm_api_key_default", body.get("lastfm_api_key_default") or None)
                 conn.commit()
+            if "lastfm_phones" in body:
+                # After the API account above, so one save can set both. On
+                # needs that account: it is what the phones would get.
+                on = body.get("lastfm_phones") is True
+                if on and play_forward.lastfm_app(conn) is None:
+                    _config_field_error("lastfm_phones", _(
+                        "Add this server's Last.fm API key and shared secret first."))
+                play_direct.set_lastfm_phones(conn, on)
+                conn.commit()
 
             # TheAudioDB key makes the cleanly-licensed source
             # the primary for artist images; clearing it falls back to the
@@ -707,13 +725,12 @@ def api_admin_config():
             # shape as the other provider keys here — no cache to
             # invalidate on change, unlike audiodb_api_key above.
             if "acoustid_api_key" in body:
-                db.set_config(conn, "acoustid_api_key", (body.get("acoustid_api_key") or "").strip() or None)
-                conn.commit()
+                # A connected key works only with the application key it was asked under.
+                acoustid_link.set_own_app_key(conn, body.get("acoustid_api_key"))
             # The user key AcoustID requires on every lookup from 1 January
             # 2027, sent next to the application key above.
             if "acoustid_user_key" in body:
-                db.set_config(conn, "acoustid_user_key", (body.get("acoustid_user_key") or "").strip() or None)
-                conn.commit()
+                acoustid_link.set_pasted_key(conn, body.get("acoustid_user_key"))
 
             # Point suggestions/listening-history reads at a self-hosted
             # alternative (Libre.fm, self-hosted ListenBrainz) instead of
@@ -1169,9 +1186,11 @@ def api_admin_config():
             "lastfm_api_key_default": db.get_config(conn, "lastfm_api_key_default") or "",
             "lastfm_app_api_key": db.get_config(conn, "lastfm_app_api_key") or "",
             "lastfm_app_secret_set": bool(db.get_config(conn, play_forward.APP_SECRET_CONFIG)),
+            "lastfm_phones": db.get_config(conn, play_direct.LASTFM_PHONES_CONFIG) == "1",
             "audiodb_api_key": db.get_config(conn, "audiodb_api_key") or "",
             "acoustid_api_key": db.get_config(conn, "acoustid_api_key") or "",
             "acoustid_user_key": db.get_config(conn, "acoustid_user_key") or "",
+            "acoustid_link": _acoustid_link_state(conn),
             "lastfm_api_base": db.get_config(conn, "lastfm_api_base") or "",
             "listenbrainz_api_base": db.get_config(conn, "listenbrainz_api_base") or "",
             "transcode_concurrency": _config_int(conn, "transcode_concurrency", 1),
@@ -1310,6 +1329,54 @@ def api_admin_jellyfin_disconnect():
         return jsonify(jellyfin_link.state(conn))
 
 
+def _acoustid_link_state(conn) -> dict:
+    """acoustid_link.state() with the refusal that still stands (None when
+    there is none): connecting or disconnecting can end one, so every answer
+    about the connection carries it."""
+    return {**acoustid_link.state(conn), "refused": fingerprint.refusal(conn)}
+
+
+def _acoustid_device() -> str:
+    """The name AcoustID shows the admin on its approval page: Trobar and
+    the host the admin is browsing, so one install is told from another."""
+    host = (urlsplit(f"//{request.host}").hostname or "").strip()
+    return f"Trobar-{host}" if host else "Trobar"
+
+
+@bp.route("/api/admin/acoustid/connect", methods=["POST"])
+def api_admin_acoustid_connect():
+    """Asks AcoustID for a link to approve; answers the connection's state
+    with the code and the url, or 502 when AcoustID gave none."""
+    with db.connection() as conn:
+        require_admin(conn)
+        try:
+            acoustid_link.request_link(
+                conn, _acoustid_device(), url_for("index", _external=True) + "#/admin")
+        except acoustid_link.LinkError as e:
+            _log.warning("AcoustID Connect failed: %s", e)
+            return jsonify({"error": _("AcoustID did not give a link. Try again in a moment.")}), 502
+        return jsonify(_acoustid_link_state(conn))
+
+
+@bp.route("/api/admin/acoustid/link", methods=["GET"])
+def api_admin_acoustid_link():
+    """The connection's state. While a link is pending, asks AcoustID first:
+    coming back from acoustid.org shows the outcome at once."""
+    with db.connection() as conn:
+        require_admin(conn)
+        acoustid_link.check_pending(conn)
+        return jsonify(_acoustid_link_state(conn))
+
+
+@bp.route("/api/admin/acoustid/disconnect", methods=["POST"])
+def api_admin_acoustid_disconnect():
+    """Forgets the connected or pending key on this server."""
+    with db.connection() as conn:
+        require_admin(conn)
+        acoustid_link.disconnect(conn)
+        return jsonify(_acoustid_link_state(conn))
+
+
 @bp.route("/api/admin/config/test-connection", methods=["POST"])
 def api_admin_config_test_connection():
     """#509 item 3: verify credentials AS TYPED, without saving them — the
@@ -1365,7 +1432,8 @@ def api_admin_provider_switch_test():
 @bp.route("/api/admin/provider/switch/preview", methods=["POST"])
 def api_admin_provider_switch_preview():
     """The flow's review step: what switching to the target would carry
-    over, remove and keep, counted now. Takes the same body as the switch,
+    over, remove and keep, counted now, and what still uses the old provider's
+    connection (`old_connection`). Takes the same body as the switch,
     since the carry-over is computed from the target's own playlists, read
     with the connection as typed, or the one it already has. Changes nothing. A POST so the
     credentials stay out of the URL."""
@@ -1375,7 +1443,9 @@ def api_admin_provider_switch_preview():
         target = _switch_target(conn, body)
         values = _switch_values(conn, target, body)
         carry = _plan_carry_over(conn, target, values)
-        return jsonify(playlist_sync.switch_preview(conn, _active_provider_id(conn), carry))
+        old = _active_provider_id(conn)
+        return jsonify({**playlist_sync.switch_preview(conn, old, carry),
+                        "old_connection": old_connection.describe(conn, old)})
 
 
 @bp.route("/api/admin/provider/switch", methods=["POST"])
@@ -1386,15 +1456,22 @@ def api_admin_provider_switch():
     carries over exactly the old playlists the body's `carry` lists (the
     ids the review step showed). Then it stores the connection, carries the
     old provider's playlists over to their namesakes in the target, removes
-    the rest, makes the target active and starts the first playlist sync. Returns the preview as it
+    the rest, makes the target active and starts the first playlist sync.
+    The old provider's connection stays, unless the body has
+    `old_connection: {"remove": true, "members": [ids]}`: then it is
+    forgotten, with those members' own keys. Returns the preview as it
     stood just before the switch, which is what it carried over and
-    removed, and the sync job. Refused while a playlist sync runs: that sync would write
+    removed, what was forgotten, and the sync job. Refused while a playlist sync runs: that sync would write
     the old provider's rows back after the removal."""
     with db.connection() as conn:
         require_admin(conn)
         body = request.get_json(force=True) or {}
         target = _switch_target(conn, body)
         values = _switch_values(conn, target, body)
+        try:
+            members = old_connection.members_to_forget(body.get("old_connection"))
+        except ValueError:
+            abort(400)
         if playlist_sync.sync_status()["running"]:
             abort(409, description=_(
                 "A playlist sync is running. Switch when it has finished."))
@@ -1426,11 +1503,14 @@ def api_admin_provider_switch():
             if playlist_sync.sync_status()["running"]:
                 abort(409, description=_(
                     "A playlist sync is running. Switch when it has finished."))
-            report = playlist_sync.switch_preview(conn, _active_provider_id(conn), carry)
+            old = _active_provider_id(conn)
+            report = playlist_sync.switch_preview(conn, old, carry)
             _connect_switch_target(target, values)
             _switch_provider_rows(conn, target, carry["pairs"])
+            # Before the first sync, which reads Music Assistant too.
+            forgotten = None if members is None else old_connection.forget(conn, old, members)
             sync = playlist_sync.start_sync(_PROVIDERS[target], target)
-    return jsonify({**report, "provider": target, "sync": sync})
+    return jsonify({**report, "provider": target, "forgotten": forgotten, "sync": sync})
 
 
 @bp.route("/api/admin/health")
@@ -1528,6 +1608,19 @@ def api_admin_health():
                 (_HEALTH_ITEM_LIMIT,),
             )
         ]
+        # #847: folders the scan couldn't open; the files inside were never
+        # seen, so the folder is named and counted instead.
+        unreadable_folder_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM scan_unreadable_folders").fetchone()["n"]
+        fingerprint_failed_count += unreadable_folder_count
+        unreadable_folders = [
+            {**dict(r), "tried_again": bool(r["tried_again"])}
+            for r in conn.execute(
+                "SELECT relative_path, reason, first_at, last_at, last_at > first_at AS tried_again "
+                "FROM scan_unreadable_folders ORDER BY relative_path LIMIT ?",
+                (_HEALTH_ITEM_LIMIT,),
+            )
+        ]
         # #847: damaged files that got a fingerprint from the audio before the
         # damage. They read, so they are listed apart and not counted.
         fingerprint_damaged_count = conn.execute(
@@ -1587,6 +1680,8 @@ def api_admin_health():
             "duplicates": {"count": dup_total, "items": duplicates},
             "fingerprint_failed": {"count": fingerprint_failed_count, "items": fingerprint_failed,
                                    "unreadable": {"count": unreadable_count, "items": unreadable_files},
+                                   "unreadable_folders": {"count": unreadable_folder_count,
+                                                          "items": unreadable_folders},
                                    "damaged": {"count": fingerprint_damaged_count,
                                                "items": fingerprint_damaged}},
             "unidentified_fingerprints": {"count": unidentified_count, "items": unidentified},
@@ -1632,6 +1727,16 @@ def api_admin_source_health():
                         "alert_hours": source_health.ALERT_HOURS})
 
 
+@bp.route("/api/admin/slow-saves")
+def api_admin_slow_saves():
+    """Admin-only: the saves that kept the database busy, per kind of job
+    (write_lock_guard.slow_saves), and the jobs that never managed to save
+    (notifications.unsaved_jobs): the Slow saves box on Status, Health."""
+    with db.connection() as conn:
+        require_admin(conn)
+        return jsonify({**write_lock_guard.slow_saves(), "unsaved": notifications.unsaved_jobs(conn)})
+
+
 def _ma_account_rows(conn, instance_id: str, listing: dict) -> list[int]:
     """Trobar's rows for the Music Assistant playlists only this account
     carries: the ones an owner mapping would give to a member."""
@@ -1663,16 +1768,6 @@ def api_admin_ma_accounts():
             for a in accounts["accounts"]]})
 
 
-def _validated_ma_owner(conn, body) -> int | None:
-    owner = body.get("owner_user_id") if isinstance(body, dict) else None
-    if owner is None:
-        return None
-    if not isinstance(owner, int) or isinstance(owner, bool) \
-            or conn.execute("SELECT 1 FROM users WHERE id = ?", (owner,)).fetchone() is None:
-        abort(400, description=_("Unknown user."))
-    return owner
-
-
 @bp.route("/api/admin/music-assistant/accounts/<path:instance_id>/preview", methods=["POST"])
 def api_admin_ma_account_preview(instance_id):
     """What giving this account to a member would do, before it is saved:
@@ -1680,7 +1775,7 @@ def api_admin_ma_account_preview(instance_id):
     of those go, per member. Nothing changes here."""
     with db.connection() as conn:
         require_admin(conn)
-        owner = _validated_ma_owner(conn, request.get_json(silent=True) or {})
+        owner = _owner_from_body(conn, request.get_json(silent=True) or {})
         rows = _ma_account_rows(conn, instance_id, music_assistant_client.list_playlists())
         if owner is None or not rows:
             return jsonify({"playlists": len(rows) if owner is not None else 0, "revoked": []})
@@ -1707,7 +1802,7 @@ def api_admin_ma_account_owner(instance_id):
         # playlists visible to all from the next sync.
         if not isinstance(body, dict) or "owner_user_id" not in body:
             abort(400, description=_("Say who the account belongs to: a member, or null for everyone."))
-        owner = _validated_ma_owner(conn, body)
+        owner = _owner_from_body(conn, body)
         if owner is None:
             conn.execute("DELETE FROM ma_account_owners WHERE instance_id = ?", (instance_id,))
         else:

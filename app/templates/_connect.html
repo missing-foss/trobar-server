@@ -1,0 +1,125 @@
+{#- SPDX-FileCopyrightText: 2026 missing-foss
+    SPDX-License-Identifier: AGPL-3.0-or-later
+
+    Connecting a library source without typing its credential, for the
+    Administration page, its Change library source dialog and the setup
+    wizard. Their script is connectLinks(), in _page_js.html. -#}
+{#- Connect Plex (plex_link.py), on a card that has its own Plex URL field:
+    the admin allows Trobar at plex.tv and the server keeps only the token
+    of that one Plex server, or the admin pastes a token. `slot` is the
+    connection (source or mirror), `p` prefixes its ids and test ids,
+    `token_field` is its pasted token in adminConfig, and `live` its
+    connection check. The Change library source dialog gives `url`, where
+    its own URL field lives, and no `token_field`: it has its own paste
+    field. `notes` adds what Disconnect does and doesn't undo. -#}
+{% macro plex_connect(slot, p, token_field, live, ended_text, choose_text, url='', notes=true) %}
+                <div x-show="plexLinks.{{ slot }}.state === 'ended'" data-testid="{{ p }}-ended"
+                  class="mt-2 flex items-start gap-2 rounded-md border border-red-300 bg-red-50 text-red-800 text-xs px-3 py-2">
+                  <span>{{ ended_text }}</span>
+                </div>
+                <div x-show="plexLinks.{{ slot }}.state === 'no_server'" data-testid="{{ p }}-no-server"
+                  class="mt-2 flex items-start gap-2 rounded-md border border-amber-600 bg-yellow-100 text-yellow-700 text-xs px-3 py-2">
+                  <span aria-hidden="true">⚠️</span>
+                  <span>{{ _("The Plex account you allowed reaches no Plex server. Sign in at plex.tv with the account that owns the server, or one it is shared with, then connect again.") }}</span>
+                </div>
+                <div x-show="['none', 'ended', 'no_server', 'pasted'].includes(plexLinks.{{ slot }}.state)" class="mt-2">
+                  <button type="button" id="cfg-{{ p }}-connect" @click="connectPlex('{{ slot }}'{% if url %}, {{ url }}{% endif %})" :disabled="plexBusy.{{ slot }}"
+                    class="px-3 py-1.5 text-sm rounded bg-indigo-600 text-on-primary font-semibold disabled:opacity-50"
+                    x-text="['ended', 'no_server'].includes(plexLinks.{{ slot }}.state) ? t('plexConnectAgain') : t('plexConnect')"></button>
+                  <p x-show="plexLinks.{{ slot }}.state === 'none'" class="mt-1 text-xs text-gray-500">{{ _("Opens plex.tv in a new tab, where you sign in and allow Trobar. Trobar then asks plex.tv for a key to this one Plex server and keeps only that key, not your Plex account's.") }}</p>
+                </div>
+                <p x-show="plexError.{{ slot }}" class="mt-1 text-xs text-red-600" role="alert" data-testid="{{ p }}-error" x-text="plexError.{{ slot }}"></p>
+                <template x-if="plexLinks.{{ slot }}.state === 'pending'">
+                  <div data-testid="{{ p }}-waiting" class="mt-2 rounded-md border border-gray-200 bg-panel px-3 py-3">
+                    <p class="text-xs text-gray-600">{{ _("Sign in at plex.tv in the tab that opened and allow Trobar. This page updates by itself once you do.") }}</p>
+                    <p class="mt-1 text-xs text-gray-600" x-text="plexExpiresText('{{ slot }}')"></p>
+                    <div class="mt-2 flex flex-wrap items-center gap-2">
+                      <a :href="plexLinks.{{ slot }}.url" target="_blank" rel="noopener noreferrer"
+                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Open plex.tv again") }}</a>
+                      <button type="button" @click="disconnectPlex('{{ slot }}')" :disabled="plexBusy.{{ slot }}" data-testid="{{ p }}-cancel"
+                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Cancel") }}</button>
+                    </div>
+                  </div>
+                </template>
+                <template x-if="plexLinks.{{ slot }}.state === 'choose'">
+                  <fieldset data-testid="{{ p }}-choose" class="mt-2 rounded-md border border-gray-200 bg-panel px-3 py-3">
+                    <legend class="sr-only">{{ _("Plex server") }}</legend>
+                    <p class="text-xs text-gray-600">{{ choose_text }}</p>
+                    <div class="mt-2 space-y-1.5">
+                      <template x-for="server in plexLinks.{{ slot }}.servers" :key="server.id">
+                        <label class="flex flex-wrap items-center gap-2 text-sm text-gray-900">
+                          <input type="radio" name="{{ p }}-server" :value="server.id" x-model="plexPick.{{ slot }}">
+                          <span x-text="server.name"></span>
+                          <span class="text-xs text-gray-500" x-text="server.owned ? t('plexServerYours') : (server.owner ? t('plexServerSharedBy', {owner: server.owner}) : t('plexServerShared'))"></span>
+                        </label>
+                      </template>
+                    </div>
+                    <div class="mt-3 flex flex-wrap items-center gap-2">
+                      <button type="button" @click="choosePlexServer('{{ slot }}')" :disabled="plexBusy.{{ slot }} || !plexPick.{{ slot }}" data-testid="{{ p }}-use-server"
+                        class="px-3 py-1.5 text-sm rounded bg-indigo-600 text-on-primary font-semibold disabled:opacity-50">{{ _("Use this server") }}</button>
+                      <button type="button" @click="disconnectPlex('{{ slot }}')" :disabled="plexBusy.{{ slot }}"
+                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Cancel") }}</button>
+                    </div>
+                  </fieldset>
+                </template>
+                <div x-show="plexLinks.{{ slot }}.state === 'connected'" class="mt-2 flex flex-wrap items-center gap-2">
+                  <button type="button" @click="disconnectPlex('{{ slot }}')" :disabled="plexBusy.{{ slot }}" data-testid="{{ p }}-disconnect"
+                    class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Disconnect") }}</button>
+                  {% if notes %}<span class="text-xs text-gray-500">{{ _("Disconnect forgets the key here. To remove Trobar from your Plex account too, use Authorized Devices in your Plex account settings.") }}</span>{% endif %}
+                </div>
+                {% if token_field %}<details x-show="!['pending', 'choose'].includes(plexLinks.{{ slot }}.state)" class="mt-3" :open="plexPasteOpen('{{ slot }}')" data-testid="{{ p }}-paste">
+                  <summary class="text-xs text-gray-600 cursor-pointer">{{ _("Paste a Plex token instead") }}</summary>
+                  <div class="mt-2 pl-3 border-l border-gray-200">
+                    <label for="cfg-{{ p }}-token" class="block text-xs text-gray-500 mb-1">{{ _("Plex token") }}</label>
+                    <input id="cfg-{{ p }}-token" x-model="adminConfig.{{ token_field }}" type="password"
+                      @blur="testConnection('{{ live }}', ['url','token'])"
+                      class="border border-gray-300 rounded px-2 py-1 text-sm w-56 max-w-full">
+                    <p class="mt-1 text-xs text-gray-500">{{ _("For a Plex server that can't reach plex.tv. Saving one replaces a connected key.") }}</p>
+                  </div>
+                </details>{% endif %}
+{% endmacro %}
+
+{#- Jellyfin's Quick Connect (jellyfin_link.py), on the library source card
+    and in the Change library source dialog: Trobar shows a code, and the
+    admin approves it in a Jellyfin app. `p` prefixes its ids and test ids,
+    `url` is where the URL typed beside it lives. Pasting an API key instead
+    is the caller's own field. `notes` as above. -#}
+{% macro jellyfin_connect(p, url, notes=true) %}
+                <div x-show="jellyfinLink.state === 'ended'" data-testid="{{ p }}-ended"
+                  class="mt-2 flex items-start gap-2 rounded-md border border-red-300 bg-red-50 text-red-800 text-xs px-3 py-2">
+                  <span>{{ _("Jellyfin no longer accepts Trobar's sign-in: the account's password changed, or Trobar was removed under Dashboard › Devices. Playlists stay as they were until you connect again.") }}</span>
+                </div>
+                <div x-show="jellyfinQcOff" data-testid="{{ p }}-qc-off"
+                  class="mt-2 flex items-start gap-2 rounded-md border border-amber-600 bg-yellow-100 text-yellow-700 text-xs px-3 py-2">
+                  <span aria-hidden="true">⚠️</span>
+                  <span>{{ _("Quick Connect is turned off on this Jellyfin server. An administrator can turn it on under Dashboard › General › Enable Quick Connect, or paste an API key below.") }}</span>
+                </div>
+                <div x-show="['none', 'ended', 'pasted'].includes(jellyfinLink.state)" class="mt-2">
+                  <button type="button" id="cfg-{{ p }}-connect" @click="connectJellyfin({{ url }})" :disabled="jellyfinBusy"
+                    class="px-3 py-1.5 text-sm rounded bg-indigo-600 text-on-primary font-semibold disabled:opacity-50"
+                    x-text="jellyfinLink.state === 'ended' ? t('jellyfinConnectAgain') : t('jellyfinConnect')"></button>
+                  <p x-show="jellyfinLink.state === 'none'" class="mt-1 text-xs text-gray-500">{{ _("Trobar shows a code. You approve it in any Jellyfin app you're signed in to, and Trobar reads your playlists as you.") }}</p>
+                </div>
+                <p x-show="jellyfinError" class="mt-1 text-xs text-red-600" role="alert" data-testid="{{ p }}-error" x-text="jellyfinError"></p>
+                <template x-if="jellyfinLink.state === 'pending'">
+                  <div data-testid="{{ p }}-waiting" class="mt-2 rounded-md border border-gray-200 bg-panel px-3 py-3">
+                    <p class="text-xs text-gray-600">{{ _("In a Jellyfin app where you're signed in, open Settings › Quick Connect and enter:") }}</p>
+                    <p class="mt-2 font-mono text-2xl tracking-widest text-gray-900" data-testid="{{ p }}-code" x-text="jellyfinCodeText()"></p>
+                    <p class="mt-1 text-xs text-gray-500" x-text="jellyfinExpiresText()"></p>
+                    <div class="mt-2 flex flex-wrap items-center gap-2">
+                      <a :href="jellyfinQuickConnectPage({{ url }})" target="_blank" rel="noopener noreferrer"
+                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Open Jellyfin's Quick Connect page") }}</a>
+                      <button type="button" @click="disconnectJellyfin()" :disabled="jellyfinBusy" data-testid="{{ p }}-cancel"
+                        class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Cancel") }}</button>
+                    </div>
+                  </div>
+                </template>
+                <div x-show="jellyfinLink.state === 'connected'" class="mt-2">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button type="button" @click="disconnectJellyfin()" :disabled="jellyfinBusy" data-testid="{{ p }}-disconnect"
+                      class="text-xs px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50">{{ _("Disconnect") }}</button>
+                    {% if notes %}<span class="text-xs text-gray-500" x-text="t('jellyfinDeviceNote', {account: jellyfinLink.account || ''})"></span>{% endif %}
+                  </div>
+                  {% if notes %}<p class="mt-1 text-xs text-gray-500" data-testid="{{ p }}-members-off">{{ _("Members' own playlists: not read while connected this way. They need an API key (below) so Trobar can read every member's playlists; those already synced stay as they are.") }}</p>{% endif %}
+                </div>
+{% endmacro %}

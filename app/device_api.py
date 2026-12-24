@@ -338,7 +338,9 @@ def api_device_plays():
     """Plays on this device: {"plays": [{"track_id": n, "played_at": unix
     seconds}]}, at most device_plays.PLAYS_MAX. A play another app made has no
     track id and goes by its metadata instead: {"artist", "title", "album"?,
-    "source"?, "played_at"} (App API 8). Stored only if the device's owner
+    "source"?, "played_at"} (App API 8). Either may carry "sent", the
+    services the phone already sent it to itself, which forwarding then
+    skips for it (App API 12). Stored only if the device's owner
     keeps a play history (device_plays.py); a retry stores nothing twice.
     Device Bearer token. Returns {"enabled", "stored", "duplicates",
     "unknown", "bad_time", "outside_library"}."""
@@ -759,6 +761,13 @@ def api_device_ack():
         return jsonify({"status": "ok"})
 
 
+def _validated_keep(body) -> list[int]:
+    keep = body.get("keep", []) if isinstance(body, dict) else None
+    if not isinstance(keep, list) or not all(isinstance(i, int) and not isinstance(i, bool) for i in keep):
+        abort(400, description=_("keep must be a list of track ids."))
+    return keep
+
+
 @bp.route("/api/device/gone", methods=["POST"])
 def api_device_gone():
     """The device's choice for tracks whose files left the server's library
@@ -767,13 +776,21 @@ def api_device_gone():
     ack of "removed" instead, after the device deleted the file."""
     with db.connection() as conn:
         device = _authenticated_device(conn)
-        body = request.get_json(force=True, silent=True)
-        if not isinstance(body, dict):
-            abort(400, description=_("keep must be a list of track ids."))
-        keep = body.get("keep", [])
-        if not isinstance(keep, list) or not all(isinstance(i, int) and not isinstance(i, bool) for i in keep):
-            abort(400, description=_("keep must be a list of track ids."))
+        keep = _validated_keep(request.get_json(force=True, silent=True))
         return jsonify({"status": "ok", "kept": sync_state.keep_gone_tracks(conn, device["id"], keep)})
+
+
+@bp.route("/api/device/unselected", methods=["POST"])
+def api_device_unselected():
+    """The person's choice for files they copied themselves, which a
+    selection covered and none does now (`unselected` in /changes). Body
+    {"keep": [track ids]}: the files are theirs again and the server forgets
+    them. Deleting one is an ack of "removed" instead, after the device
+    deleted the file. Deciding later sends nothing."""
+    with db.connection() as conn:
+        device = _authenticated_device(conn)
+        keep = _validated_keep(request.get_json(force=True, silent=True))
+        return jsonify({"status": "ok", "kept": device_store.keep_unselected_tracks(conn, device["id"], keep)})
 
 
 @bp.route("/api/device/missing-tracks", methods=["POST"])

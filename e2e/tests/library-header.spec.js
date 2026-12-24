@@ -23,11 +23,12 @@ test.beforeEach(async ({ page }) => {
   await page.evaluate((list) => { window.Alpine.$data(document.querySelector("[x-data]")).artists = list; }, LIST);
 });
 
-test("the header counts artists, albums and tracks, and the artist count follows the search", async ({ page }) => {
+test("the header counts artists, albums and tracks, and stays the library's during a search", async ({ page }) => {
   const counts = page.locator("[data-library-header] [data-library-counts]");
   await expect(counts).toHaveText("3 artists · 8 albums · 80 tracks");
   await page.getByPlaceholder("Search for an artist or album…").fill("mu");
-  await expect(counts).toHaveText("1 artist · 8 albums · 80 tracks");
+  await expect(page.locator("button", { hasText: "Björk" })).toHaveCount(0); // the list did follow
+  await expect(counts).toHaveText("3 artists · 8 albums · 80 tracks");
 });
 
 test("Rescan and Full rescan are in the header, above both columns", async ({ page }) => {

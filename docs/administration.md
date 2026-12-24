@@ -43,7 +43,9 @@ An admin sees the whole server:
   the time of the last check and **Check now**; and
   **Source health**, every playlist source and whether its syncs are failing.
   An alerting source is also among the admins' notifications, under the bell
-  in the header.
+  in the header. **Slow saves** counts the saves that kept the database busy for
+  10 seconds or more, by what was saving, and names any background task that
+  couldn't save its work.
 - **Background tasks**: queued, running, finished and failed background jobs,
   with their progress and errors. The pill shows how many have failed.
 
@@ -144,10 +146,27 @@ was.
       Switching away from Filesystem removes nothing: its `.m3u` folder is
       read whichever provider is active.
 
+    - **Trobar's connection to the old provider**: what still uses it, and
+      whether to keep it.
+        - **Keep it**: if you come back, there is nothing to connect again.
+          It is chosen for you when members have connected their own Plex
+          accounts, and for Music Assistant, whose playlists Trobar syncs
+          under every provider.
+        - **Remove it**: Trobar forgets the connection. For Plex, it also
+          forgets the keys of the members named there. The dialog says what is
+          left to remove on the other side, such as the API key in Jellyfin or
+          Trobar's entry in your Plex account. A Trobar connected with Quick
+          Connect is signed out of Jellyfin.
+
+      A playlist mirror to that server has a connection of its own and goes on
+      either way, except for Music Assistant, whose mirror uses the same one
+      and stops. Filesystem has no connection, so nothing is asked.
+
    The confirm button names the target, e.g. **Switch to Jellyfin**.
 4. **Done**: the switch re-tests the connection before changing anything,
    then starts the first playlist sync from the new provider and shows its
-   result. A switch is refused while a playlist sync is already running.
+   result. If you removed the old connection, it says so. A switch is refused
+   while a playlist sync is already running.
 
 First-run setup keeps its own provider picker: there is nothing to lose yet.
 
@@ -160,13 +179,24 @@ Three keys live in different sections:
   both set, members can connect their Last.fm and send plays to it. The secret
   is stored encrypted and never shown again. Set its callback URL to your
   server's address.
+- **Phones may send to Last.fm with this server's Last.fm app** (under the
+  API account above, off by default) — lets the phones of members who turned
+  on *Let my phones send plays themselves* send their plays to Last.fm
+  without this server. Each such phone then gets this API key and its shared
+  secret, with the member's own Last.fm session, over https only, and each
+  hand-out is logged. Anyone who can read such a phone's storage could use the
+  secret. Turning it off has each phone delete its copy the next time it
+  connects. It can't be turned on until the API account is set.
 - **Default Last.fm API key** (**Listening → Listening history**) — used for suggestions and listening stats for any
   user who hasn't set a personal key in their own profile.
 
-Since 1 December 2026, Last.fm answers a key only when its owner has a Last.fm
-Pro subscription, and that holds for both Last.fm keys here. See
+Since 1 December 2026, reading from Last.fm needs a key whose owner has a
+Last.fm Pro subscription. That holds for the default key here, not for the API
+account for sending plays: that one needs Pro only to create its key, and goes
+on working after the subscription ends. See
 [Suggestions](using/suggestions.md#lastfm-keys-need-lastfm-pro) for what
-members see when Last.fm refuses one.
+members see when Last.fm refuses a key.
+
 - **TheAudioDB API key** (**Library → Artist images**) — when set, artist pictures are fetched
   from [TheAudioDB](https://www.theaudiodb.com) (whose API terms are written for
   exactly this use) instead of the active provider, with the provider and an
@@ -218,19 +248,56 @@ accounts**.
 
 ### Playlists
 
-- **Playlist track matching**: an optional AcoustID application key, and the
-  AcoustID user key that goes with it. With them, each track's fingerprint is
-  also sent to acoustid.org, and MusicBrainz is asked, to recover an ISRC for
-  poorly tagged tracks, which playlist entries can then match on. Without an
-  application key nothing here goes to the internet.
+- **Playlist track matching**: **Connect AcoustID…**. Once connected, each
+  track's fingerprint is also sent to acoustid.org, and MusicBrainz is asked,
+  to recover an ISRC for poorly tagged tracks, which playlist entries can then
+  match on. Until you connect, lookups are off and nothing here goes to the
+  internet.
 
-  From 1 January 2027 AcoustID refuses a lookup that carries no user key. The
-  user key is the one shown on your API key page once you sign in at
-  acoustid.org. While the application key is set without a user key, the
-  Playlists section shows a warning. If AcoustID refuses a key, the
-  fingerprint job fails with the reason in the job list, and the tracks it did
-  not get to stay unchecked: they are looked up after the next scan, once the
-  key is fixed.
+  Connect opens acoustid.org in a new tab, where you sign in and approve
+  Trobar; your browser then comes back to this page. AcoustID lists the
+  install as `Trobar-` followed by the host name you are browsing the server
+  under. Approving from another device works too: go to acoustid.org/link and
+  type the code the section shows. The section shows when the code expires,
+  and updates by itself once you approve; **Cancel** drops the request. Until
+  you approve, Trobar sends no lookup with that key. If you decline, the
+  section says so, and **Connect AcoustID…** starts over whenever you want.
+
+  **Disconnect** forgets the key on this server. AcoustID offers no way for an
+  application to remove itself from your account: to do that too, use
+  Connected applications at acoustid.org. When AcoustID ends the connection
+  itself (it was disconnected at acoustid.org, or the key went unused for a
+  year), Trobar finds out at the next lookup AcoustID refuses: the key is
+  dropped, the bell says **AcoustID connection ended** and opens
+  **Connect again…**, and tracks stay unchecked until you connect again.
+
+  Under **Paste a key instead, or use your own application key**:
+
+  - **AcoustID user key**: the key on your API key page at acoustid.org. A
+    pasted key works with any application key. Saving one replaces a
+    connected key, and connecting replaces a pasted one: one user key is in
+    use at a time.
+  - **Your own application key (optional)**: Trobar ships its own application
+    key, registered at acoustid.org for this project. Set your own if you run
+    Trobar commercially (AcoustID asks for a plan at acoustid.biz) or want
+    your own limits. A connected key works only with the application key it
+    was connected under, so changing this one ends the connection and you
+    connect again. With your own application key and no user key, lookups
+    stay on, as they were before Connect existed, until AcoustID refuses
+    them.
+
+  From 1 January 2027 AcoustID refuses a lookup that carries no user key.
+  Until then, an install with its own application key and no user key shows
+  a warning in this section; once AcoustID refuses, the bell says **AcoustID
+  asks you to connect** and opens the Connect button. If AcoustID refuses a
+  key, the fingerprint job fails with the reason in the job list, and the
+  tracks it did not get to stay unchecked: they are looked up after the next
+  scan, once the key is fixed. The bell's notice says which key was refused,
+  the application key or the user key, and opens that field. A refused
+  application key or pasted user key is marked at its field; for a connected
+  key, the section says to disconnect, then connect again. The Playlists
+  section's header says so too, until AcoustID answers a lookup or that key
+  is changed.
 - **Playlist mirroring**: the targets a playlist can be mirrored to (an
   `.m3u` output folder, and Subsonic, Jellyfin, Emby and Plex servers; Music
   Assistant mirrors through its own card's connection). Each user

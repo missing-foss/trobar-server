@@ -35,6 +35,8 @@ ones a rescan alone could catch.
 Self-hosters who never set an AcoustID key (Administration > Configuration)
 get tiers 1-3 only — this module no-ops entirely without one."""
 
+import hashlib
+import json
 import logging
 import threading
 import time
@@ -42,6 +44,7 @@ import time
 import acoustid
 import requests
 
+import acoustid_link
 import db
 import musicbrainz_pace
 
@@ -78,6 +81,9 @@ _ACOUSTID_LOOKUP_URL = "https://api.acoustid.org/v2/lookup"
 #: calls; now that the lookup is ours, so is the pacing.
 _ACOUSTID_REQUEST_INTERVAL = 0.34
 _last_lookup_at = 0.0
+# Whether AcoustID has answered a lookup in the current run (under
+# _FINGERPRINT_LOCK), so a refusal on record is forgotten once per run.
+_answered_this_run = False
 
 #: AcoustID error codes that are about the keys, not about the track. AcoustID
 #: checks the keys first: a wrong user key sent with a broken fingerprint
@@ -88,6 +94,83 @@ _KEY_ERROR_CODES = {
     6: "the user key is not valid",
     21: "a user key is required",
 }
+
+
+#: Which key each refusal is about: "app" is the application key, "user" the
+#: user key (6 refuses it, 21 says there is none).
+_KEY_OF_CODE = {4: "app", 6: "user", 21: "user"}
+
+#: app_config: the refusal AcoustID last gave (code, which key, and a digest
+#: of that key), so the Administration page can show it beside the field
+#: until a lookup is answered or that key is changed.
+REFUSAL_CONFIG = "acoustid_key_refused"
+
+#: The key in use on each side, as the lookup sends it: the shipped
+#: application key counts, and so does a connected user key.
+_KEY_READERS = {"app": lambda conn: acoustid_link.app_key(conn), "user": lambda conn: acoustid_link.user_key(conn)}
+
+
+def key_of_code(code: int | None) -> str | None:
+    """"app" or "user": the key an AcoustID error code refuses; None for
+    a code that isn't about a key."""
+    return None if code is None else _KEY_OF_CODE.get(code)
+
+
+def _digest(key: str | None) -> str:
+    return hashlib.sha256((key or "").encode()).hexdigest()
+
+
+def refusal(conn) -> dict | None:
+    """The refusal that still stands, as {"key": "app"|"user", "code": n}:
+    None once a later lookup was answered, or once the refused key has been
+    changed (a different key hasn't been refused yet)."""
+    raw = db.get_config(conn, REFUSAL_CONFIG)
+    try:
+        record = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or record.get("key") not in _KEY_READERS:
+        return None
+    if record.get("digest") != _digest(_KEY_READERS[record["key"]](conn)):
+        return None
+    return {"key": record["key"], "code": record.get("code")}
+
+
+def _remember_refusal(code: int, app_key: str | None, user_key: str | None) -> None:
+    which = _KEY_OF_CODE[code]
+    conn = db.get_conn()
+    try:
+        db.set_config(conn, REFUSAL_CONFIG, json.dumps(
+            {"code": code, "key": which, "digest": _digest(app_key if which == "app" else user_key)}))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _connection_ended() -> bool:
+    """Error 6 on a connected key: whether AcoustID says the connection
+    ended. Then the key is gone and the page says so: not a refused key."""
+    conn = db.get_conn()
+    try:
+        return acoustid_link.linked_key_refused(conn)
+    finally:
+        conn.close()
+
+
+def _forget_refusal() -> bool:
+    """False when the write failed: the notice stays a little longer, and the
+    lookup that was just answered must not be lost over it."""
+    try:
+        conn = db.get_conn()
+        try:
+            conn.execute("DELETE FROM app_config WHERE key = ?", (REFUSAL_CONFIG,))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        _log.warning("could not clear the AcoustID refusal notice", exc_info=True)
+        return False
+    return True
 
 
 class KeyRefused(Exception):
@@ -175,10 +258,12 @@ def resolve_pending_fingerprints(report=None) -> dict:
     public function that must be safe to call on its own."""
     conn = db.get_conn()
     try:
-        api_key = db.get_config(conn, "acoustid_api_key")
-        user_key = db.get_config(conn, "acoustid_user_key")
+        # Off until the server has a user key, or set its own application
+        # key (acoustid_link.lookup_keys): Trobar's shipped key alone sends nothing.
+        keys = acoustid_link.lookup_keys(conn)
     finally:
         conn.close()
+    api_key, user_key = keys if keys else (None, None)
     if not api_key:
         # No key means no LOOKUP — it does not mean no fingerprints. Computing a
         # chromaprint is purely local; only resolving it to an ISRC needs the
@@ -195,6 +280,10 @@ def resolve_pending_fingerprints(report=None) -> dict:
         return {"checked": 0, "resolved": 0, "already_running": True}
     try:
         return _resolve_pending_fingerprints(api_key, report, user_key=user_key)
+    except KeyRefused as e:
+        if not (e.code == 6 and _connection_ended()):
+            _remember_refusal(e.code, api_key, user_key)
+        raise
     finally:
         _FINGERPRINT_LOCK.release()
 
@@ -238,6 +327,8 @@ def _resolve_pending_fingerprints(api_key: str, report=None, *, user_key: str | 
     Math.min(100, …) clamp is what absorbs that, exactly as it already does
     for the sibling job — not re-reading `total` here is a deliberate choice
     to match it, not an oversight."""
+    global _answered_this_run
+    _answered_this_run = False
     root = db.get_music_root()
     conn = db.get_conn()
     try:
@@ -339,9 +430,14 @@ def _resolve_one(api_key: str, root, track_id: int, relative_path: str,
                    relative_path)
         return False
 
+    global _answered_this_run
     try:
         # _lookup paces itself to AcoustID's 3 requests a second.
         response = _lookup(api_key, user_key, fingerprint, _duration)
+        if not _answered_this_run:
+            # AcoustID took the keys: a refusal on record no longer stands.
+            # Once per run, not once per track, unless the write failed.
+            _answered_this_run = _forget_refusal()
         best = max(acoustid.parse_lookup_result(response), key=lambda r: r[0], default=None)
     except KeyRefused:
         # Not stamped: nothing about this track was learned (see KeyRefused).

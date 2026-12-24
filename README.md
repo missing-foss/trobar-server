@@ -63,6 +63,11 @@ volumes:
   trobar-data:
 ```
 
+Logging in needs https. On the machine itself, `http://127.0.0.1:5000` works in
+Chrome and Firefox, but not in Safari. From any other device over plain http,
+the login page comes back with no session. For a server reached only over http
+on your home network, add `SESSION_COOKIE_SECURE: "0"` under `environment`.
+
 For a lasting install, use the reference `docker-compose.yaml` and `.env`:
 
 ```bash

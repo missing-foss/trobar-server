@@ -28,6 +28,7 @@ def _make_conn() -> sqlite3.Connection:
     conn.executescript(db.SCHEMA)
     db._run_migrations(conn)  # devices.transcode_format/artist_images are migration-added
     db._migrate_device_own_files(conn)
+    db._migrate_device_own_coverage(conn)
     return conn
 
 

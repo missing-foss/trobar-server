@@ -20,6 +20,7 @@ import credential_store
 import db
 import device_plays
 import history_cache
+import play_direct
 import play_forward
 import jellyfin_link
 import jellyfin_member
@@ -200,6 +201,13 @@ def _profile_dict(conn: sqlite3.Connection, user_id: int) -> dict:
     result["device_plays_enabled"] = bool(result["device_plays_enabled"])
     result["device_plays_count"] = device_plays.count(conn, user_id)
     result["play_sends"] = play_forward.status(conn, user_id)
+    # Phones that send plays themselves: the switch, and from the hand-out
+    # log the phones holding a copy of a key (never the key).
+    result["phones_send_plays"] = play_direct.is_allowed(conn, user_id)
+    result["phones_holding_keys"] = play_direct.holding(conn, user_id) if result["phones_send_plays"] else []
+    # Whether the admin lets phones send to Last.fm too: the switch's text
+    # names what a phone gets.
+    result["lastfm_phones"] = play_direct.lastfm_phones(conn)
     result["lastfm_session_state"] = credential_store.state(result.pop("lastfm_session_enc"), user_id, "lastfm_session")
     result["lastfm_app_configured"] = play_forward.lastfm_app(conn) is not None
     # Their state only: these values never leave the server.
@@ -494,6 +502,22 @@ def api_profile_play_sends():
         if enabled and not play_forward.status(conn, user_id)[target]["ready"]:
             abort(409, description=_("Add its details under Scrobbler accounts first."))
         play_forward.set_enabled(conn, user_id, target, enabled)
+        return jsonify(_profile_dict(conn, user_id))
+
+
+@bp.route("/api/profile/phones-send-plays", methods=["PUT"])
+def api_profile_phones_send_plays():
+    """"Let my phones send plays themselves", the caller's own: {"enabled":
+    bool}. On, the caller's phones may copy their ListenBrainz and Maloja
+    keys (play_direct.py); off, each phone deletes its copies at its next
+    contact. Returns the profile."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        body = request.get_json(force=True, silent=True)
+        enabled = body.get("enabled") if isinstance(body, dict) else None
+        if not isinstance(enabled, bool):
+            abort(400, description=_("That value can't be used."))
+        play_direct.set_allowed(conn, user_id, enabled)
         return jsonify(_profile_dict(conn, user_id))
 
 

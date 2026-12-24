@@ -1,0 +1,274 @@
+{#- SPDX-FileCopyrightText: 2026 missing-foss
+    SPDX-License-Identifier: AGPL-3.0-or-later
+
+    The script the app and the setup wizard share: the page's strings, the
+    calls to the server, and connecting Plex and Jellyfin. The page defines
+    I18N, with js_i18n.connect() in it. -#}
+<script>
+function t(key, vars) {
+  let entry = key.split('.').reduce((o, k) => o && o[k], I18N);
+  if (entry && typeof entry === 'object' && ('one' in entry || 'other' in entry)) {
+    const n = vars && vars.n;
+    const rule = new Intl.PluralRules(I18N.locale).select(n);
+    entry = entry[rule] ?? entry.other;
+  }
+  if (typeof entry !== 'string') return key;
+  return vars ? entry.replace(/\{(\w+)\}/g, (_, k) => (k in vars ? vars[k] : `{${k}}`)) : entry;
+}
+
+// One way to call the server. api() sends `json` as a JSON body and
+// returns the parsed JSON reply. Anything else throws an ApiError carrying
+// the server's own message: a non-2xx status, a reply that isn't JSON, or no
+// reply at all (status 0). A 401 also sends the page to /login. Every
+// session route answers 401 only for "not signed in" (a wrong current
+// password is a 400), so an expired session leads to the login page instead
+// of a tab that quietly stops working.
+class ApiError extends Error {
+  constructor(status, message, serverMessage = null, data = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    // The server's own words, or null when it sent none (message then holds
+    // a generic one): for a caller with a fallback text of its own.
+    this.serverMessage = serverMessage;
+    // The parsed error body, for a caller that reads more than the message
+    // (a `code`, the `field` it names).
+    this.data = data;
+  }
+}
+
+// For a message that wraps the reason ("Failed ({error})"): the server's own
+// words, else the bare HTTP status, else what went wrong in the page.
+function apiErrorDetail(e) {
+  if (e instanceof ApiError) return e.serverMessage || (e.status ? 'HTTP ' + e.status : e.message);
+  return e.message;
+}
+
+async function api(path, {json, ...init} = {}) {
+  if (json !== undefined) {
+    init.body = JSON.stringify(json);
+    init.headers = {'Content-Type': 'application/json', ...init.headers};
+  }
+  let resp;
+  try {
+    resp = await fetch(path, init);
+  } catch {
+    throw new ApiError(0, t('networkError'));
+  }
+  if (resp.status === 401) {
+    window.location.assign('/login');
+    throw new ApiError(401, t('requestFailedStatus', {status: 401}));
+  }
+  const text = await resp.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    throw new ApiError(resp.status, resp.ok ? t('unexpectedResponse') : t('requestFailedStatus', {status: resp.status}));
+  }
+  if (!resp.ok) {
+    const said = (data && (data.error || data.description)) || null;
+    throw new ApiError(resp.status, said || t('requestFailedStatus', {status: resp.status}), said, data);
+  }
+  return data;
+}
+
+// Connect Plex and Jellyfin's Quick Connect (_connect.html), spread into the
+// page's Alpine component, which brings what differs between pages:
+// plexLinkChanged(slot) and jellyfinLinkChanged() after a change of state,
+// linksInView(), and linkPlace() with dropStaleLink(place, target), which
+// drops a request answered once the place it was made from has been left.
+function connectLinks() {
+  return {
+    // Connect Plex, per connection (the library source, the mirror
+    // target): plex_link.state() from the server.
+    plexLinks: {source: {state: 'none'}, mirror: {state: 'none'}},
+    plexBusy: {source: false, mirror: false},
+    plexError: {source: '', mirror: ''},
+    // Jellyfin's Quick Connect for the library source (jellyfin_link.py).
+    jellyfinLink: {state: 'none'},
+    jellyfinBusy: false,
+    jellyfinError: '',
+    jellyfinQcOff: false,
+    jellyfinPollTimer: null,
+    plexNow: Date.now(),
+    plexPollTimer: {source: null, mirror: null},
+    plexPick: {source: '', mirror: ''},
+    setJellyfinLink(link) {
+      const found = link && link.state ? link : {state: 'none'};
+      this.jellyfinLink = found;
+      this.plexNow = Date.now();
+      clearTimeout(this.jellyfinPollTimer);
+      this.jellyfinPollTimer = null;
+      // While a code waits for approval, the page asks again every few
+      // seconds, as long as the connection is in view.
+      if (found.state === 'pending') {
+        this.jellyfinPollTimer = setTimeout(() => {
+          if (this.linksInView()) this.checkJellyfinLink();
+          else this.setJellyfinLink(this.jellyfinLink);
+        }, 3000);
+      }
+    },
+    async checkJellyfinLink() {
+      const before = this.jellyfinLink.state;
+      try {
+        this.setJellyfinLink(await api('/api/admin/jellyfin/link'));
+      } catch {
+        // Not shown: the next tick asks again.
+        this.setJellyfinLink(this.jellyfinLink);
+      }
+      if (this.jellyfinLink.state !== before) this.jellyfinLinkChanged();
+    },
+    async connectJellyfin(url) {
+      const place = this.linkPlace();
+      this.jellyfinError = '';
+      this.jellyfinQcOff = false;
+      this.jellyfinBusy = true;
+      try {
+        this.setJellyfinLink(await api('/api/admin/jellyfin/connect', {method: 'POST', json: {url}}));
+        await this.dropStaleLink(place, 'jellyfin');
+      } catch (e) {
+        if (e instanceof ApiError && e.data && e.data.error === 'quick_connect_off') this.jellyfinQcOff = true;
+        else this.jellyfinError = apiErrorDetail(e);
+      } finally {
+        this.jellyfinBusy = false;
+      }
+    },
+    async disconnectJellyfin() {
+      this.jellyfinError = '';
+      this.jellyfinBusy = true;
+      try {
+        this.setJellyfinLink(await api('/api/admin/jellyfin/disconnect', {method: 'POST'}));
+        this.jellyfinLinkChanged();
+      } catch (e) {
+        this.jellyfinError = apiErrorDetail(e);
+      } finally {
+        this.jellyfinBusy = false;
+      }
+    },
+    // The six digits in two groups of three, as Jellyfin's apps show them.
+    jellyfinCodeText() {
+      const code = String(this.jellyfinLink.code || '');
+      return code.length === 6 ? code.slice(0, 3) + ' ' + code.slice(3) : code;
+    },
+    jellyfinExpiresText() {
+      const when = Date.parse(this.jellyfinLink.expires || '');
+      if (Number.isNaN(when)) return '';
+      const time = new Date(when).toLocaleTimeString(I18N.locale, {hour: '2-digit', minute: '2-digit'});
+      return t('jellyfinExpires', {time, n: Math.max(0, Math.ceil((when - this.plexNow) / 60000))});
+    },
+    jellyfinQuickConnectPage(url) {
+      return String(url || '').replace(/\/+$/, '') + '/web/#/quickconnect';
+    },
+    jellyfinStatusText() {
+      const link = this.jellyfinLink;
+      if (link.state === 'pending') return t('jellyfinWaiting');
+      if (link.state !== 'connected') return null;
+      const when = Date.parse(link.connected_at || '');
+      const date = Number.isNaN(when) ? '' : new Date(when).toLocaleDateString(I18N.locale, {day: 'numeric', month: 'long', year: 'numeric'});
+      return t('jellyfinConnectedAs', {date, account: link.account || ''});
+    },
+    setPlexLink(slot, link) {
+      const found = link && link.state ? link : {state: 'none'};
+      this.plexLinks[slot] = found;
+      this.plexNow = Date.now();
+      if (found.state === 'choose' && !(found.servers || []).some(s => s.id === this.plexPick[slot])) {
+        this.plexPick[slot] = (found.servers || []).length ? found.servers[0].id : '';
+      }
+      clearTimeout(this.plexPollTimer[slot]);
+      this.plexPollTimer[slot] = null;
+      // While a PIN waits for approval, the page asks again every few
+      // seconds, as long as the connection is in view. The server
+      // itself asks plex.tv every second.
+      if (found.state === 'pending') {
+        this.plexPollTimer[slot] = setTimeout(() => {
+          if (this.linksInView()) this.checkPlexLink(slot);
+          else this.setPlexLink(slot, this.plexLinks[slot]);
+        }, 3000);
+      }
+    },
+    // A Plex route's request for this connection: the library source's
+    // calls keep the plain form they had, the mirror's name their slot.
+    plexRequest(slot, body) {
+      if (slot === 'source') return body ? {method: 'POST', json: body} : {method: 'POST'};
+      return {method: 'POST', json: {...(body || {}), slot}};
+    },
+    async checkPlexLink(slot) {
+      const before = this.plexLinks[slot].state;
+      try {
+        this.setPlexLink(slot, await api('/api/admin/plex/link' + (slot === 'source' ? '' : '?slot=' + slot)));
+      } catch {
+        // Not shown: the next tick asks again.
+        this.setPlexLink(slot, this.plexLinks[slot]);
+      }
+      if (this.plexLinks[slot].state !== before) this.plexLinkChanged(slot);
+    },
+    async connectPlex(slot, typed) {
+      const place = this.linkPlace();
+      this.plexError[slot] = '';
+      // Opened during the click: a tab opened once the server has answered
+      // would be blocked as a pop-up. Without it, "Open plex.tv again" works.
+      const tab = window.open('', '_blank');
+      if (tab) tab.opener = null;
+      this.plexBusy[slot] = true;
+      try {
+        const url = typed ?? (slot === 'source' ? this.adminConfig.plex_url : this.adminConfig.mirror_plex_url);
+        this.setPlexLink(slot, await api('/api/admin/plex/connect', this.plexRequest(slot, {url})));
+        if (await this.dropStaleLink(place, 'plex')) { if (tab) tab.close(); }
+        else if (tab && this.plexLinks[slot].url) tab.location.href = this.plexLinks[slot].url;
+        else if (tab) tab.close();
+      } catch (e) {
+        if (tab) tab.close();
+        this.plexError[slot] = apiErrorDetail(e);
+      } finally {
+        this.plexBusy[slot] = false;
+      }
+    },
+    async choosePlexServer(slot) {
+      this.plexError[slot] = '';
+      this.plexBusy[slot] = true;
+      try {
+        this.setPlexLink(slot, await api('/api/admin/plex/choose', this.plexRequest(slot, {server: this.plexPick[slot]})));
+        this.plexLinkChanged(slot);
+      } catch (e) {
+        this.plexError[slot] = apiErrorDetail(e);
+        if (e instanceof ApiError && e.data && e.data.state) this.setPlexLink(slot, e.data);
+      } finally {
+        this.plexBusy[slot] = false;
+      }
+    },
+    async disconnectPlex(slot) {
+      this.plexError[slot] = '';
+      this.plexBusy[slot] = true;
+      try {
+        this.setPlexLink(slot, await api('/api/admin/plex/disconnect', this.plexRequest(slot)));
+        this.plexLinkChanged(slot);
+      } catch (e) {
+        this.plexError[slot] = apiErrorDetail(e);
+      } finally {
+        this.plexBusy[slot] = false;
+      }
+    },
+    plexStatusText(slot) {
+      const link = this.plexLinks[slot];
+      switch (link.state) {
+        case 'connected': {
+          const when = Date.parse(link.connected_at || '');
+          const date = Number.isNaN(when) ? '' : new Date(when).toLocaleDateString(I18N.locale, {day: 'numeric', month: 'long', year: 'numeric'});
+          return link.account ? t('plexConnectedAs', {date, account: link.account, server: link.server_name})
+            : t('plexConnected', {date, server: link.server_name});
+        }
+        case 'pending': return t('plexWaiting');
+        case 'choose': return link.account ? t('plexChooseAs', {account: link.account}) : t('plexChoose');
+        default: return null;
+      }
+    },
+    plexExpiresText(slot) {
+      const when = Date.parse(this.plexLinks[slot].expires || '');
+      if (Number.isNaN(when)) return '';
+      const time = new Date(when).toLocaleTimeString(I18N.locale, {hour: '2-digit', minute: '2-digit'});
+      return t('plexExpires', {time, n: Math.max(0, Math.ceil((when - this.plexNow) / 60000))});
+    },
+  };
+}
+</script>

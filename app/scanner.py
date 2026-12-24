@@ -548,12 +548,12 @@ class MassRemovalRefused(RuntimeError):
 
 def _iter_audio_files(root: Path, unreadable: list | None = None):
     """Every audio file under `root`. A folder that can't be listed
-    (permission denied, a mount gone mid-walk) is skipped, and its path is
-    appended to `unreadable` so the caller can tell "not there" from "not
-    seen"."""
+    (permission denied, a mount gone mid-walk) is skipped, and its error
+    (path and reason) is appended to `unreadable` so the caller can tell
+    "not there" from "not seen"."""
     def onerror(err: OSError) -> None:
         if unreadable is not None:
-            unreadable.append(err.filename)
+            unreadable.append(err)
             _log.warning("library scan: can't read %s: %s", err.filename, err.strerror)
 
     for dirpath, _dirnames, filenames in os.walk(root, onerror=onerror):
@@ -870,7 +870,7 @@ def _scan_library(root: Path, force: bool = False, report=None,
     conn = db.get_conn()
     counts = {"added": 0, "updated": 0, "removed": 0, "moved": 0, "unchanged": 0, "skipped_dirs": 0,
               "vanished_files": 0, "unreadable_files": 0, "from_folder": 0}
-    unreadable: list[str] = []
+    unreadable: list[OSError] = []
     # Files found but not readable this scan (relative paths).
     unreadable_files: set[str] = set()
     seen_paths: set[str] = set()
@@ -1099,11 +1099,19 @@ def _scan_library(root: Path, force: bool = False, report=None,
         # A track under a folder the walk couldn't read wasn't seen, not
         # removed: it stays.
         skipped = []
-        for path in unreadable:
+        for folder_err in unreadable:
             try:
-                skipped.append(str(Path(path).relative_to(root)))
+                skipped.append(str(Path(folder_err.filename or root).relative_to(root)))
             except ValueError:
-                skipped.append("")  # root itself, or outside it: covers everything
+                skipped.append("")  # outside the root: covers everything
+            # Listed on the health page (#847), first seen kept; the music
+            # folder itself is ".". Before the guard, so a refused scan
+            # still names the folder it couldn't open.
+            conn.execute(
+                "INSERT INTO scan_unreadable_folders (relative_path, reason, first_at, last_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(relative_path) DO UPDATE SET "
+                "reason = excluded.reason, last_at = excluded.last_at",
+                (skipped[-1] or ".", folder_err.strerror, scan_started, scan_started))
         counts["skipped_dirs"] = len(unreadable)
 
         def under_skipped(rel_path: str) -> bool:
@@ -1148,6 +1156,12 @@ def _scan_library(root: Path, force: bool = False, report=None,
             rel_path = row["relative_path"]
             if rel_path not in unreadable_files and not under_skipped(rel_path):
                 conn.execute("DELETE FROM scan_unreadable_files WHERE relative_path = ?", (rel_path,))
+        # A folder listed as unreadable that this scan opened, or didn't find,
+        # leaves the list too; one inside a folder it couldn't open stays.
+        for row in conn.execute("SELECT relative_path FROM scan_unreadable_folders").fetchall():
+            rel_path = row["relative_path"]
+            if rel_path not in skipped and not under_skipped(rel_path):
+                conn.execute("DELETE FROM scan_unreadable_folders WHERE relative_path = ?", (rel_path,))
         for row in vanished:
             conn.execute(
                 "UPDATE tracks SET deleted_at=? WHERE id=?",

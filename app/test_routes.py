@@ -48,6 +48,7 @@ from unittest import mock
 _TMP = tempfile.mkdtemp(prefix="trobar-test-routes-")
 os.environ["DATA_DIR"] = _TMP
 
+import acoustid_link  # noqa: E402
 import db          # noqa: E402
 db.DATA_DIR = Path(_TMP)
 db.DB_PATH = Path(_TMP) / "music-sync.db"
@@ -64,6 +65,7 @@ import tidal_token      # noqa: E402
 import device_api       # noqa: E402
 import devices          # noqa: E402
 import filesystem_client  # noqa: E402
+import fingerprint      # noqa: E402
 import matching  # noqa: E402
 import history_cache    # noqa: E402
 import integrations     # noqa: E402
@@ -2191,6 +2193,25 @@ class AdminHealthRouteTests(_RouteTestBase):
              "first_at": "2026-01-01 00:00:00", "last_at": "2026-01-03 00:00:00", "tried_again": True},
         ]})
 
+    def test_folders_the_scan_could_not_open_are_listed_and_counted(self):
+        # #847: the files inside were never seen, so each folder counts once.
+        self._add_track("bad.flac", fingerprint_failed_at="2026-01-02 00:00:00")
+        self.conn.executemany(
+            "INSERT INTO scan_unreadable_folders (relative_path, reason, first_at, last_at) VALUES (?, ?, ?, ?)",
+            [("b/Locked", "Permission denied", "2026-01-01 00:00:00", "2026-01-03 00:00:00"),
+             (".", None, "2026-01-02 00:00:00", "2026-01-02 00:00:00")])
+        self.conn.commit()
+
+        _login(self.client, self.admin)
+        failed = self.client.get("/api/admin/health").get_json()["fingerprint_failed"]
+        self.assertEqual((failed["count"], len(failed["items"])), (3, 1))
+        self.assertEqual(failed["unreadable_folders"], {"count": 2, "items": [
+            {"relative_path": ".", "reason": None, "first_at": "2026-01-02 00:00:00",
+             "last_at": "2026-01-02 00:00:00", "tried_again": False},
+            {"relative_path": "b/Locked", "reason": "Permission denied",
+             "first_at": "2026-01-01 00:00:00", "last_at": "2026-01-03 00:00:00", "tried_again": True},
+        ]})
+
     def test_unidentified_fingerprints_population(self):
         # #364 population B: fingerprinted and checked, but no ISRC — stamped
         # once by fingerprint.py and never retried. Deliberately not counted
@@ -2622,6 +2643,106 @@ class AdminPlexMirrorConnectTests(AdminPlexConnectTests):
         request.assert_not_called()
 
 
+class AdminAcoustidConnectTests(_RouteTestBase):
+    """Connect AcoustID: the routes over acoustid_link.py. AcoustID is mocked."""
+
+    def setUp(self):
+        super().setUp()
+        _login(self.client, self.admin)
+        patcher = mock.patch.object(acoustid_link, "watch")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _answer(self):
+        r = mock.Mock()
+        r.json.return_value = {"status": "ok", "user": {"apikey": "pendingkey", "link": {
+            "code": "AB12-CD34", "url": "https://acoustid.org/link?code=AB12-CD34",
+            "expires": "2099-01-01T00:00:00+00:00"}}}
+        return r
+
+    def test_connect_names_the_host_and_comes_back_to_administration(self):
+        with mock.patch("acoustid_link.requests.get", return_value=self._answer()) as get:
+            resp = self.client.post("/api/admin/acoustid/connect")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["state"], "pending")
+        self.assertEqual(resp.get_json()["code"], "AB12-CD34")
+        params = get.call_args[1]["params"]
+        self.assertEqual(params["device"], "Trobar-localhost")
+        self.assertEqual(params["return_url"], "http://localhost/#/admin")
+
+    def test_the_device_name_is_the_host_without_its_port(self):
+        import admin
+        for base, device in (("https://music.example:8443", "Trobar-music.example"),
+                             ("http://[fd00::5]:5000", "Trobar-fd00::5")):
+            with self.subTest(base=base), main.app.test_request_context(base_url=base):
+                self.assertEqual(admin._acoustid_device(), device)
+
+    def test_no_link_from_acoustid_is_a_502_that_says_so(self):
+        with mock.patch("acoustid_link.requests.get", side_effect=acoustid_link.requests.ConnectionError()):
+            resp = self.client.post("/api/admin/acoustid/connect")
+        self.assertEqual(resp.status_code, 502)
+        self.assertIn("AcoustID", resp.get_json()["error"])
+
+    def test_the_link_state_asks_acoustid_while_pending(self):
+        with mock.patch("acoustid_link.requests.get", return_value=self._answer()):
+            self.client.post("/api/admin/acoustid/connect")
+        approved = mock.Mock()
+        approved.json.return_value = {"status": "ok", "key": {"state": "approved"}}
+        with mock.patch("acoustid_link.requests.get", return_value=approved):
+            self.assertEqual(self.client.get("/api/admin/acoustid/link").get_json()["state"], "connected")
+        self.assertEqual(self.client.get("/api/admin/config").get_json()["acoustid_link"]["state"], "connected")
+
+    def _refused(self, code, digest_of):
+        db.set_config(self.conn, fingerprint.REFUSAL_CONFIG, json.dumps(
+            {"code": code, "key": "user", "digest": hashlib.sha256(digest_of.encode()).hexdigest()}))
+        self.conn.commit()
+
+    def test_approving_a_link_ends_the_refusal_for_no_user_key(self):
+        self._refused(21, "")
+        with mock.patch("acoustid_link.requests.get", return_value=self._answer()):
+            found = self.client.post("/api/admin/acoustid/connect").get_json()
+        # Asked for, not approved yet: still no user key in use.
+        self.assertEqual((found["state"], found["refused"]), ("pending", {"key": "user", "code": 21}))
+        approved = mock.Mock()
+        approved.json.return_value = {"status": "ok", "key": {"state": "approved"}}
+        with mock.patch("acoustid_link.requests.get", return_value=approved):
+            found = self.client.get("/api/admin/acoustid/link").get_json()
+        self.assertEqual((found["state"], found["refused"]), ("connected", None))
+
+    def test_disconnecting_a_refused_key_ends_its_refusal(self):
+        db.set_config(self.conn, acoustid_link._LINKED,
+                      credential_store.encrypt("linked-example", 0, acoustid_link._LINKED))
+        self._refused(6, "linked-example")
+        found = self.client.get("/api/admin/acoustid/link").get_json()
+        self.assertEqual((found["state"], found["refused"]), ("connected", {"key": "user", "code": 6}))
+        found = self.client.post("/api/admin/acoustid/disconnect").get_json()
+        self.assertEqual((found["state"], found["refused"]), ("none", None))
+
+    def test_disconnect_forgets_the_key(self):
+        with mock.patch("acoustid_link.requests.get", return_value=self._answer()):
+            self.client.post("/api/admin/acoustid/connect")
+        self.assertEqual(self.client.post("/api/admin/acoustid/disconnect").get_json()["state"], "none")
+
+    def test_saving_another_application_key_ends_the_connection(self):
+        with mock.patch("acoustid_link.requests.get", return_value=self._answer()):
+            self.client.post("/api/admin/acoustid/connect")
+        approved = mock.Mock()
+        approved.json.return_value = {"status": "ok", "key": {"state": "approved"}}
+        with mock.patch("acoustid_link.requests.get", return_value=approved):
+            self.client.get("/api/admin/acoustid/link")
+        self.assertEqual(self.client.put("/api/admin/config", json={"acoustid_api_key": "own"}).status_code, 200)
+        self.assertEqual(self.client.get("/api/admin/config").get_json()["acoustid_link"]["state"], "ended")
+
+    def test_only_the_admin_connects(self):
+        _login(self.client, self.other)
+        with mock.patch("acoustid_link.requests.get") as get:
+            for method, url in (("post", "/api/admin/acoustid/connect"), ("get", "/api/admin/acoustid/link"),
+                                ("post", "/api/admin/acoustid/disconnect")):
+                with self.subTest(url=url):
+                    self.assertEqual(getattr(self.client, method)(url).status_code, 403)
+        get.assert_not_called()
+
+
 class AdminConfigAcoustidUserKeyTests(_RouteTestBase):
     """The AcoustID user key, saved beside the application key. AcoustID
     refuses lookups without one from 1 January 2027."""
@@ -2648,6 +2769,17 @@ class AdminConfigAcoustidUserKeyTests(_RouteTestBase):
         self.conn.commit()
         self.client.put("/api/admin/config", json={"acoustid_api_key": "app-key"})
         self.assertEqual(db.get_config(self.conn, "acoustid_user_key"), "user-key")
+
+    def test_a_refusal_is_read_back_until_the_refused_key_is_saved_anew(self):
+        self.assertIsNone(self.client.get("/api/admin/config").get_json()["acoustid_link"]["refused"])
+        db.set_config(self.conn, "acoustid_api_key", "app-key")
+        db.set_config(self.conn, fingerprint.REFUSAL_CONFIG, json.dumps(
+            {"code": 4, "key": "app", "digest": hashlib.sha256(b"app-key").hexdigest()}))
+        self.conn.commit()
+        self.assertEqual(self.client.get("/api/admin/config").get_json()["acoustid_link"]["refused"],
+                         {"key": "app", "code": 4})
+        saved = self.client.put("/api/admin/config", json={"acoustid_api_key": "new-app-key"}).get_json()
+        self.assertIsNone(saved["acoustid_link"]["refused"])
 
 
 class AdminConfigMirrorShareLocationTests(_RouteTestBase):
@@ -3555,6 +3687,113 @@ class DeviceStorageForeignBytesTests(_RouteTestBase):
         # 6000 in a folder limited to 5000, with Trobar holding none of it.
         self.assertTrue(data["folder_over_limit"])
         self.assertFalse(data["over_limit"])
+
+    def _track(self, name, size, status, *, selected=True, own=0, reported=None, path=None):
+        cur = self.conn.execute(
+            "INSERT INTO tracks (relative_path, artist, album, title, size, mtime, duration, lossless) "
+            "VALUES (?, 'A', ?, ?, ?, 0, 10, 1)", (f"a/{name}.flac", name, name, size))
+        track = sync_state._new_id(cur)
+        if selected:
+            sync_state.create_selection(self.conn, "track", str(track), self.owner, [self.device_id])
+        self.conn.execute(
+            "INSERT INTO device_track_state (device_id, track_id, status, own_file, bytes_on_device, delivered_path) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(device_id, track_id) DO UPDATE SET status = excluded.status, own_file = excluded.own_file, "
+            "bytes_on_device = excluded.bytes_on_device, delivered_path = excluded.delivered_path",
+            (self.device_id, track, status, own, reported, path))
+        self.conn.commit()
+        return track
+
+    def test_usage_tells_apart_what_is_there_what_waits_and_the_persons_own(self):
+        self._track("sent", 1000, "downloaded", reported=900)
+        self._track("waiting", 700, "pending")
+        self._track("own and selected", 500, "downloaded", own=1)
+        self._track("own", 300, "downloaded", own=1, selected=False)
+        self._report(free_bytes=1, total_bytes=2, foreign_bytes=50)
+        _login(self.client, self.owner)
+        data = self.client.get(f"/api/devices/{self.device_id}/usage").get_json()
+        self.assertEqual(data["on_device_bytes"], 900)
+        self.assertEqual(data["waiting_bytes"], 700)
+        self.assertEqual(data["own_file_bytes"], 800)
+        self.assertEqual(data["used_bytes"], 900 + 700 + 500)
+        # The folder: all of that, the own file nothing selects, and what
+        # the device reports besides.
+        self.assertEqual(data["folder_used_bytes"], 2100 + 300 + 50)
+
+    def test_an_own_file_nothing_selects_counts_against_the_folders_limit(self):
+        self._track("own", 5001, "downloaded", own=1, selected=False)
+        self._report(free_bytes=1, total_bytes=2, foreign_bytes=0)
+        _login(self.client, self.owner)
+        data = self.client.get(f"/api/devices/{self.device_id}/usage").get_json()
+        self.assertTrue(data["folder_over_limit"])
+        self.assertFalse(data["over_limit"])
+
+    def test_a_track_still_to_convert_is_sized_as_its_mp3(self):
+        self.conn.execute("UPDATE devices SET transcode_format = 'mp3_320' WHERE id = ?", (self.device_id,))
+        self._track("waiting", 50_000_000, "pending")
+        _login(self.client, self.owner)
+        data = self.client.get(f"/api/devices/{self.device_id}/usage").get_json()
+        self.assertLess(data["waiting_bytes"], 1_000_000)  # 10 seconds of MP3, not the FLAC
+        self.assertEqual(data["used_bytes"], data["waiting_bytes"])
+
+    def test_a_hand_copied_file_is_not_sized_as_if_it_were_converted(self):
+        self.conn.execute("UPDATE devices SET transcode_format = 'mp3_320', max_size_bytes = 40000000 WHERE id = ?",
+                          (self.device_id,))
+        self._track("flac", 50_000_000, "downloaded", own=1, path="Mine/copied.FLAC")
+        self._report(free_bytes=1, total_bytes=2, foreign_bytes=0)
+        _login(self.client, self.owner)
+        data = self.client.get(f"/api/devices/{self.device_id}/usage").get_json()
+        self.assertEqual((data["own_file_bytes"], data["used_bytes"], data["folder_used_bytes"]), (50_000_000,) * 3)
+        self.assertTrue(data["folder_over_limit"])
+        # An MP3 of theirs, of a track the library has as FLAC, isn't its size.
+        self.conn.execute("UPDATE device_track_state SET delivered_path = 'Mine/copied.mp3'")
+        self.conn.commit()
+        data = self.client.get(f"/api/devices/{self.device_id}/usage").get_json()
+        self.assertLess(data["own_file_bytes"], 1_000_000)
+
+    def test_usage_says_how_much_of_auto_fits_share_is_the_persons_own(self):
+        auto = sync_state.create_autofit_selection(self.conn, self.device_id, self.owner)
+        for track in (self._track("own", 2000, "downloaded", own=1, selected=False),
+                      self._track("sent", 700, "downloaded", selected=False),
+                      self._track("own, sent again", 90, "pending", own=1, selected=False)):
+            self.conn.execute("INSERT INTO autofit_tracks (selection_id, track_id) VALUES (?, ?)", (auto, track))
+        self.conn.commit()
+        self._track("own, picked by hand", 40, "downloaded", own=1)
+        self.assertEqual(self._card()["autofit"]["bytes"], 2790)
+        data = self.client.get(f"/api/devices/{self.device_id}/usage").get_json()
+        self.assertEqual((data["autofit_own_bytes"], data["own_file_bytes"]), (2000, 2040))
+
+    def _card(self):
+        _login(self.client, self.owner)
+        return next(d for d in self.client.get("/api/devices").get_json() if d["id"] == self.device_id)
+
+    def test_a_queue_is_a_sync_only_when_the_device_has_just_called(self):
+        def seen(ago):
+            self.conn.execute("UPDATE devices SET last_seen_at = datetime('now', ?) WHERE id = ?", (ago, self.device_id))
+            self.conn.commit()
+        seen("-1 minute")
+        self.assertFalse(self._card()["syncing"])  # nothing queued
+        self._track("sent", 700, "downloaded")
+        seen("-1 minute")
+        self.assertFalse(self._card()["syncing"])  # everything is there
+        self._track("waiting", 700, "pending")
+        seen("-1 minute")
+        self.assertTrue(self._card()["syncing"])
+        seen("-6 days")
+        self.assertFalse(self._card()["syncing"])
+
+    def test_the_only_file_to_review_is_named(self):
+        def add(path, adopted=0):
+            self.conn.execute("INSERT INTO device_unknown_tracks (device_id, path, adopted) VALUES (?, ?, ?)",
+                              (self.device_id, path, adopted))
+            self.conn.commit()
+        self.assertIsNone(self._card()["unknown_track_path"])
+        add("A/B/kept.mp3", adopted=1)
+        self.assertIsNone(self._card()["unknown_track_path"])
+        add("A/B/one.mp3")
+        self.assertEqual(self._card()["unknown_track_path"], "A/B/one.mp3")
+        add("A/B/two.mp3")
+        self.assertIsNone(self._card()["unknown_track_path"])
 
 
 def _ok(title, tracks):
@@ -4654,6 +4893,150 @@ class ProviderSwitchTests(_RouteTestBase):
         db.set_config(self.conn, "provider", value)
         self.conn.commit()
 
+    # The connection of the source being left: kept unless the body says to
+    # remove it.
+
+    def _config(self, *keys) -> list:
+        conn = db.get_conn()
+        try:
+            return [db.get_config(conn, k) for k in keys]
+        finally:
+            conn.close()
+
+    def _store(self, **values):
+        for key, value in values.items():
+            db.set_config(self.conn, key, value)
+        self.conn.commit()
+
+    def _plex_member(self, user_id, token="member-key"):
+        self.conn.execute(
+            "INSERT INTO plex_members (user_id, token, server_id, account_id, account_name) "
+            "VALUES (?, ?, 'srv', ?, 'x')",
+            (user_id, credential_store.encrypt(token, user_id, "plex_token") if token else None, f"acc-{user_id}" if token else None))
+        self.conn.commit()
+
+    def _old(self, provider) -> dict | None:
+        self._set_provider(provider)
+        resp = self._preview()
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()["old_connection"]
+
+    def _remove(self, provider, members=()):
+        self._set_provider(provider)
+        resp, *_ = self._switch({**self._SUBSONIC,
+                                 "old_connection": {"remove": True, "members": list(members)}}, carry=[])
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()["forgotten"]
+
+    def test_the_review_says_what_uses_the_old_connection(self):
+        nothing = {"linked": False, "mirror": False, "members": [], "keep": False}
+        self.assertIsNone(self._old("filesystem"))
+        self.assertIsNone(self._old("jellyfin"), "nothing is stored")
+        self._store(jellyfin_url="http://jf.local", jellyfin_api_key="k")
+        self.assertEqual(self._old("jellyfin"), nothing)
+        self._store(mirror_jellyfin_url="http://jf.local", mirror_jellyfin_api_key="k",
+                    mirror_jellyfin_username="u", mirror_jellyfin_user_id="uid")
+        self.assertEqual(self._old("jellyfin"), {**nothing, "mirror": True}, "a mirror alone preselects nothing")
+        self._store(music_assistant_url="http://ma.local", music_assistant_token="t")
+        self.assertEqual(self._old("music_assistant"), {**nothing, "keep": True})
+
+    def test_the_review_names_the_members_who_connected_plex(self):
+        self._link_plex()
+        self._plex_member(self.owner)
+        self._plex_member(self.admin, token=None)
+        name = self.conn.execute("SELECT username FROM users WHERE id = ?", (self.owner,)).fetchone()[0]
+        resp = self._old("plex")
+        self.assertEqual(resp, {"linked": True, "mirror": False, "keep": True,
+                                "members": [{"id": self.owner, "name": name}]})
+        self.assertNotIn("member-key", json.dumps(resp))
+
+    def test_a_switch_keeps_the_old_connection_unless_told(self):
+        self._store(jellyfin_url="http://jf.local", jellyfin_api_key="k")
+        for choice in (None, {}, {"remove": False}, {"remove": "true"}):
+            with self.subTest(choice):
+                self._set_provider("jellyfin")
+                resp, *_ = self._switch({**self._SUBSONIC, "old_connection": choice}, carry=[])
+                self.assertIsNone(resp.get_json()["forgotten"])
+                self.assertEqual(self._config("jellyfin_url", "jellyfin_api_key"), ["http://jf.local", "k"])
+
+    def test_a_malformed_choice_is_refused_before_anything_changes(self):
+        self._store(jellyfin_url="http://jf.local", jellyfin_api_key="k")
+        self._set_provider("jellyfin")
+        choices: list = [True, "remove", [], {"remove": True, "members": 7}, {"remove": True, "members": ["²"]},
+                         {"remove": True, "members": [True]}]
+        for choice in choices:
+            with self.subTest(choice):
+                resp, _test, _reconnect, start = self._switch({**self._SUBSONIC, "old_connection": choice}, carry=[])
+                self.assertEqual(resp.status_code, 400)
+                start.assert_not_called()
+                self.assertEqual(self._config("provider", "subsonic_url", "jellyfin_url", "jellyfin_api_key"),
+                                 ["jellyfin", None, "http://jf.local", "k"])
+
+    def test_removing_plex_forgets_its_key_and_the_members_shown(self):
+        self._link_plex()
+        self._store(mirror_plex_url="http://plex.local", mirror_plex_token="mirror")
+        self._plex_member(self.owner)
+        self._plex_member(self.admin)
+        gone = self._remove("plex", members=[self.owner])
+        name = self.conn.execute("SELECT username FROM users WHERE id = ?", (self.owner,)).fetchone()[0]
+        self.assertEqual(gone, {"linked": True, "signed_out": None, "members": [name]})
+        conn = db.get_conn()
+        self.addCleanup(conn.close)
+        self.assertIsNone(plex_link.linked_token(conn))
+        self.assertEqual(self._config("plex_url", "plex_token", "mirror_plex_url", "mirror_plex_token"),
+                         [None, None, "http://plex.local", "mirror"], "the mirror's connection stays")
+        self.assertEqual([r["user_id"] for r in conn.execute(
+            "SELECT user_id FROM plex_members WHERE token IS NOT NULL")], [self.admin],
+            "a member the admin wasn't shown keeps their key")
+
+    def test_removing_jellyfin_says_whether_it_signed_out(self):
+        http = jellyfin_link.requests
+        for name, answer, signed_out in (
+                ("signed out", {"return_value": mock.Mock(status_code=204, content=b"")}, True),
+                ("already ended", {"return_value": mock.Mock(status_code=401, content=b"")}, True),
+                ("refused", {"return_value": mock.Mock(status_code=500, content=b"")}, False),
+                ("unreachable", {"side_effect": http.ConnectionError("no route")}, False)):
+            with self.subTest(name):
+                self._link_jellyfin()
+                with mock.patch.object(http, "request", **answer) as call:
+                    gone = self._remove("jellyfin")
+                self.assertTrue(call.call_args[0][1].endswith("/Sessions/Logout"))
+                self.assertEqual(gone, {"linked": True, "signed_out": signed_out, "members": []})
+                conn = db.get_conn()
+                self.assertIsNone(jellyfin_link.linked_token(conn))
+                conn.close()
+                self.assertEqual(self._config("jellyfin_url"), [None])
+
+    def test_removing_a_typed_connection_clears_all_of_it(self):
+        for provider, keys in (("jellyfin", ("url", "api_key", "username")),
+                               ("emby", ("url", "api_key", "username", "user_id")),
+                               ("lms", ("url", "username", "password")),
+                               ("music_assistant", ("url", "token"))):
+            with self.subTest(provider):
+                names = [f"{provider}_{k}" for k in keys]
+                self._store(**dict.fromkeys(names, "x"))
+                self.assertEqual(self._remove(provider), {"linked": False, "signed_out": None, "members": []})
+                self.assertEqual(self._config(*names), [None] * len(names))
+
+    def test_removing_roon_drops_its_pairing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            token = Path(tmp) / "roon_token"
+            with mock.patch.object(main.roon_client, "TOKEN_FILE", token):
+                self.assertIsNone(self._old("roon"))
+                token.write_text("t")
+                self.assertIsNotNone(self._old("roon"), "a pairing alone is a connection")
+                self._store(roon_host="roon.local", roon_port="9330")
+                self._remove("roon")
+                self.assertFalse(token.exists())
+        self.assertEqual(self._config("roon_host", "roon_port"), [None, None])
+
+    def test_a_refused_switch_removes_nothing(self):
+        self._store(jellyfin_url="http://jf.local", jellyfin_api_key="k")
+        resp, *_ = self._switch({**self._SUBSONIC, "old_connection": {"remove": True}},
+                                state="unreachable", carry=[])
+        self.assertGreaterEqual(resp.status_code, 400)
+        self.assertEqual(self._config("jellyfin_url", "jellyfin_api_key"), ["http://jf.local", "k"])
+
     def test_a_switch_away_from_roon_stops_it(self):
         self._set_provider("roon")
         with mock.patch.object(main.roon_client, "stop") as stop:
@@ -4705,6 +5088,7 @@ class ProviderSwitchTests(_RouteTestBase):
             "removed": {"count": 2, "titles": ["Focus", "Kids"], "mirrored": 1},
             "devices": [{"name": "Garmin", "playlists": 1}],
             "kept": {"tidal": 1, "filesystem": 1},
+            "old_connection": None,
         })
         self.assertEqual(self._titles(), {"Kids", "Focus", "Discover", "Road"})
 
@@ -6971,7 +7355,8 @@ class SpotifyForgetWiringTests(unittest.TestCase):
                     mock.patch.object(main.spotify_forget, "queue_if_pending") as check, \
                     mock.patch.object(main.spotify_expiry, "reconcile_app"), \
                     mock.patch.object(main.plex_link, "resume"), \
-                    mock.patch.object(main.jellyfin_link, "resume"):
+                    mock.patch.object(main.jellyfin_link, "resume"), \
+                    mock.patch.object(main.acoustid_link, "resume"):
                 main._start_background_work()
             self.assertEqual(check.call_count, checks)
 
@@ -6982,7 +7367,8 @@ class SpotifyForgetWiringTests(unittest.TestCase):
                     mock.patch.object(main.spotify_forget, "queue_if_pending"), \
                     mock.patch.object(main.spotify_expiry, "reconcile_app") as reconcile, \
                     mock.patch.object(main.plex_link, "resume"), \
-                    mock.patch.object(main.jellyfin_link, "resume"):
+                    mock.patch.object(main.jellyfin_link, "resume"), \
+                    mock.patch.object(main.acoustid_link, "resume"):
                 main._start_background_work()
             # Restoring is the admin's save: a restart must not clear an
             # app refusal's stamp and start its 5 days again.
@@ -7001,7 +7387,8 @@ class SpotifyForgetWiringTests(unittest.TestCase):
         with mock.patch.object(main.jobs, "start_worker", return_value=False), \
                 mock.patch.object(main.spotify_expiry, "reconcile_app"), \
                 mock.patch.object(main.plex_link, "resume") as resume, \
-                mock.patch.object(main.jellyfin_link, "resume"):
+                mock.patch.object(main.jellyfin_link, "resume"), \
+                mock.patch.object(main.acoustid_link, "resume"):
             main._start_background_work()
         resume.assert_called_once()
 
@@ -7009,7 +7396,17 @@ class SpotifyForgetWiringTests(unittest.TestCase):
         with mock.patch.object(main.jobs, "start_worker", return_value=False), \
                 mock.patch.object(main.spotify_expiry, "reconcile_app"), \
                 mock.patch.object(main.plex_link, "resume"), \
-                mock.patch.object(main.jellyfin_link, "resume") as resume:
+                mock.patch.object(main.jellyfin_link, "resume") as resume, \
+                mock.patch.object(main.acoustid_link, "resume"):
+            main._start_background_work()
+        resume.assert_called_once()
+
+    def test_starting_the_background_work_resumes_a_pending_acoustid_link(self):
+        with mock.patch.object(main.jobs, "start_worker", return_value=False), \
+                mock.patch.object(main.spotify_expiry, "reconcile_app"), \
+                mock.patch.object(main.plex_link, "resume"), \
+                mock.patch.object(main.jellyfin_link, "resume"), \
+                mock.patch.object(main.acoustid_link, "resume") as resume:
             main._start_background_work()
         resume.assert_called_once()
 
@@ -8395,6 +8792,30 @@ class RevokeHelperTests(_RouteTestBase):
         self.assertFalse(self._exists(self.other_sel))  # non-owner, revoked
         self.assertTrue(self._exists(self.owner_sel))   # owner, kept
         self.assertTrue(self._exists(self.admin_sel))   # admin, kept
+
+
+class LoginCookieNoticeTests(_RouteTestBase):
+    """What the login page tells its script about the login cookie. Whether
+    the message then shows is the browser's part:
+    e2e/tests/login-over-http.spec.js."""
+
+    def _page(self, secure, lang="en"):
+        with mock.patch.dict(main.app.config, SESSION_COOKIE_SECURE=secure):
+            return self.client.get("/login", headers={"Accept-Language": lang}).get_data(as_text=True)
+
+    def test_the_page_says_whether_the_login_cookie_is_secure(self):
+        self.assertIn('data-secure-cookie="1"', self._page(True))
+        self.assertIn('data-secure-cookie="0"', self._page(False))
+
+    def test_the_message_is_hidden_until_the_browser_drops_the_cookie(self):
+        self.assertRegex(self._page(True), r'<div id="needs-https"[^>]*\bhidden\b')
+
+    def test_the_setting_is_shown_as_code_in_both_languages(self):
+        for lang in ("en", "fr"):
+            with self.subTest(lang=lang):
+                page = self._page(True, lang)
+                self.assertRegex(page, r"<code[^>]*>SESSION_COOKIE_SECURE=0</code>")
+                self.assertIn("/getting-started/installation/#without-https", page)
 
 
 class FirstRunBootstrapTests(unittest.TestCase):
@@ -14635,6 +15056,48 @@ class DeviceSelfServiceRouteTests(_RouteTestBase):
     def test_keep_needs_a_device_token(self):
         self.assertEqual(401, self.client.post("/api/device/gone", json={"keep": []}).status_code)
 
+    def _unselected(self):
+        self.conn.execute("UPDATE device_track_state SET status = 'downloaded', own_file = 1, own_coverage = 2 "
+                          "WHERE track_id = ?", (self.track,))
+        self.conn.commit()
+
+    def test_changes_name_a_file_of_the_persons_no_selection_covers(self):
+        self._unselected()
+        changes = self.client.get("/api/device/changes", headers=self._as(self.phone_token)).get_json()
+        self.assertEqual([self.track], [t["track_id"] for t in changes["unselected"]])
+        self.assertEqual([self.track], [t["track_id"] for t in changes["downloaded"]])
+        self.assertEqual(([], []), (changes["to_delete"], changes["gone"]))
+
+    def test_a_format_change_leaves_it_asked_about_and_fetches_nothing(self):
+        self._unselected()
+        self.conn.execute("UPDATE device_track_state SET delivered_path = 'Mine/copied.flac' WHERE track_id = ?",
+                          (self.track,))
+        self.conn.commit()
+        _login(self.client, self.owner)
+        resp = self.client.patch(f"/api/devices/{self.phone}", json={"transcode_format": "mp3_320"})
+        self.assertEqual(200, resp.status_code)
+        changes = self.client.get("/api/device/changes", headers=self._as(self.phone_token)).get_json()
+        self.assertEqual("mp3_320", changes["transcode_format"])
+        self.assertEqual([{"track_id": self.track, "relative_path": "Mine/copied.flac"}], changes["unselected"])
+        self.assertEqual(([], []), (changes["to_download"], changes["to_delete"]))
+
+    def test_keeping_it_forgets_only_the_calling_devices(self):
+        self._unselected()
+        resp = self.client.post("/api/device/unselected", json={"keep": [self.track]},
+                                headers=self._as(self.phone_token))
+        self.assertEqual((resp.status_code, resp.get_json()), (200, {"status": "ok", "kept": 1}))
+        self.assertIsNone(self._row(self.phone))
+        self.assertEqual("downloaded", self._row(self.other_phone)[0])
+
+    def test_keeping_takes_a_list_of_ids_and_a_device_token(self):
+        self._unselected()
+        for body in ({"keep": ["x"]}, {"keep": True}, {"keep": [True]}, [self.track]):
+            with self.subTest(body=body):
+                resp = self.client.post("/api/device/unselected", json=body, headers=self._as(self.phone_token))
+                self.assertEqual(resp.status_code, 400)
+        self.assertEqual(401, self.client.post("/api/device/unselected", json={"keep": [self.track]}).status_code)
+        self.assertEqual("downloaded", self._row(self.phone)[0])
+
     def test_missing_tracks_with_neither_list_change_nothing(self):
         resp = self.client.post("/api/device/missing-tracks", json={},
                                 headers=self._as(self.phone_token))
@@ -15684,17 +16147,18 @@ class AppApiAuthTests(_RouteTestBase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["app_api"], main.APP_API_VERSION)
 
-    def test_the_level_is_eleven_since_switching_where_plays_go(self):
+    def test_the_level_is_thirteen_since_phones_send_plays_to_lastfm(self):
         # Pinned rather than read from the constant: the Android app shows its
         # Playlists tab only on level 2 or above, and will offer playlist
         # authoring only on level 3, removing a selection only on level 4, and
         # will send another app's plays only on level 8, show the server's
-        # notifications only on level 9, say where plays go only on level 10
-        # and switch them only on level 11, so a level that slid back would
-        # hide what a server has every route for.
+        # notifications only on level 9, say where plays go only on level 10,
+        # switch them only on level 11, send plays itself only on level 12 and
+        # send them to Last.fm itself only on level 13, so a level that slid back would hide what a server has every route
+        # for.
         resp = self.client.get(
             "/api/device/info", headers={"Authorization": f"Bearer {self.token}"})
-        self.assertEqual(resp.get_json()["app_api"], 11)
+        self.assertEqual(resp.get_json()["app_api"], 13)
 
     def _plays(self, token=None):
         resp = self.client.get("/api/app/plays", headers={"Authorization": f"Bearer {token or self.token}"})
@@ -15842,6 +16306,403 @@ class AppApiAuthTests(_RouteTestBase):
         resp = self._whoami(self.token)
         self.assertEqual(resp.status_code, 401)
         self.assertIn("error", resp.get_json())
+class AppApiDirectPlaysTests(_RouteTestBase):
+    """Phones that send plays themselves (play_direct.py): the Profile
+    switch, the key hand-out with its log, and the stamps that keep a
+    phone's copies current."""
+
+    HTTPS = "https://trobar.example"
+
+    def setUp(self):
+        super().setUp()
+        main._rl_failures.clear()
+        self.addCleanup(main._rl_failures.clear)
+        self.device_id, self.token = sync_state.create_device(self.conn, self.owner, "Pixel", "phone")
+        self.conn.commit()
+        # The hand-out needs a named proxy; the tests that say otherwise
+        # patch it back.
+        proxy = mock.patch.dict(os.environ, {"TROBAR_TRUSTED_PROXY": "172.20.0.5"})
+        proxy.start()
+        self.addCleanup(proxy.stop)
+
+    def _auth(self, token=None):
+        return {"Authorization": f"Bearer {token or self.token}"}
+
+    def _services(self, user_id=None, maloja_url="https://maloja.example/", lb_token="alice-lb-token",
+                  maloja_key="alice-maloja-key"):
+        import credential_store
+        import play_forward
+        user_id = user_id or self.owner
+        self.conn.execute(
+            "UPDATE users SET listenbrainz_username = 'alice', listenbrainz_token_enc = ?, maloja_url = ?, "
+            "maloja_api_key_enc = ? WHERE id = ?",
+            (credential_store.encrypt(lb_token, user_id, "listenbrainz_token"), maloja_url,
+             credential_store.encrypt(maloja_key, user_id, "maloja_api_key"), user_id))
+        self.conn.commit()
+        for target in ("listenbrainz", "maloja"):
+            play_forward.set_enabled(self.conn, user_id, target, True)
+
+    def _allow(self, enabled=True, user_id=None):
+        _login(self.client, user_id or self.owner)
+        resp = self.client.put("/api/profile/phones-send-plays", json={"enabled": enabled})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()
+
+    def _keys(self, status=200, token=None, base_url=HTTPS):
+        resp = self.client.post("/api/app/plays/keys", headers=self._auth(token), base_url=base_url)
+        self.assertEqual(resp.status_code, status, resp.get_data(as_text=True))
+        return resp
+
+    def _direct(self):
+        resp = self.client.get("/api/app/plays", headers=self._auth())
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_json()["direct"]
+
+    def _log(self):
+        return [tuple(r) for r in self.conn.execute(
+            "SELECT device_id, device_name, target, dropped_at IS NOT NULL FROM play_key_handouts ORDER BY id")]
+
+    def test_off_by_default_and_no_key_is_handed_out(self):
+        self._services()
+        self.assertEqual(self._direct(), {"allowed": False, "keys": {"listenbrainz": None, "maloja": None, "lastfm": None}})
+        self.assertIn("profile", self._keys(403).get_json()["error"])
+        self.assertEqual(self._log(), [])
+
+    def test_once_allowed_the_owners_own_keys_are_handed_out_and_logged(self):
+        self._services()
+        # Someone else's keys, also allowed: never this phone's.
+        self._services(self.other, lb_token="bob-lb-token", maloja_key="bob-maloja-key")
+        self._allow(user_id=self.other)
+        profile = self._allow()
+        self.assertTrue(profile["phones_send_plays"])
+        self.assertEqual(profile["phones_holding_keys"], [])
+        resp = self._keys()
+        body = resp.get_json()
+        self.assertEqual(resp.headers["Cache-Control"], "no-store")
+        self.assertEqual(set(body), {"listenbrainz", "maloja"})
+        self.assertEqual(body["listenbrainz"]["token"], "alice-lb-token")
+        self.assertEqual(body["listenbrainz"]["api_base"], "https://api.listenbrainz.org")
+        self.assertEqual(body["maloja"]["url"], "https://maloja.example/")
+        self.assertEqual(body["maloja"]["key"], "alice-maloja-key")
+        self.assertNotIn("bob", resp.get_data(as_text=True))
+        self.assertNotIn("lastfm", body)
+        direct = self._direct()
+        self.assertEqual(direct["keys"], {**{t: body[t]["stamp"] for t in ("listenbrainz", "maloja")}, "lastfm": None})
+        self.assertEqual(self._log(), [(self.device_id, "Pixel", "listenbrainz", 0),
+                                       (self.device_id, "Pixel", "maloja", 0)])
+        log_text = repr(self.conn.execute("SELECT * FROM play_key_handouts").fetchall())
+        self.assertNotIn("alice-", log_text)
+        _login(self.client, self.owner)
+        holding = self.client.get("/api/profile").get_json()["phones_holding_keys"]
+        self.assertEqual([(p["name"], p["services"]) for p in holding], [("Pixel", ["listenbrainz", "maloja"])])
+        self.assertNotIn("alice-", repr(holding))
+
+    def test_no_key_goes_over_plain_http(self):
+        self._services()
+        self._allow()
+        resp = self._keys(403, base_url="http://trobar.example")
+        self.assertIn("encrypted", resp.get_json()["error"])
+        self.assertNotIn("alice-", resp.get_data(as_text=True))
+        self.assertEqual(self._log(), [])
+
+    def test_https_through_the_proxy_counts_as_encrypted(self):
+        self._services()
+        self._allow()
+        resp = self.client.post("/api/app/plays/keys", headers={**self._auth(), "X-Forwarded-Proto": "https"},
+                                base_url="http://trobar.example")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+
+    def test_no_key_goes_out_while_any_peer_may_claim_https(self):
+        # Under the "*" default (the shipped compose's own value) and a
+        # blanked setting, a client's own X-Forwarded-Proto would pass the
+        # https check: the refusal comes first and names the setting.
+        self._services()
+        self._allow()
+        for value in ("*", "", " * "):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"TROBAR_TRUSTED_PROXY": value}):
+                resp = self.client.post("/api/app/plays/keys", headers={**self._auth(), "X-Forwarded-Proto": "https"},
+                                        base_url=self.HTTPS)
+                self.assertEqual(resp.status_code, 403)
+                body = resp.get_data(as_text=True)
+                self.assertIn("TROBAR_TRUSTED_PROXY", body)
+                self.assertNotIn("alice-", body)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("TROBAR_TRUSTED_PROXY", None)
+            self._keys(status=403)
+        self.assertEqual(self._log(), [])
+
+    def test_a_maloja_on_plain_http_stays_on_the_server_path(self):
+        self._services(maloja_url="http://maloja.example/")
+        self._allow()
+        self.assertEqual(set(self._keys().get_json()), {"listenbrainz"})
+        self.assertIsNone(self._direct()["keys"]["maloja"])
+
+    def test_a_service_turned_off_is_not_handed_out_and_its_copy_is_dropped_at_contact(self):
+        import play_forward
+        self._services()
+        self._allow()
+        self._keys()
+        play_forward.set_enabled(self.conn, self.owner, "maloja", False)
+        self.assertEqual(set(self._keys().get_json()), {"listenbrainz"})
+        self.assertIsNone(self._direct()["keys"]["maloja"])
+        dropped = {(t, d) for _, _, t, d in self._log()}
+        self.assertIn(("maloja", 1), dropped)
+        self.assertNotIn(("maloja", 0), dropped)
+        _login(self.client, self.owner)
+        holding = self.client.get("/api/profile").get_json()["phones_holding_keys"]
+        self.assertEqual([p["services"] for p in holding], [["listenbrainz"]])
+
+    def test_a_changed_key_or_address_changes_its_stamp_and_nothing_else_does(self):
+        self._services()
+        self._allow()
+        first = self._direct()["keys"]
+        self.assertEqual(self._direct()["keys"], first, "the same key reads the same stamp")
+        self._services(lb_token="alice-new-token")
+        second = self._direct()["keys"]
+        self.assertNotEqual(second["listenbrainz"], first["listenbrainz"])
+        self.conn.execute("UPDATE users SET maloja_url = 'https://maloja.example/v2/' WHERE id = ?", (self.owner,))
+        self.conn.commit()
+        self.assertNotEqual(self._direct()["keys"]["maloja"], second["maloja"])
+
+    def test_turning_the_switch_off_refuses_keys_and_drops_copies_at_next_contact(self):
+        self._services()
+        self._allow()
+        self._keys()
+        profile = self._allow(False)
+        self.assertEqual(profile["phones_holding_keys"], [])
+        self._keys(403)
+        self.assertEqual(self._direct(), {"allowed": False, "keys": {"listenbrainz": None, "maloja": None, "lastfm": None}})
+        self.assertEqual({d for *_, d in self._log()}, {1})
+
+    def test_a_phone_says_it_deleted_its_copies(self):
+        self._services()
+        self._allow()
+        self._keys()
+        resp = self.client.delete("/api/app/plays/keys", json={"services": ["maloja"]}, headers=self._auth())
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([(t, d) for _, _, t, d in self._log()], [("listenbrainz", 0), ("maloja", 1)])
+        self.assertEqual(self.client.delete("/api/app/plays/keys", headers=self._auth()).status_code, 200)
+        self.assertEqual({d for *_, d in self._log()}, {1})
+        _login(self.client, self.owner)
+        self.assertEqual(self.client.get("/api/profile").get_json()["phones_holding_keys"], [])
+
+    def test_deleting_copies_takes_only_known_services(self):
+        bad_bodies: tuple[object, ...] = ([], {"services": []}, {"services": ["spotify"]}, {"services": [1]},
+                                          {"services": "maloja"}, {"services": ["maloja"], "x": 1})
+        for bad in bad_bodies:
+            with self.subTest(body=bad):
+                resp = self.client.delete("/api/app/plays/keys", json=bad, headers=self._auth())
+                self.assertEqual(resp.status_code, 400)
+
+    def test_asking_for_keys_takes_only_known_services(self):
+        self._services()
+        self._allow()
+        bad_bodies: tuple[object, ...] = ([], {"services": []}, {"services": ["spotify"]},
+                                          {"services": "lastfm"}, {"services": ["maloja"], "x": 1})
+        for bad in bad_bodies:
+            with self.subTest(body=bad):
+                resp = self.client.post("/api/app/plays/keys", json=bad, headers=self._auth(), base_url=self.HTTPS)
+                self.assertEqual(resp.status_code, 400)
+        self.assertEqual(self._log(), [])
+
+    def test_one_phone_deleting_leaves_the_other_listed(self):
+        self._services()
+        self._allow()
+        other_device, other_token = sync_state.create_device(self.conn, self.owner, "Tablet", "phone")
+        self.conn.commit()
+        self._keys()
+        self._keys(token=other_token)
+        self.client.delete("/api/app/plays/keys", headers=self._auth())
+        _login(self.client, self.owner)
+        holding = self.client.get("/api/profile").get_json()["phones_holding_keys"]
+        self.assertEqual([p["device_id"] for p in holding], [other_device])
+
+    def test_an_unpaired_phone_leaves_the_list_and_its_log_stays(self):
+        self._services()
+        self._allow()
+        self._keys()
+        self.conn.execute("DELETE FROM devices WHERE id = ?", (self.device_id,))
+        self.conn.commit()
+        _login(self.client, self.owner)
+        self.assertEqual(self.client.get("/api/profile").get_json()["phones_holding_keys"], [])
+        self.assertEqual(self._log(), [(None, "Pixel", "listenbrainz", 0), (None, "Pixel", "maloja", 0)])
+
+    def test_the_switch_takes_a_boolean_only(self):
+        _login(self.client, self.owner)
+        bad_bodies: tuple[object, ...] = ({}, {"enabled": 1}, {"enabled": "yes"}, [], None)
+        for bad in bad_bodies:
+            with self.subTest(body=bad):
+                self.assertEqual(self.client.put("/api/profile/phones-send-plays", json=bad).status_code, 400)
+        self.assertFalse(self.client.get("/api/profile").get_json()["phones_send_plays"])
+
+    def test_sent_marks_through_the_device_route(self):
+        import device_plays
+        device_plays.set_enabled(self.conn, self.owner, True)
+        play = {"artist": "Alice Band", "title": "One", "played_at": 1764000000}
+        resp = self.client.post("/api/device/plays", headers=self._auth(),
+                                json={"plays": [{**play, "sent": ["listenbrainz"]}]})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self.conn.execute("SELECT sent_direct FROM device_plays").fetchone()[0], "listenbrainz")
+        resp = self.client.post("/api/device/plays", headers=self._auth(),
+                                json={"plays": [{**play, "played_at": 1764000001, "sent": ["lastfm"]}]})
+        self.assertEqual(resp.status_code, 200)
+        resp = self.client.post("/api/device/plays", headers=self._auth(),
+                                json={"plays": [{**play, "played_at": 1764000002, "sent": ["spotify"]}]})
+        self.assertEqual(resp.status_code, 400)
+
+    # Last.fm from the phone: the install's API account, only while an
+    # admin allows it, and only to a phone that asks for it by name.
+
+    def _lastfm(self, admin_allows=True, user_id=None, secret="app-secret"):
+        import credential_store
+        import play_direct
+        import play_forward
+        user_id = user_id or self.owner
+        db.set_config(self.conn, "lastfm_app_api_key", "app-key")
+        db.set_config(self.conn, play_forward.APP_SECRET_CONFIG,
+                      credential_store.encrypt(secret, 0, play_forward.APP_SECRET_CONFIG))
+        self.conn.execute("UPDATE users SET lastfm_session_enc = ?, lastfm_session_name = 'alice' WHERE id = ?",
+                          (credential_store.encrypt("alice-lfm-session", user_id, "lastfm_session"), user_id))
+        play_direct.set_lastfm_phones(self.conn, admin_allows)
+        self.conn.commit()
+        play_forward.set_enabled(self.conn, user_id, "lastfm", True)
+
+    def _keys_for(self, services, status=200):
+        resp = self.client.post("/api/app/plays/keys", json={"services": services}, headers=self._auth(),
+                                base_url=self.HTTPS)
+        self.assertEqual(resp.status_code, status, resp.get_data(as_text=True))
+        return resp.get_json()
+
+    def test_lastfm_goes_to_a_phone_that_asks_once_the_admin_allows_it(self):
+        self._services()
+        self._lastfm()
+        profile = self._allow()
+        self.assertTrue(profile["lastfm_phones"])
+        body = self._keys_for(["listenbrainz", "maloja", "lastfm"])
+        self.assertEqual(set(body), {"listenbrainz", "maloja", "lastfm"})
+        lfm = body["lastfm"]
+        self.assertEqual({k: lfm[k] for k in ("api_base", "api_key", "secret", "session")},
+                         {"api_base": "https://ws.audioscrobbler.com/2.0/", "api_key": "app-key",
+                          "secret": "app-secret", "session": "alice-lfm-session"})
+        self.assertEqual(self._direct()["keys"]["lastfm"], lfm["stamp"])
+        self.assertIn((self.device_id, "Pixel", "lastfm", 0), self._log())
+        log_text = repr(self.conn.execute("SELECT * FROM play_key_handouts").fetchall())
+        self.assertNotIn("app-secret", log_text)
+        self.assertNotIn("alice-lfm", log_text)
+        _login(self.client, self.owner)
+        holding = self.client.get("/api/profile").get_json()["phones_holding_keys"]
+        self.assertEqual([p["services"] for p in holding], [["listenbrainz", "maloja", "lastfm"]])
+
+    def test_a_phone_that_names_no_services_never_gets_lastfm(self):
+        # What an App API 12 phone sends: no body, or {}. It can't use the
+        # secret, so it never holds it, and the Profile never lists it.
+        self._services()
+        self._lastfm()
+        self._allow()
+        self.assertEqual(set(self._keys().get_json()), {"listenbrainz", "maloja"})
+        resp = self.client.post("/api/app/plays/keys", json={}, headers=self._auth(), base_url=self.HTTPS)
+        self.assertEqual(set(resp.get_json()), {"listenbrainz", "maloja"})
+        self.assertNotIn("app-secret", resp.get_data(as_text=True))
+        self.assertNotIn("lastfm", {t for _, _, t, _ in self._log()})
+        self.assertEqual(set(self._keys_for(["lastfm"])), {"lastfm"})
+
+    def test_lastfm_stays_on_the_server_path_until_the_admin_allows_it(self):
+        self._services()
+        self._lastfm(admin_allows=False)
+        profile = self._allow()
+        self.assertFalse(profile["lastfm_phones"])
+        body = self._keys_for(["listenbrainz", "maloja", "lastfm"])
+        self.assertEqual(set(body), {"listenbrainz", "maloja"})
+        self.assertIsNone(self._direct()["keys"]["lastfm"])
+        self.assertNotIn("lastfm", {t for _, _, t, _ in self._log()})
+
+    def test_lastfm_switched_off_or_disconnected_by_its_owner_is_never_handed_out(self):
+        # The admin allows it, but the person's own Last.fm switch is off:
+        # the app's key and secret stay on the server.
+        import play_forward
+        self._services()
+        self._lastfm()
+        self._allow()
+        play_forward.set_enabled(self.conn, self.owner, "lastfm", False)
+        resp = self.client.post("/api/app/plays/keys", json={"services": ["lastfm"]}, headers=self._auth(),
+                                base_url=self.HTTPS)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {})
+        self.assertNotIn("app-secret", resp.get_data(as_text=True))
+        self.assertIsNone(self._direct()["keys"]["lastfm"])
+        self.assertNotIn("lastfm", {t for _, _, t, _ in self._log()})
+        # Switched back on, then disconnected: still nothing.
+        play_forward.set_enabled(self.conn, self.owner, "lastfm", True)
+        self.conn.execute("UPDATE users SET lastfm_session_enc = NULL, lastfm_session_name = NULL WHERE id = ?",
+                          (self.owner,))
+        self.conn.commit()
+        self.assertEqual(self._keys_for(["lastfm"]), {})
+        self.assertIsNone(self._direct()["keys"]["lastfm"])
+
+    def test_the_admin_turning_it_off_drops_the_lastfm_copy_at_next_contact(self):
+        import play_direct
+        self._services()
+        self._lastfm()
+        self._allow()
+        self._keys_for(["listenbrainz", "maloja", "lastfm"])
+        play_direct.set_lastfm_phones(self.conn, False)
+        self.conn.commit()
+        direct = self._direct()
+        self.assertIsNone(direct["keys"]["lastfm"])
+        self.assertIsNotNone(direct["keys"]["listenbrainz"])
+        self.assertEqual({(t, d) for _, _, t, d in self._log()}, {("listenbrainz", 0), ("maloja", 0), ("lastfm", 1)})
+        _login(self.client, self.owner)
+        profile = self.client.get("/api/profile").get_json()
+        self.assertFalse(profile["lastfm_phones"])
+        self.assertEqual([p["services"] for p in profile["phones_holding_keys"]], [["listenbrainz", "maloja"]])
+
+    def test_no_lastfm_api_account_or_a_plain_http_base_means_no_lastfm_copy(self):
+        import play_forward
+        self._lastfm()
+        self._allow()
+        db.set_config(self.conn, "lastfm_api_base", "http://lastfm.example/2.0/")
+        self.conn.commit()
+        self.assertEqual(self._keys_for(["lastfm"]), {})
+        self.assertIsNone(self._direct()["keys"]["lastfm"])
+        db.set_config(self.conn, "lastfm_api_base", None)
+        db.set_config(self.conn, play_forward.APP_SECRET_CONFIG, None)
+        self.conn.commit()
+        self.assertEqual(self._keys_for(["lastfm"]), {})
+        _login(self.client, self.owner)
+        self.assertFalse(self.client.get("/api/profile").get_json()["lastfm_phones"])
+
+    def test_a_new_lastfm_api_account_changes_the_lastfm_stamp_only(self):
+        self._services()
+        self._lastfm()
+        self._allow()
+        first = self._direct()["keys"]
+        # Only the install's secret changes: the person's session stays.
+        db.set_config(self.conn, play_forward.APP_SECRET_CONFIG,
+                      credential_store.encrypt("new-app-secret", 0, play_forward.APP_SECRET_CONFIG))
+        self.conn.commit()
+        second = self._direct()["keys"]
+        self.assertNotEqual(second["lastfm"], first["lastfm"])
+        self.assertEqual({t: second[t] for t in ("listenbrainz", "maloja")},
+                         {t: first[t] for t in ("listenbrainz", "maloja")})
+
+    def test_admin_switch_needs_the_lastfm_api_account(self):
+        _login(self.client, self.admin)
+        resp = self.client.put("/api/admin/config", json={"lastfm_phones": True})
+        self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+        self.assertEqual(resp.get_json()["field"], "lastfm_phones")
+        self.assertFalse(self.client.get("/api/admin/config").get_json()["lastfm_phones"])
+        resp = self.client.put("/api/admin/config", json={
+            "lastfm_app_api_key": "app-key", "lastfm_app_secret": "app-secret", "lastfm_phones": True})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertTrue(self.client.get("/api/admin/config").get_json()["lastfm_phones"])
+        self.assertEqual(self.client.put("/api/admin/config", json={"lastfm_phones": False}).status_code, 200)
+        self.assertFalse(self.client.get("/api/admin/config").get_json()["lastfm_phones"])
+
+    def test_a_member_cannot_switch_it(self):
+        _login(self.client, self.owner)
+        self.assertEqual(self.client.put("/api/admin/config", json={"lastfm_phones": True}).status_code, 403)
+
+
 class DashboardWidgetsMonthsTests(unittest.TestCase):
     """settings.<widget>.months is held to 1-24 on the tolerant path too:
     a stored or PUT value outside the range is dropped, so the client's
@@ -16201,7 +17062,7 @@ class AppApiBasketTests(_RouteTestBase):
         app_use = self._app("GET", f"/api/app/devices/{self.phone}/usage").get_json()
         _login(self.client, self.owner)
         # The app's list also says what to show for each.
-        self.assertEqual([{k: v for k, v in r.items() if k not in ("title", "excluded_by_device")} for r in app_sel],
+        self.assertEqual([{k: v for k, v in r.items() if k not in ("title", "excluded_by_device", "excluded_ids_by_device")} for r in app_sel],
                          self.client.get("/api/selections").get_json())
         # Every app call stamps the phone's last_seen_at, so the usage call
         # above can move it into the next second: compared without it.
@@ -16750,6 +17611,41 @@ class AppApiPlaylistTests(_RouteTestBase):
         rows = self._app(self.owner_token, "GET", "/api/app/selections").get_json()
         self.assertEqual({r["target"]: r["excluded_by_device"] for r in rows}["A||B"], {str(here): 1, str(there): 3})
 
+    def test_a_selection_names_the_tracks_each_device_left_deleted(self):
+        here, here_token = sync_state.create_device(self.conn, self.owner, "here")
+        there, _ = sync_state.create_device(self.conn, self.owner, "there")
+        tracks = []
+        for album, title in (("B", "One"), ("B", "Two"), ("B", "Three"), ("C", "Four")):
+            cur = self.conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                                    "VALUES (?, 'A', ?, ?, 1, 0)", (f"a/{album}/{title}.flac", album, title))
+            tracks.append(sync_state._new_id(cur))
+        for device in (here, there):
+            sync_state.toggle_selection_device(self.conn, self.owner, "album", "A||B", device, True)
+            sync_state.toggle_selection_device(self.conn, self.owner, "album", "A||C", device, True)
+            for track in tracks:
+                self.conn.execute("INSERT OR REPLACE INTO device_track_state (device_id, track_id, status) "
+                                  "VALUES (?, ?, 'downloaded')", (device, track))
+        self.conn.commit()
+        # Given in reverse: the ids come back sorted, and only the ones
+        # this selection covers.
+        sync_state.resolve_missing_tracks(self.conn, here, [], [tracks[3], tracks[2], tracks[0]])
+        sync_state.resolve_missing_tracks(self.conn, there, [], [tracks[1]])
+
+        def ids():
+            rows = self._app(self.owner_token, "GET", "/api/app/selections").get_json()
+            return {r["target"]: r["excluded_ids_by_device"] for r in rows}
+        self.assertEqual(ids(), {"A||B": {str(here): [tracks[0], tracks[2]], str(there): [tracks[1]]},
+                                 "A||C": {str(here): [tracks[3]]}})
+        # The phone puts B's back on itself with those ids: B's entry for it
+        # goes, the other device and the other selection keep theirs.
+        resp = self.client.post("/api/device/missing-tracks", json={"redownload": ids()["A||B"][str(here)]},
+                                headers={"Authorization": f"Bearer {here_token}"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(ids(), {"A||B": {str(there): [tracks[1]]}, "A||C": {str(here): [tracks[3]]}})
+        rows = self._app(self.owner_token, "GET", "/api/app/selections").get_json()
+        self.assertEqual({r["target"]: r["excluded_by_device"] for r in rows},
+                         {"A||B": {str(there): 1}, "A||C": {str(here): 1}})
+
     def test_what_someone_else_removed_from_their_device_stays_theirs(self):
         mine, _ = sync_state.create_device(self.conn, self.owner, "mine")
         theirs, _ = sync_state.create_device(self.conn, self.other, "theirs")
@@ -16771,12 +17667,17 @@ class AppApiPlaylistTests(_RouteTestBase):
         self.assertEqual(sorted(self._app(self.owner_token, "GET", "/api/app/selections").get_json()[0]["device_ids"].split(",")),
                          sorted([str(mine), str(theirs)]), "the selection does list their device")
         self.assertEqual(counts(self.owner_token), {})
+        rows = self._app(self.owner_token, "GET", "/api/app/selections").get_json()
+        self.assertEqual({r["target"]: r["excluded_ids_by_device"] for r in rows}["A||B"], {},
+                         "nor which tracks")
         # Those who may manage that device are told, as the browser tells them.
         self.assertEqual(counts(self.admin_token), {str(theirs): 1})
         self.conn.execute("INSERT INTO device_delegations (grantee_user_id, target_user_id) VALUES (?, ?)",
                           (self.owner, self.other))
         self.conn.commit()
         self.assertEqual(counts(self.owner_token), {str(theirs): 1})
+        rows = self._app(self.owner_token, "GET", "/api/app/selections").get_json()
+        self.assertEqual({r["target"]: r["excluded_ids_by_device"] for r in rows}["A||B"], {str(theirs): [track]})
 
     def test_removing_a_selection_leaves_it_on_the_owners_other_devices(self):
         here, _ = sync_state.create_device(self.conn, self.owner, "here")
@@ -17013,7 +17914,7 @@ class AuthInvariantTests(_RouteTestBase):
     # can't find them. The last test keeps this list complete.
     ADMIN_ELSEWHERE = {
         "/api/integration-tokens", "/api/integration-tokens/<int:token_id>",
-        "/api/provider/pair",
+        "/api/provider/pair", "/api/provider/playlists/<int:playlist_id>/owner",
         "/api/setup/complete", "/api/setup/music-root", "/api/setup/status",
     }
 

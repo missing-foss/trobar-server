@@ -172,6 +172,31 @@ test("a source that doesn't answer says so, and saving waits", async ({ page }) 
   await expect(page.locator("[data-rule-save]")).toBeDisabled();
 });
 
+test("a history rule the server couldn't save says so, and can be saved again", async ({ page }) => {
+  await page.route(COUNT, (route) => route.fulfill({ json: { matches: 3, tracks: 3 } }));
+  await page.route("**/api/provider/playlists/rule", (route) => route.fulfill({
+    status: 503, json: { error: "Not saved. Try again.", code: "database_busy" } }));
+  await withAccounts(page, { maloja_url: "http://maloja.invalid" });
+  await openHistory(page);
+  await dialog(page).locator("[data-rule-name]").fill("Mine");
+  await expect(count(page)).toContainText("Would hold 3 tracks");
+  await page.locator("[data-rule-save]").click();
+  await expect(page.getByText("Not saved. Try again.")).toBeVisible();
+  await expect(count(page)).not.toContainText("didn't answer");
+  await expect(page.locator("[data-rule-save]")).toBeEnabled();
+});
+
+test("a count the server was too busy for doesn't blame the service", async ({ page }) => {
+  await page.route(COUNT, (route) => route.fulfill({
+    status: 503, json: { error: "The server is busy. Try again in a moment.", code: "database_busy" } }));
+  await withAccounts(page, { maloja_url: "http://maloja.invalid" });
+  await openHistory(page);
+  await dialog(page).locator("[data-rule-name]").fill("Mine");
+  await expect(page.getByText("The server is busy. Try again in a moment.")).toBeVisible();
+  await expect(count(page)).not.toContainText("didn't answer");
+  await expect(page.locator("[data-rule-save]")).toBeEnabled();
+});
+
 test("a saved history rule reopens on the history side, as saved", async ({ page }) => {
   await page.route(COUNT, (route) => route.fulfill({ json: { matches: 37, tracks: 37 } }));
   await withAccounts(page, { maloja_url: "http://maloja.invalid" });

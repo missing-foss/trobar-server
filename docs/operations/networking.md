@@ -28,6 +28,13 @@ Trusting `X-Forwarded-For` only makes sense if a trusted proxy is the one
 setting it — `TROBAR_TRUSTED_PROXY` (default `*`, meaning "any peer") is what
 tells waitress which one that is.
 
+**Phones that send plays themselves need it named.** A phone gets a copy of
+its owner's ListenBrainz and Maloja keys only over https, and behind a proxy
+the server knows the protocol only from `X-Forwarded-Proto`. Under `*` any
+client could send that header itself, so the server hands out no keys until
+`TROBAR_TRUSTED_PROXY` names your proxy's address; the phones then keep
+sending their plays through the server.
+
 **This same trust is what the per-IP brute-force backoff** (login, device
 pairing, device-token auth) **relies on to know who a request is really
 from.** If this container's port is reachable by anything other than your

@@ -451,8 +451,10 @@ test.describe("the accounts table on a wide screen", () => {
 
   test("stays a table with its header", async ({ page }) => {
     await mocks(page);
+    await trackFetches(page);
     await page.goto("/#/home");
-    await page.waitForFunction(() => window.Alpine && !!window.Alpine.$data(document.querySelector("[x-data]")));
+    // Administration stays hidden until the profile has been read.
+    await settled(page);
     await run(page, PAGES.find(([r]) => r === "admin: configuration, Music Assistant")[1]);
     const table = page.locator("[data-ma-accounts] table");
     await expect(page.locator("[data-ma-account]")).toHaveCount(2);

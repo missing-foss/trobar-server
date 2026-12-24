@@ -327,6 +327,25 @@ class PlaysByMetadataTests(DevicePlaysTests):
             with self.subTest(bad=bad):
                 self.assertFalse(dp.valid_plays([bad]))
 
+    def test_what_a_plays_sent_marks_may_name(self):
+        for ok in ([], ["listenbrainz"], ["maloja", "listenbrainz"], ["lastfm"]):
+            with self.subTest(ok=ok):
+                self.assertTrue(dp.valid_plays([{**self.meta(), "sent": ok}]))
+                self.assertTrue(dp.valid_plays([{**self.play(), "sent": ok}]))
+        # A mark is a list of known names, each once.
+        for bad in (["spotify"], ["listenbrainz", "listenbrainz"], "listenbrainz", None, [1], {"maloja": True}):
+            with self.subTest(bad=bad):
+                self.assertFalse(dp.valid_plays([{**self.meta(), "sent": bad}]))
+
+    def test_sent_marks_are_kept_with_the_play_and_a_retry_changes_nothing(self):
+        dp.set_enabled(self.conn, self.user, True)
+        dp.record(self.conn, None, self.user, [{**self.meta(artist="Alice Band", title="One"),
+                                               "sent": ["maloja", "listenbrainz"]},
+                                              self.meta(artist="Alice Band", title="Two")])
+        dp.record(self.conn, None, self.user, [self.meta(artist="Alice Band", title="One")])
+        rows = self.conn.execute("SELECT title, sent_direct FROM device_plays ORDER BY id").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("One", "listenbrainz,maloja"), ("Two", None)])
+
 
 if __name__ == "__main__":
     unittest.main()

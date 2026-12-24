@@ -224,6 +224,11 @@ Everything is in `DATA_DIR` on your machine (see
 - **access for apps:** hashes of pairing codes and of the tokens
   administrators create for integrations such as Home Assistant, and a list
   of signed-out sessions;
+- **keys copied to phones:** if you let your phones send plays themselves,
+  each time a phone of yours copied your ListenBrainz, Maloja or Last.fm key: which
+  phone, its name, which service, when, and when the phone said it deleted
+  its copy. Never the key itself. Kept with your account; a phone you
+  unpair drops off your Profile's list, and its lines stay with its name;
 - **your music choices:** selections, the basket, playlists, the public
   playlist links you added, and how playlist tracks matched your library;
 - **Tidal shares:** for each playlist shared between two members, who
@@ -288,6 +293,29 @@ If you keep plays, you can also turn on sending them to your own Maloja,
 ListenBrainz or Last.fm. Each is a separate switch, off by default. Plays already sent stay
 there if you delete them here.
 
+You can also let your phones send plays themselves (Profile, *Let my phones
+send plays themselves*, off by default). Your phones then get a copy of
+your own ListenBrainz user token and Maloja API key, for the services you
+send to, and send their plays straight there. A key is handed out only over
+an encrypted connection (https), and only once the server's administrator has
+named its reverse proxy (`TROBAR_TRUSTED_PROXY`), so that a client can't
+pretend to be on https; a Maloja key only for a Maloja at an https
+address, and never another member's key.
+
+Last.fm goes through the server unless the administrator turns on
+*Phones may send to Last.fm with this server's Last.fm app*
+(Administration, off by default). Last.fm signs every request with the
+server's Last.fm API account, so with that switch on, a phone that sends
+to Last.fm also gets that account's API key and shared secret, with your
+own Last.fm session, under the same rules. Anyone who can read such a
+phone's storage could use the secret; turning the switch off has each
+phone delete its copy the next time it connects.
+
+Your Profile lists the phones holding a copy. Turning the switch off, or a service off, has each phone delete its
+copy the next time it connects. A play a phone sent itself is not sent to that service again by the
+server. Whether the server keeps your plays decides only Trobar's own
+history: your phones send either way.
+
 ### What it contacts
 
 On its own, the server contacts nothing outside your network. Everything
@@ -306,7 +334,8 @@ below happens only when you, or your administrator, set it up:
 | Tidal | only for a playlist shared between two linked members, while the share is active, and once after it ends if its owner asks for their original to be deleted | requests on the recipient's account, to create and update the copy; for a two-way share, on the owner's account, to add or remove tracks; and for that deletion, on both, to check the copy holds every track before deleting the owner's playlist |
 | Spotify, YouTube Music | once a user adds a public playlist link (Spotify's only on a server with no Spotify app) | the playlist's address, to read it |
 | Tidal | once a user adds a public playlist link | the playlist's id, with the server's own Tidal app credentials, to read it |
-| AcoustID, then MusicBrainz | only with an AcoustID application key | each track's audio fingerprint to AcoustID, with the application key and, once set, the AcoustID user key, which lets AcoustID attribute the lookups to that account; and the recording it matched to MusicBrainz, to find the track's ISRC |
+| AcoustID | when an admin presses *Connect AcoustID…* (Administration › Playlists), and while the link waits for approval | the application key, a device name made of `Trobar-` and the host name the admin is browsing the server under, and the address of the Administration page to come back to; then, every few seconds until the link expires, the waiting key, to learn whether it was approved |
+| AcoustID, then MusicBrainz | only once an AcoustID user key is connected or pasted, or with the install's own application key alone, until AcoustID refuses that | each track's audio fingerprint to AcoustID, with the application key (Trobar's, or the install's own) and the user key, which lets AcoustID attribute the lookups to that account; and the recording it matched to MusicBrainz, to find the track's ISRC. A lookup AcoustID refuses as an unknown user key on a connected account also asks AcoustID once whether that connection still stands |
 | ListenBrainz | only while an admin turns on *Ask ListenBrainz for similar artists* (Administration › Listening › Similar artists) | the MusicBrainz id of the artist whose page someone opens, to find similar artists; no name and no account |
 | MusicBrainz | only while an admin turns on both *Similar artists* switches | for an artist whose tags carry no MusicBrainz id: its name and the title of one of its tracks, once per artist, to find its id |
 | MusicBrainz | only while Lidarr requests are set up | the artist and title (or ISRC) of playlist tracks missing from your library |

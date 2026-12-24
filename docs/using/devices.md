@@ -37,6 +37,9 @@ with these actions:
   device (real reported sizes, including transcoded ones), and music that was
   already in that folder before Trobar ever synced to it counts too — it
   appears as a separate grey slice, and Trobar fills only the space left over.
+  Tracks you copied by hand that are also in your library are in that slice,
+  and auto-fit leaves room for them too.
+  What Trobar still has to send is said apart, as **still to send**.
 
     That last part needs the app to have told the server what else is in the
     folder, which it does on sync. Until it has, the panel says so rather than
@@ -54,7 +57,8 @@ with these actions:
   the key, the card says whose key it was. A
   compilation ranked under "Various Artists" (its album artist) is
   fitted whole; one ranked under a single performer fits that performer's
-  tracks on it. A **fill
+  tracks on it. An album you copied there yourself
+  needs no more room, so auto-fit can pick it on a full device. A **fill
   percentage** (default 100%, i.e. fill it all) caps auto-fit's own share of
   the device's storage limit, leaving headroom for podcasts, audiobooks,
   photos, or just breathing room — it's a percentage of the storage limit
@@ -77,18 +81,28 @@ with these actions:
   when they are paired on a device that already holds music, and send the
   server the list of files there. Files that match no track in the library
   then show on the card as **on device, not in library** (added by hand, or
-  kept after leaving the library). Click that note to review them; **Adopt**
+  kept after leaving the library), with the file's name when there is only one. Click that note to review them; **Adopt**
   marks one as the device's own, so it stops being counted. Switching it off
   asks first and says how many tracks on the device no selection includes:
   those are removed from it at its next sync. The files that were on the
   device when it was paired, and that the server recognised as library
   tracks, aren't among them: Trobar didn't put them there, so they stay on
-  the device and the server stops tracking them. That holds whether it
+  the device. The server stops tracking those no selection ever included;
+  for the others, see the next point. That holds whether it
   recognised them by their folder and file name or by their tags. A device
   paired again after losing its `.trobar` folder keeps the files Trobar had
   put there before, for the same reason: clearing them is then up to you.
   On a device paired before this version, files recognised by their folder
   and file name are still removed.
+- **Music you copied by hand** — a file you put on the device yourself, and
+  that Trobar recognised as a track you selected, counts as synced and works
+  in playlists. When no selection includes it any more, Trobar never deletes
+  it on its own: the server tells the device's app, so that it can ask you
+  whether to keep the file or delete it. An app that doesn't ask yet keeps
+  it. Files that no selection ever included are left alone, and nothing is
+  asked while **Keep device content** is on. If you change the device's
+  format, Trobar's version goes beside your file, and your file is only
+  offered for deletion.
 - **When a file leaves the library** — if a track's file disappears from
   the music folder while a device holds it, Trobar does not delete it from
   the device. The device is told the track is **no longer on the server**,

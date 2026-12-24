@@ -149,6 +149,21 @@ def sync_status(conn: sqlite3.Connection, device_id: int) -> dict:
     }
 
 
+# A device that hasn't called for this long isn't syncing, whatever still
+# waits for it. Long enough for one large file, or its conversion.
+_SYNCING_WINDOW = "-5 minutes"
+
+
+def is_syncing(conn: sqlite3.Connection, device_id: int) -> bool:
+    """Whether the device may be fetching its queued tracks now: it has some,
+    and it called within _SYNCING_WINDOW. A queue alone isn't a sync, since a
+    device that is off keeps its queue."""
+    return conn.execute(
+        "SELECT 1 FROM devices d WHERE d.id = ? AND d.last_seen_at >= datetime('now', ?) AND EXISTS("
+        "SELECT 1 FROM device_track_state s WHERE s.device_id = d.id AND s.status = 'pending')",
+        (device_id, _SYNCING_WINDOW)).fetchone() is not None
+
+
 def transfer_device(conn: sqlite3.Connection, old_device_id: int, new_device_id: int, *,
                      assume_present: bool = False) -> dict:
     """#440: "new_device_id replaces old_device_id" -- moves everything the
@@ -221,11 +236,7 @@ def transfer_device(conn: sqlite3.Connection, old_device_id: int, new_device_id:
         (old_device_id, new_device_id),
     )
     if old["transcode_format"] != new_prev_transcode:
-        conn.execute(
-            "UPDATE device_track_state SET status='pending', bytes_on_device=NULL, "
-            "updated_at=datetime('now') WHERE device_id=? AND status='downloaded'",
-            (new_device_id,),
-        )
+        requeue_downloaded(conn, new_device_id)
 
     track_count = conn.execute(
         "SELECT COUNT(*) AS n FROM device_track_state WHERE device_id = ?", (old_device_id,)
@@ -238,10 +249,15 @@ def transfer_device(conn: sqlite3.Connection, old_device_id: int, new_device_id:
     status_expr = "status" if assume_present else "CASE WHEN status='downloaded' THEN 'pending' ELSE status END"
     bytes_expr = ("bytes_on_device" if assume_present
                   else "CASE WHEN status='downloaded' THEN NULL ELSE bytes_on_device END")
+    # The person's own file isn't known to be on the new device, so its name
+    # isn't carried as one Trobar's copy would replace: if it is there, the
+    # device reports it before downloading (record_held_wanted).
+    path_expr = ("delivered_path" if assume_present
+                 else "CASE WHEN own_file = 1 THEN NULL ELSE delivered_path END")
     conn.execute(
         f"INSERT OR REPLACE INTO device_track_state "
-        f"(device_id, track_id, status, updated_at, bytes_on_device, delivered_path, own_file) "
-        f"SELECT ?, track_id, {status_expr}, updated_at, {bytes_expr}, delivered_path, own_file "
+        f"(device_id, track_id, status, updated_at, bytes_on_device, delivered_path, own_file, own_coverage) "
+        f"SELECT ?, track_id, {status_expr}, updated_at, {bytes_expr}, {path_expr}, own_file, own_coverage "
         f"FROM device_track_state WHERE device_id = ?",
         (new_device_id, old_device_id),
     )
@@ -396,6 +412,9 @@ def record_device_manifest(conn: sqlite3.Connection, device_id: int, paths: list
             "ON CONFLICT(device_id, track_id) DO UPDATE SET "
             "own_file=CASE WHEN device_track_state.own_file = 0 AND (device_track_state.delivered_path "
             "IS NOT NULL OR device_track_state.status = 'downloaded') THEN 0 ELSE 1 END, "
+            # Queued for this device: a selection covers it.
+            "own_coverage=CASE WHEN device_track_state.status = 'pending' THEN 1 "
+            "ELSE device_track_state.own_coverage END, "
             "status='downloaded', delivered_path=excluded.delivered_path, "
             "updated_at=datetime('now')",
             (device_id, track_id, path),
@@ -439,11 +458,23 @@ def record_held_wanted(conn: sqlite3.Connection, device_id: int, paths: list,
     # A file Trobar itself delivered to this device is its own old copy, not
     # the person's: after a format switch the track is pending under a new
     # name, and its old file (still its delivered_path) must not be taken
-    # for it, or the device would never get the new file. A file matched
-    # here before (own_file) is the person's, and still counts after a switch.
+    # for it, or the device would never get the new file.
     delivered = {r["delivered_path"] for r in conn.execute(
         "SELECT delivered_path FROM device_track_state WHERE device_id = ? AND delivered_path IS NOT NULL "
         "AND own_file = 0", (device_id,))}
+    # Nor is a file matched here before (own_file) once the device wants its
+    # track in another format: Trobar's version goes beside it, and names it
+    # as the one it `replaces`, so the device offers it for deletion. In the
+    # format the device wants, it still counts.
+    fmt = conn.execute("SELECT transcode_format FROM devices WHERE id = ?", (device_id,)).fetchone()[0]
+    for row in conn.execute(
+            "SELECT t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, t.disc_total, "
+            "t.relative_path, t.lossless, dts.delivered_path "
+            "FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
+            "WHERE dts.device_id = ? AND dts.status = 'pending' AND dts.own_file = 1 "
+            "AND dts.delivered_path IS NOT NULL", (device_id,)):
+        if _source_ext(row["delivered_path"]).lower() != _source_ext(device_path(row, fmt)).lower():
+            delivered.add(row["delivered_path"])
     paths = [p for p in paths if isinstance(p, str) and p not in delivered]
     matched: dict[str, int] = {}
     for path in dict.fromkeys(paths):
@@ -457,7 +488,7 @@ def record_held_wanted(conn: sqlite3.Connection, device_id: int, paths: list,
     for path, track_id in matched.items():
         conn.execute(
             "UPDATE device_track_state SET status = 'downloaded', delivered_path = ?, own_file = 1, "
-            "updated_at = datetime('now') WHERE device_id = ? AND track_id = ?",
+            "own_coverage = 1, updated_at = datetime('now') WHERE device_id = ? AND track_id = ?",
             (path, device_id, track_id))
     conn.commit()
     return {"matched": len(matched), "paths": sorted(matched)}
@@ -585,6 +616,15 @@ def _record_device_unknown_tracks(conn: sqlite3.Connection, device_id: int,
             (device_id, path, artist, album, title),
         )
     _refresh_unknown_track_count(conn, device_id)
+
+
+def only_unknown_track(conn: sqlite3.Connection, device_id: int) -> str | None:
+    """The path of the device's one file to review, so its card can name it;
+    None when there are none or several, which the review lists."""
+    rows = conn.execute(
+        "SELECT path FROM device_unknown_tracks WHERE device_id = ? AND adopted = 0 LIMIT 2",
+        (device_id,)).fetchall()
+    return rows[0]["path"] if len(rows) == 1 else None
 
 
 def _refresh_unknown_track_count(conn: sqlite3.Connection, device_id: int) -> int:
@@ -791,6 +831,12 @@ def get_changes(conn: sqlite3.Connection, device_id: int,
     # offers it for deletion, never deleting it unasked. The ack of the new
     # file records its name, so `replaces` is gone from the next answer.
     to_download = []
+    # Every file Trobar itself put on this device, for whichever track: after
+    # a retag two tracks can swap names, and each then goes where the other is.
+    # Without case, as for `replaces` below.
+    ours = {r["delivered_path"].casefold() for r in conn.execute(
+        "SELECT delivered_path FROM device_track_state WHERE device_id = ? AND delivered_path IS NOT NULL "
+        "AND own_file = 0", (device_id,))}
     for row in conn.execute(
         "SELECT t.id, t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, t.disc_total, "
         "t.relative_path, t.lossless, t.size, dts.delivered_path "
@@ -800,6 +846,11 @@ def get_changes(conn: sqlite3.Connection, device_id: int,
     ):
         item = {"track_id": row["id"], "relative_path": device_path(row, fmt), "size": row["size"],
                 "transcode": wants_transcode(row, fmt)}
+        # Whether the file at that path, if there is one, is known to be
+        # Trobar's own: it delivered this track or another there before. When
+        # it isn't, a client that finds a file there leaves it, instead of
+        # writing over one the person may have copied themselves.
+        item["delivered_here"] = item["relative_path"].casefold() in ours
         # Compared without case: on a card's FAT storage a name that differs
         # only by case (a retag that changed a title's case, then the track
         # queued again) is the very file the client is about to write, and
@@ -831,7 +882,8 @@ def get_changes(conn: sqlite3.Connection, device_id: int,
     # take it for a stray one; `gone` names it for those that do.
     held = conn.execute(
         "SELECT t.id, t.artist, t.album_artist, t.album, t.title, t.track_no, t.disc_no, t.disc_total, "
-        "t.relative_path, t.lossless, t.size, dts.status, dts.delivered_path "
+        "t.relative_path, t.lossless, t.size, dts.status, dts.delivered_path, "
+        "dts.own_file = 1 AND dts.own_coverage = 2 AS unselected "
         "FROM device_track_state dts JOIN tracks t ON t.id = dts.track_id "
         "WHERE dts.device_id = ? AND dts.status IN ('downloaded', 'gone')",
         (device_id,),
@@ -844,12 +896,18 @@ def get_changes(conn: sqlite3.Connection, device_id: int,
                   for row in held]
     gone = [{"track_id": row["id"], "relative_path": on_device_path(row, fmt)}
             for row in held if row["status"] == "gone"]
+    # The person's own files a selection covered and none does now: the
+    # device asks whether to keep them. In `downloaded` too, so a client
+    # that doesn't know `unselected` keeps them.
+    unselected = [{"track_id": row["id"], "relative_path": on_device_path(row, fmt)}
+                  for row in held if row["status"] == "downloaded" and row["unselected"]]
     playlists = _device_playlists_by_id(conn, device_id, fmt, writable_profiles)
     # The Play choice as the filename of one of `playlists`, or None for
     # Everything: also None when that playlist has no file on this device
     # (none of its tracks are here), since there is nothing to play.
     play_playlist = next((p["filename"] for pid, p in playlists if pid == device["play_playlist_id"]), None)
     return {"to_download": to_download, "to_delete": to_delete, "downloaded": downloaded, "gone": gone,
+            "unselected": unselected,
             "playlists": [p for _, p in playlists], "play_playlist": play_playlist,
             # The format the flags/names above were computed with — clients
             # must transcode to exactly this, not to a device-info value
@@ -884,15 +942,18 @@ def ack(conn: sqlite3.Connection, device_id: int, track_id: int, status: str,
         cur = conn.execute(
             "UPDATE device_track_state SET status='downloaded', bytes_on_device=?, "
             "own_file=CASE WHEN status = 'downloaded' THEN own_file ELSE 0 END, "
+            "own_coverage=CASE WHEN status = 'downloaded' THEN own_coverage ELSE 0 END, "
             "delivered_path=CASE WHEN status = 'downloaded' AND delivered_path IS NOT NULL "
             "THEN delivered_path ELSE ? END, updated_at=datetime('now') "
             "WHERE device_id=? AND track_id=? AND status IN ('pending', 'downloaded')",
             (bytes_on_device, delivered, device_id, track_id),
         )
     elif status == "removed":
-        # Also the device's own Delete of a 'gone' track.
+        # Also the device's own Delete of a 'gone' track, or of a file of the
+        # person's no selection covers any more.
         cur = conn.execute(
-            "DELETE FROM device_track_state WHERE device_id=? AND track_id=? AND status IN ('removed', 'gone')",
+            "DELETE FROM device_track_state WHERE device_id=? AND track_id=? AND (status IN ('removed', 'gone') "
+            f"OR {_UNSELECTED})",
             (device_id, track_id),
         )
     applied = cur is not None and cur.rowcount > 0
@@ -923,6 +984,38 @@ def keep_gone_tracks(conn: sqlite3.Connection, device_id: int, track_ids: list[i
     return cur.rowcount
 
 
+# A row the device asks about: the person's own file, which a selection
+# covered and none does now (selection_store.recompute_device_state).
+_UNSELECTED = "(status = 'downloaded' AND own_file = 1 AND own_coverage = 2)"
+
+
+def requeue_downloaded(conn: sqlite3.Connection, device_id: int) -> None:
+    """After a format change: every track on the device is to be sent again,
+    in the new format. Not a file of the person's the device asks about: no
+    selection covers it, so nothing is to be sent for it. Doesn't commit."""
+    conn.execute(
+        "UPDATE device_track_state SET status='pending', bytes_on_device=NULL, updated_at=datetime('now') "
+        f"WHERE device_id=? AND status='downloaded' AND NOT {_UNSELECTED}",
+        (device_id,),
+    )
+
+
+def keep_unselected_tracks(conn: sqlite3.Connection, device_id: int, track_ids: list[int]) -> int:
+    """The person keeps these files of theirs, which no selection covers any
+    more: the server forgets them, so it never asks about them again unless
+    a selection covers them anew. A track selected again since the device
+    asked is left alone. Commits. Returns how many were forgotten."""
+    if not track_ids:
+        return 0
+    placeholders = ",".join("?" * len(track_ids))
+    cur = conn.execute(
+        f"DELETE FROM device_track_state WHERE device_id=? AND {_UNSELECTED} AND track_id IN ({placeholders})",
+        (device_id, *track_ids),
+    )
+    conn.commit()
+    return cur.rowcount
+
+
 def resolve_missing_tracks(conn: sqlite3.Connection, device_id: int,
                             redownload_ids: list[int], exclude_ids: list[int]) -> None:
     """the client found tracks the server believes are
@@ -931,7 +1024,17 @@ def resolve_missing_tracks(conn: sqlite3.Connection, device_id: int,
     leave them deleted. `excluded` gets the same "untouched while still
     required" treatment as `pending`/`downloaded` in recompute_device_state,
     so it's never silently re-queued — but still cleans up the normal way
-    if a later selection change actually drops the requirement."""
+    if a later selection change actually drops the requirement.
+
+    A missing file of the person's own that no selection covers any more is
+    forgotten either way: nothing wants it, so nothing is fetched."""
+    listed = [*redownload_ids, *exclude_ids]
+    if listed:
+        conn.execute(
+            f"DELETE FROM device_track_state WHERE device_id=? AND {_UNSELECTED} "
+            f"AND track_id IN ({','.join('?' * len(listed))})",
+            (device_id, *listed),
+        )
     if redownload_ids:
         placeholders = ",".join("?" * len(redownload_ids))
         # A track whose file left the library can't be fetched again: it is

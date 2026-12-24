@@ -27,6 +27,7 @@ class MergeTests(unittest.TestCase):
         db._run_migrations(self.conn)
         db._migrate_device_plays(self.conn)
         db._migrate_device_own_files(self.conn)
+        db._migrate_device_own_coverage(self.conn)
         self.user = sync_state._new_id(self.conn.execute("INSERT INTO users (username) VALUES ('o')"))
         self.device, _ = sync_state.create_device(self.conn, self.user, "phone")
 
@@ -151,6 +152,16 @@ class MergeTests(unittest.TestCase):
         self._track("Copy/01.mp3")  # a second live file with the same audio
         self.assertEqual(track_merge.merge_moved_tracks(self.conn), 0)
         self.assertEqual(self._states(), {old: "removed", new: "pending"})
+
+    def test_the_persons_own_file_stays_theirs_when_its_track_moves(self):
+        old, new = self._vanished_and_new()
+        self.conn.execute("UPDATE device_track_state SET status = 'downloaded', own_file = 1, own_coverage = 1 "
+                          "WHERE track_id = ?", (old,))
+        self.assertEqual(track_merge.merge_moved_tracks(self.conn), 1)
+        self.assertEqual(self._states(), {new: "downloaded"})
+        self.assertEqual(tuple(self.conn.execute(
+            "SELECT own_file, own_coverage FROM device_track_state WHERE track_id = ?", (new,)).fetchone()), (1, 2))
+        # 2: nothing is selected here, so the device asks about it.
 
     def test_a_live_track_that_was_there_before_the_other_vanished_is_not_its_new_file(self):
         old = self._track("Old/01.mp3", deleted_at="2026-10-01 10:00:00", scanned_at="2026-09-01 10:00:00")

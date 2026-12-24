@@ -54,7 +54,8 @@ def _pairs(conn) -> list:
 
 def _move_device_rows(conn, old, new) -> None:
     for state in conn.execute(
-            "SELECT s.device_id, s.status, s.bytes_on_device, s.delivered_path, d.transcode_format "
+            "SELECT s.device_id, s.status, s.bytes_on_device, s.delivered_path, s.own_file, s.own_coverage, "
+            "d.transcode_format "
             "FROM device_track_state s JOIN devices d ON d.id = s.device_id WHERE s.track_id = ?",
             (old["id"],)).fetchall():
         fmt = state["transcode_format"]
@@ -74,11 +75,13 @@ def _move_device_rows(conn, old, new) -> None:
         status = "downloaded" if delivered else ("excluded" if state["status"] == "excluded" else None)
         if status is not None:
             conn.execute(
-                "INSERT INTO device_track_state (device_id, track_id, status, bytes_on_device, delivered_path) "
-                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(device_id, track_id) DO UPDATE SET "
+                "INSERT INTO device_track_state (device_id, track_id, status, bytes_on_device, delivered_path, "
+                "own_file, own_coverage) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(device_id, track_id) DO UPDATE SET "
                 "status = excluded.status, bytes_on_device = excluded.bytes_on_device, "
-                "delivered_path = excluded.delivered_path, updated_at = datetime('now')",
-                (state["device_id"], new["id"], status, state["bytes_on_device"], state["delivered_path"]))
+                "delivered_path = excluded.delivered_path, own_file = excluded.own_file, "
+                "own_coverage = excluded.own_coverage, updated_at = datetime('now')",
+                (state["device_id"], new["id"], status, state["bytes_on_device"], state["delivered_path"],
+                 state["own_file"], state["own_coverage"]))
         conn.execute("DELETE FROM device_track_state WHERE device_id = ? AND track_id = ?",
                      (state["device_id"], old["id"]))
 

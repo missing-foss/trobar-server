@@ -642,6 +642,18 @@ test.describe("Playlists row Lidarr requests", () => {
     return page.getByRole("menuitem", { name: /missing albums/ });
   }
 
+  test("why an album couldn't be requested is said in words, not as a code", async ({ page }) => {
+    await gotoPlaylists(page);
+    const failed = { lidarr_request_enabled: true, lidarr_request_last_error_code: "failed" };
+    await seedLidarrRow(page, { ...failed, lidarr_request_last_error: "no_artist_match" });
+    await expect(page.getByText("Failed to request an album from Lidarr: Lidarr found no such artist")).toBeVisible();
+    await seedLidarrRow(page, { ...failed, lidarr_request_last_error: "unreachable" });
+    await expect(page.getByText("Lidarr didn't answer, or answered with an error")).toBeVisible();
+    // A reason this page doesn't know yet still shows.
+    await seedLidarrRow(page, { ...failed, lidarr_request_last_error: "something_new" });
+    await expect(page.getByText("something_new")).toBeVisible();
+  });
+
   test("without Lidarr configured the button is not there at all", async ({ page }) => {
     await gotoPlaylists(page);
     await seedLidarrRow(page, { lidarr_request_configured: false, lidarr_request_connected: false });

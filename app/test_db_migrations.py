@@ -182,6 +182,31 @@ class MigrationTests(unittest.TestCase):
             row = conn.execute("SELECT status, own_file FROM device_track_state").fetchone()
         self.assertEqual(("downloaded", 0), tuple(row))
 
+    def test_a_database_from_before_own_coverage_starts_from_what_it_knows(self):
+        """On a device whose source of truth is the server, a person's own
+        file still recorded is one a selection covered. On one that keeps its
+        content that isn't known, and Trobar's own files never count."""
+        db.init_db()
+        with db.connection() as conn:
+            user = conn.execute("INSERT INTO users (username) VALUES ('alice')").lastrowid
+            track = conn.execute("INSERT INTO tracks (relative_path, artist, album, title, size, mtime) "
+                                 "VALUES ('a.flac', 'A', 'B', 'C', 1, 0)").lastrowid
+            for name, truth, own in (("server", "server", 1), ("keeps", "device", 1), ("trobars", "server", 0)):
+                device = conn.execute(
+                    "INSERT INTO devices (owner_user_id, name, api_token_hash, source_of_truth) VALUES (?, ?, ?, ?)",
+                    (user, name, name, truth)).lastrowid
+                conn.execute("INSERT INTO device_track_state (device_id, track_id, status, own_file) "
+                             "VALUES (?, ?, 'downloaded', ?)", (device, track, own))
+            conn.execute("ALTER TABLE device_track_state DROP COLUMN own_coverage")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_device_own_coverage))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            rows = dict(conn.execute("SELECT d.name, s.own_coverage FROM device_track_state s "
+                                     "JOIN devices d ON d.id = s.device_id").fetchall())
+        self.assertEqual({"server": 1, "keeps": 0, "trobars": 0}, rows)
+
     def test_device_plays_takes_plays_outside_the_library_and_keeps_its_id_counter(self):
         """device_plays is rebuilt with a nullable track_id and a source: its
         plays survive as they were, and the next id still comes after every
@@ -275,6 +300,66 @@ class MigrationTests(unittest.TestCase):
         with db.connection() as conn:
             columns = [r[1] for r in conn.execute("PRAGMA table_info(scan_unreadable_files)")]
         self.assertEqual(columns, ["relative_path", "reason", "first_at", "last_at"])
+
+    def test_a_database_from_before_the_unreadable_folders_list_gains_its_table(self):
+        """#847: scan_unreadable_folders arrives by its own numbered step."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("DROP TABLE scan_unreadable_folders")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_scan_unreadable_folders))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            columns = [r[1] for r in conn.execute("PRAGMA table_info(scan_unreadable_folders)")]
+        self.assertEqual(columns, ["relative_path", "reason", "first_at", "last_at"])
+
+    def test_playlists_shared_before_the_review_are_marked_and_stay_shared(self):
+        """Only an owned, shared one is marked, once: a later start leaves
+        the owner's choices alone."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("INSERT INTO users (username) VALUES ('alice')")
+            conn.execute("ALTER TABLE playlists DROP COLUMN shared_unreviewed")
+            for title, owner, shared in (("old", 1, 1), ("private", 1, 0), ("nobody's", None, 1)):
+                conn.execute("INSERT INTO playlists (title, owner_user_id, shared) VALUES (?, ?, ?)",
+                             (title, owner, shared))
+            conn.commit()
+
+        def rows():
+            with db.connection() as conn:
+                return [tuple(r) for r in conn.execute(
+                    "SELECT title, shared, shared_unreviewed FROM playlists ORDER BY id")]
+        version = db.MIGRATIONS.index(db._migrate_playlists_shared_unreviewed)
+        _set_user_version(version)
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        self.assertEqual(rows(), [("old", 1, 1), ("private", 0, 0), ("nobody's", 1, 0)])
+        with db.connection() as conn:
+            conn.execute("UPDATE playlists SET shared_unreviewed = 0")
+            conn.commit()
+        _set_user_version(version)
+        db.init_db()
+        self.assertEqual(rows()[0], ("old", 1, 0))
+
+    def test_a_database_from_before_phones_sending_plays_gains_its_switch_log_and_marks(self):
+        """The switch, the hand-out log and the "sent" marks arrive by their
+        own numbered step: off, empty and unmarked for what was there."""
+        db.init_db()
+        with db.connection() as conn:
+            conn.execute("INSERT INTO users (username) VALUES ('alice')")
+            conn.execute("DROP TABLE play_key_handouts")
+            conn.execute("ALTER TABLE users DROP COLUMN phones_send_plays")
+            conn.execute("ALTER TABLE device_plays DROP COLUMN sent_direct")
+            conn.commit()
+        _set_user_version(db.MIGRATIONS.index(db._migrate_phone_play_keys))
+        db.init_db()
+        self.assertEqual(_user_version(), len(db.MIGRATIONS))
+        with db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT phones_send_plays FROM users").fetchone()[0], 0)
+            self.assertIn("sent_direct", [r[1] for r in conn.execute("PRAGMA table_info(device_plays)")])
+            columns = [r[1] for r in conn.execute("PRAGMA table_info(play_key_handouts)")]
+        self.assertEqual(columns, ["id", "user_id", "device_id", "device_name", "target", "handed_at", "dropped_at"])
 
     def test_a_database_from_before_player_profiles_gains_the_columns(self):
         """devices.player_profile and detected_profile arrive by their own

@@ -542,9 +542,9 @@ test.describe("Library health panel (#364/#365)", () => {
   });
 
   // #847: each file the fingerprint pass couldn't read, with why, since
-  // when and what's next; the files the scan couldn't read, counted with
-  // them; damaged files that got a fingerprint under them.
-  const FP_FAILED = {count: 3, items: [
+  // when and what's next; the files and folders the scan couldn't read,
+  // counted with them; damaged files that got a fingerprint under them.
+  const FP_FAILED = {count: 5, items: [
     {artist: "Alice Moreau", title: "Rain Count", album: "Small Hours",
      relative_path: "Alice Moreau/Small Hours/01 - Rain Count.flac",
      reason: "Not enough audio data", reason_kind: "no_audio",
@@ -558,6 +558,11 @@ test.describe("Library health panel (#364/#365)", () => {
     unreadable: {count: 1, items: [
       {relative_path: "Carol Lind/North Shore/03 - Tidewater.flac", reason: "Input/output error",
        first_at: "2026-01-01 10:00:00", last_at: "2026-01-03 10:00:00", tried_again: true}]},
+    unreadable_folders: {count: 2, items: [
+      {relative_path: ".", reason: "Input/output error",
+       first_at: "2026-01-01 10:00:00", last_at: "2026-01-03 10:00:00", tried_again: true},
+      {relative_path: "Dana Holt/Live Tapes", reason: "Permission denied",
+       first_at: "2026-01-02 10:00:00", last_at: "2026-01-02 10:00:00", tried_again: false}]},
     damaged: {count: 1, items: [
       {artist: "Bob Marsh", title: "Lantern Song", album: "Lanterns",
        relative_path: "Bob Marsh/Lanterns/02 - Lantern Song.flac",
@@ -608,6 +613,30 @@ test.describe("Library health panel (#364/#365)", () => {
     expect(order).toEqual([false, false, true]);
   });
 
+  test("a folder the scan couldn't open is listed by its name, the music folder by name too", async ({page}) => {
+    await openFpFailed(page);
+    const rows = page.locator("[data-scan-unreadable-folder]");
+    await expect(rows).toHaveCount(2);
+    const music = rows.nth(0);
+    await expect(music.getByText("The music folder", {exact: true})).toBeVisible();
+    await expect(music.getByText("Still fails", {exact: true})).toBeVisible();
+    await expect(music.getByText("Couldn't read the folder", {exact: true})).toBeVisible();
+    await expect(music.getByText("· Input/output error", {exact: true})).toBeVisible();
+    await expect(music.getByText(/^First seen .+ · last try .+$/)).toBeVisible();
+    await expect(music.getByText("./", {exact: true})).toBeHidden();
+    const tapes = rows.nth(1);
+    await expect(tapes.getByText("Live Tapes", {exact: true})).toBeVisible();
+    await expect(tapes.getByText("Dana Holt/Live Tapes/", {exact: true})).toBeVisible();
+    await expect(tapes.getByText("Failed once", {exact: true})).toBeVisible();
+    await expect(tapes.getByText("· Permission denied", {exact: true})).toBeVisible();
+    await expect(tapes.getByText("Next try: at the next scan", {exact: true})).toBeVisible();
+    // After the files the scan couldn't read, before the damaged ones.
+    const order = await page.locator(
+      "[data-fp-failed], [data-scan-unreadable], [data-scan-unreadable-folder], [data-fp-damaged]")
+      .evaluateAll((els) => els.map((e) => e.hasAttribute("data-scan-unreadable-folder")));
+    expect(order).toEqual([false, false, false, true, true, false]);
+  });
+
   test("a damaged file that got a fingerprint is listed under them, not counted, with a neutral pill",
     async ({page}) => {
       await openFpFailed(page);
@@ -621,7 +650,7 @@ test.describe("Library health panel (#364/#365)", () => {
       // The count is the failures alone (the server's, files the scan
       // couldn't read included).
       await expect(page.getByRole("button", {name: /^Files that couldn't be read or fingerprinted/}))
-        .toHaveAccessibleName("Files that couldn't be read or fingerprinted 3");
+        .toHaveAccessibleName("Files that couldn't be read or fingerprinted 5");
       // It comes after the failures.
       const order = await page.locator("[data-fp-failed], [data-scan-unreadable], [data-fp-damaged]")
         .evaluateAll((els) => els.map((e) => e.hasAttribute("data-fp-damaged")));

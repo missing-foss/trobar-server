@@ -32,6 +32,7 @@ class AutofitSummary(TypedDict):
     budget_bytes: int
     used_by_manual_bytes: int
     used_by_foreign_bytes: int
+    used_by_own_bytes: int
     foreign_bytes_known: bool
     reason: str | None
     percent: int
@@ -146,26 +147,47 @@ def estimated_sizes(conn: sqlite3.Connection, track_ids: list[int],
         tuple(track_ids))}
 
 
+def _same_extension(held: str | None, library: str) -> bool:
+    return held is None or held.rsplit(".", 1)[-1].lower() == library.rsplit(".", 1)[-1].lower()
+
+
 def _sum_device_bytes(conn: sqlite3.Connection, track_ids: set[int],
                       device_id: int, transcode_format: str | None) -> int:
     """Bytes these tracks occupy (or will occupy) on this device: real
     reported bytes where a client has acked, MP3-320 estimate for
     still-pending lossless tracks on a transcoding device, original size
-    otherwise."""
+    otherwise. A file the person copied there by hand (own_file) was never
+    converted, and no client reports its size: the library file's, unless
+    its name says it is in another format."""
     if not track_ids:
         return 0
     placeholders = ",".join("?" * len(track_ids))
     total = 0
     for row in conn.execute(
-        f"SELECT t.size, t.relative_path, t.duration, t.lossless, dts.bytes_on_device "
+        f"SELECT t.size, t.relative_path, t.duration, t.lossless, dts.bytes_on_device, "
+        f"dts.delivered_path, dts.own_file = 1 AND dts.status = 'downloaded' AS own "
         f"FROM tracks t LEFT JOIN device_track_state dts "
         f"ON dts.track_id = t.id AND dts.device_id = ? "
         f"WHERE t.id IN ({placeholders})",
         (device_id, *track_ids),
     ):
-        total += row["bytes_on_device"] if row["bytes_on_device"] is not None else \
-            _device_size_estimate(row, transcode_format)
+        if row["bytes_on_device"] is not None:
+            total += row["bytes_on_device"]
+        elif row["own"] and _same_extension(row["delivered_path"], row["relative_path"]):
+            total += row["size"]
+        else:
+            total += _device_size_estimate(row, transcode_format)
     return total
+
+
+def _own_track_ids(conn: sqlite3.Connection, device_id: int) -> set[int]:
+    """The library tracks this device holds as the person's own files, copied
+    there by hand, selected or not. They take space in the folder, and the
+    device leaves them out of the foreign bytes it reports."""
+    return {row["track_id"] for row in conn.execute(
+        "SELECT s.track_id FROM device_track_state s JOIN tracks t ON t.id = s.track_id "
+        "WHERE s.device_id = ? AND s.status = 'downloaded' AND s.own_file = 1 AND t.deleted_at IS NULL",
+        (device_id,))}
 
 
 def refresh_autofit(conn: sqlite3.Connection, selection_id: int,
@@ -191,7 +213,7 @@ def refresh_autofit(conn: sqlite3.Connection, selection_id: int,
     conn.execute("DELETE FROM autofit_tracks WHERE selection_id = ?", (selection_id,))
     summary: AutofitSummary = {
         "albums": 0, "tracks": 0, "bytes": 0, "budget_bytes": 0,
-        "used_by_manual_bytes": 0, "used_by_foreign_bytes": 0,
+        "used_by_manual_bytes": 0, "used_by_foreign_bytes": 0, "used_by_own_bytes": 0,
         "foreign_bytes_known": False, "reason": None, "percent": 100,
     }
 
@@ -229,13 +251,17 @@ def refresh_autofit(conn: sqlite3.Connection, selection_id: int,
     #
     # It bounds the fill in a different way from `percent`, and both apply:
     #
-    #   budget          auto-fit's own share, a percentage of the whole
-    #                   limit -- unchanged, still not a percentage of a
-    #                   shifting remainder (see this function's docstring)
-    #   max - foreign   what is actually left in the folder for Trobar
+    #   budget                auto-fit's own share, a percentage of the whole
+    #                         limit -- unchanged, still not a percentage of a
+    #                         shifting remainder (see this function's docstring)
+    #   max - foreign - own   what is actually left in the folder for Trobar
     #
-    # so what auto-fit may add is min(budget, max - foreign) - manual. The
-    # cap that binds is whichever is lower, which is the only way to keep
+    # so what auto-fit may add is min(budget, max - foreign - own) - manual.
+    # `own` is the library tracks the person copied there by hand, which the
+    # device doesn't report as foreign; those a manual selection covers are
+    # in `manual` already.
+    #
+    # The cap that binds is whichever is lower, which is the only way to keep
     # BOTH promises: auto-fit never exceeds its share, and the folder never
     # exceeds the limit. Subtracting foreign from `budget` alone would
     # refuse to fit anything into a mostly-foreign folder that still has
@@ -254,8 +280,16 @@ def refresh_autofit(conn: sqlite3.Connection, selection_id: int,
     summary["foreign_bytes_known"] = foreign_bytes is not None
     summary["used_by_foreign_bytes"] = foreign_bytes or 0
 
-    remaining = min(budget, max_size_bytes - summary["used_by_foreign_bytes"]) - manual_bytes
-    if remaining <= 0:
+    own_ids = _own_track_ids(conn, device_id)
+    summary["used_by_own_bytes"] = _sum_device_bytes(conn, own_ids - manual_ids, device_id, fmt)
+
+    remaining = min(
+        budget, max_size_bytes - summary["used_by_foreign_bytes"] - summary["used_by_own_bytes"],
+    ) - manual_bytes
+    # The person's own files are there whether auto-fit picks them or not, so
+    # an album made only of them still fits a full folder. Dropping it would
+    # have the device ask whether to delete them.
+    if remaining <= 0 and not own_ids:
         conn.commit()
         summary["reason"] = "budget_full"
         return summary
@@ -291,8 +325,10 @@ def refresh_autofit(conn: sqlite3.Connection, selection_id: int,
         album_ids = [tid for tid, _ in tracks]
         if all(tid in manual_ids for tid in album_ids):
             continue  # already fully covered by a manual selection
-        album_size = sum(sz for _, sz in tracks)
-        if used + album_size > remaining:
+        # The person's own files take no more room than they already do.
+        to_send = [sz for tid, sz in tracks if tid not in own_ids]
+        album_size = sum(to_send)
+        if to_send and used + album_size > remaining:
             continue  # doesn't fit — try smaller lower-ranked albums
         chosen.extend(album_ids)
         chosen_set.update(album_ids)
@@ -306,7 +342,10 @@ def refresh_autofit(conn: sqlite3.Connection, selection_id: int,
     conn.commit()
     summary["albums"] = len({album_of[tid] for tid in chosen})
     summary["tracks"] = len(chosen)
-    summary["bytes"] = used
+    # With the person's own files, as autofit_status counts them.
+    summary["bytes"] = used + _sum_device_bytes(conn, chosen_set & own_ids, device_id, fmt)
+    if not chosen and remaining <= 0:
+        summary["reason"] = "budget_full"
     return summary
 
 
@@ -339,10 +378,12 @@ def autofit_fill_basis(conn: sqlite3.Connection, device_id: int) -> dict | None:
     fmt = dev_row["transcode_format"]
     if not max_size_bytes:
         return {"max_size_bytes": 0, "manual_bytes": 0, "avg_track_bytes": 0,
+                "own_bytes": 0, "manual_own_bytes": 0,
                 "foreign_bytes": 0, "foreign_bytes_known": False}
 
     manual_ids = required_track_ids_for_device(conn, device_id, exclude_autofit=True)
     manual_bytes = _sum_device_bytes(conn, manual_ids, device_id, fmt)
+    own_ids = _own_track_ids(conn, device_id)
 
     total_size = 0
     total_count = 0
@@ -357,7 +398,11 @@ def autofit_fill_basis(conn: sqlite3.Connection, device_id: int) -> dict | None:
         "max_size_bytes": max_size_bytes,
         "manual_bytes": manual_bytes,
         "avg_track_bytes": avg_track_bytes,
-        # The preview has to apply the same min(budget, max - foreign)
+        # The library tracks the person copied there by hand, and the part of
+        # them a manual selection covers, which manual_bytes counts too.
+        "own_bytes": _sum_device_bytes(conn, own_ids, device_id, fmt),
+        "manual_own_bytes": _sum_device_bytes(conn, own_ids & manual_ids, device_id, fmt),
+        # The preview has to apply the same min(budget, max - foreign - own)
         # bound refresh_autofit does, or the slider promises space the real
         # fill will not use. `foreign_bytes_known` is carried alongside for
         # the same reason it is there: an unmeasured folder must read as

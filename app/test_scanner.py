@@ -1333,7 +1333,7 @@ class ScanRobustnessTests(unittest.TestCase):
 
         def walk(root, unreadable=None):
             if unreadable is not None:
-                unreadable.extend(str(f) for f in folders)
+                unreadable.extend(OSError(13, "Permission denied", str(f)) for f in folders)
             for path in real_iter(root, unreadable):
                 if not any(path.is_relative_to(f) for f in folders):
                     yield path
@@ -1433,6 +1433,98 @@ class ScanRobustnessTests(unittest.TestCase):
         self.assertEqual(rows, [("Glass Meridian/Latitude/04 Song 4.mp3", "2026-01-01 00:00:00")])
         scanner.scan_library(self.root, confirm_mass_removal=True)
         self.assertEqual(self._unreadable_rows(), [])
+
+    def _unreadable_folder_rows(self):
+        conn = db.get_conn()
+        try:
+            return [tuple(r) for r in conn.execute(
+                "SELECT relative_path, reason, first_at = last_at FROM scan_unreadable_folders "
+                "ORDER BY relative_path")]
+        finally:
+            conn.close()
+
+    def test_a_folder_that_cannot_be_opened_is_listed_with_its_reason(self):
+        # #847: the files inside were never seen, so the folder is named.
+        counts = self._scan_with_unreadable(folders=(self.album,))
+        self.assertEqual(counts["skipped_dirs"], 1)
+        self.assertEqual(self._unreadable_folder_rows(),
+                         [("Glass Meridian/Latitude", "Permission denied", 1)])
+
+    def test_the_music_folder_itself_is_listed_as_dot(self):
+        self._scan_with_unreadable(folders=(self.root,))
+        self.assertEqual(self._unreadable_folder_rows(), [(".", "Permission denied", 1)])
+
+    def test_an_unreadable_folder_keeps_when_it_was_first_seen(self):
+        self._scan_with_unreadable(folders=(self.album,))
+        conn = db.get_conn()
+        try:
+            conn.execute("UPDATE scan_unreadable_folders SET first_at = '2026-01-01 00:00:00', "
+                         "last_at = '2026-01-01 00:00:00'")
+            conn.commit()
+        finally:
+            conn.close()
+        self._scan_with_unreadable(folders=(self.album,))
+        conn = db.get_conn()
+        try:
+            row = conn.execute("SELECT first_at, last_at > first_at FROM scan_unreadable_folders").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(tuple(row), ("2026-01-01 00:00:00", 1))
+
+    def test_an_unreadable_folder_leaves_the_list_once_it_opens(self):
+        self._scan_with_unreadable(folders=(self.album,))
+        scanner.scan_library(self.root)
+        self.assertEqual(self._unreadable_folder_rows(), [])
+
+    def test_an_unreadable_folder_leaves_the_list_once_it_is_gone(self):
+        self._scan_with_unreadable(folders=(self.album,))
+        shutil.rmtree(self.album)
+        scanner.scan_library(self.root, confirm_mass_removal=True)
+        self.assertEqual(self._unreadable_folder_rows(), [])
+
+    def test_an_unreadable_folder_stays_listed_while_a_folder_above_cant_be_opened(self):
+        # Not looked at, so not known to open: it stays as it was.
+        self._scan_with_unreadable(folders=(self.album,))
+        self._scan_with_unreadable(folders=(self.album.parent,))
+        self.assertEqual(self._unreadable_folder_rows(), [
+            ("Glass Meridian", "Permission denied", 1),
+            ("Glass Meridian/Latitude", "Permission denied", 1)])
+
+    def test_a_refused_scan_still_names_the_folder_it_couldnt_open(self):
+        # Half the library is unreadable, the rest is gone: the scan refuses
+        # to remove anything, but the folder it couldn't open is listed.
+        other = self.root / "Other Artist" / "Gone"
+        other.mkdir(parents=True)
+        for n in range(4):
+            _make_tagged_mp3(other / f"{n}.mp3", artist="Other Artist", album="Gone", title=f"G{n}")
+        scanner.scan_library(self.root)
+        shutil.rmtree(other)
+        with self.assertRaises(scanner.MassRemovalRefused):
+            self._scan_with_unreadable(folders=(self.album,))
+        self.assertEqual(self._unreadable_folder_rows(),
+                         [("Glass Meridian/Latitude", "Permission denied", 1)])
+
+    def test_the_walk_hands_over_the_folders_error_with_its_reason(self):
+        # The real walk, not the fake above: os.walk reports a folder it
+        # can't list through onerror, and the scan needs its reason too.
+        def walk(root, onerror=None):
+            onerror(PermissionError(13, "Permission denied", str(Path(root) / "Locked")))
+            yield str(root), [], ["a.mp3"]
+
+        unreadable: list[OSError] = []
+        with mock.patch.object(scanner.os, "walk", walk):
+            found = list(scanner._iter_audio_files(self.root, unreadable))
+        self.assertEqual(found, [self.root / "a.mp3"])
+        self.assertEqual([(e.filename, e.strerror) for e in unreadable],
+                         [(str(self.root / "Locked"), "Permission denied")])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any folder")
+    def test_a_folder_without_permission_is_listed(self):
+        self.album.chmod(0)
+        self.addCleanup(self.album.chmod, 0o755)
+        scanner.scan_library(self.root)
+        self.assertEqual(self._unreadable_folder_rows(),
+                         [("Glass Meridian/Latitude", "Permission denied", 1)])
 
     def test_files_read_from_folder_names_are_counted(self):
         (self.album / "04 No Tags.mp3").write_bytes(b"not really an mp3")

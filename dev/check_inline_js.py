@@ -42,6 +42,7 @@ ESLINT_CONFIG = Path("dev/eslint.inline-js.config.js")
 SCRIPT_RE = re.compile(r"<script>(.*?)</script>", re.S)
 JINJA_EXPR = re.compile(r"\{\{.*?\}\}", re.S)
 JINJA_STMT = re.compile(r"\{%.*?%\}", re.S)
+INCLUDE_RE = re.compile(r'\{%\s*include\s+"([^"]+)"\s*%\}')
 
 
 def stub_jinja(js: str) -> str:
@@ -50,6 +51,12 @@ def stub_jinja(js: str) -> str:
     js = JINJA_EXPR.sub("null", js)
     js = JINJA_STMT.sub("", js)
     return js
+
+
+def page(text: str) -> str:
+    """The template with its includes in place, as a browser gets it: a page's
+    scripts call the functions its partials define."""
+    return INCLUDE_RE.sub(lambda m: page((TEMPLATES / m.group(1)).read_text(encoding="utf-8")), text)
 
 
 def check_syntax(js: str, label: str) -> bool:
@@ -94,14 +101,18 @@ def main() -> int:
     checked = 0
     template_scripts: dict[str, str] = {}
     for tpl in sorted(TEMPLATES.glob("*.html")):
-        blocks = [stub_jinja(b) for b in SCRIPT_RE.findall(tpl.read_text(encoding="utf-8"))]
+        text = tpl.read_text(encoding="utf-8")
+        blocks = [stub_jinja(b) for b in SCRIPT_RE.findall(text)]
         blocks = [b for b in blocks if b.strip()]
         for i, block in enumerate(blocks):
             checked += 1
             if not check_syntax(block, f"{tpl.name} <script> #{i}"):
                 ok = False
-        if blocks:
-            template_scripts[tpl.stem] = "\n".join(blocks)
+        # A partial's script is linted in the pages that include it.
+        if not tpl.name.startswith("_"):
+            blocks = [b for b in map(stub_jinja, SCRIPT_RE.findall(page(text))) if b.strip()]
+            if blocks:
+                template_scripts[tpl.stem] = "\n".join(blocks)
     print(f"checked {checked} inline script block(s)")
     if not run_eslint(template_scripts):
         ok = False

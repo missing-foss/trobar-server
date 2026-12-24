@@ -29,6 +29,20 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       {% if bootstrap %}
       <p class="text-xs text-gray-400 mb-3">{{ _("First launch — this account will have admin access.") }}</p>
       {% endif %}
+      {# Shown by the script below, and only when this browser drops the login
+         cookie: http://127.0.0.1 keeps it in some browsers, and a proxy that
+         doesn't send X-Forwarded-Proto makes an https page look like http here. #}
+      <div id="needs-https" role="alert" hidden data-secure-cookie="{{ 1 if config.SESSION_COOKIE_SECURE else 0 }}"
+        class="rounded-md border border-amber-600 bg-yellow-100 text-yellow-700 text-xs px-3 py-2 mb-3">
+        <div class="flex items-start gap-2">
+          <span aria-hidden="true">⚠️</span>
+          <div class="min-w-0 break-words">
+            {{ _("Logging in needs https, and this page is open over http: your browser won't keep you logged in, and you'll land back here. Open Trobar at its https address. If this server is reached only over http, on your home network, set %(setting)s and restart it.", setting='<code class="font-mono">SESSION_COOKIE_SECURE=0</code>'|safe) }}
+            <a class="underline block mt-1" target="_blank" rel="noopener"
+              href="https://missing-foss.org/trobar-server/getting-started/installation/#without-https">{{ _("How to do it") }}</a>
+          </div>
+        </div>
+      </div>
       {% if error %}
       <p class="text-sm text-red-500 mb-3">{{ error }}</p>
       {% endif %}
@@ -66,5 +80,18 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       <a href="{{ url_for('set_language', lang='fr') }}" class="hover:underline">Français</a>
     </div>
   </main>
+  <script>
+    // Would this browser keep the login cookie? Tries one marked the same way,
+    // then removes it. Only over http: over https a dropped cookie means the
+    // browser refuses them all, which is another matter.
+    (function () {
+      var notice = document.getElementById("needs-https");
+      if (notice.dataset.secureCookie !== "1" || location.protocol !== "http:") return;
+      var probe = "trobar_secure_probe=1";
+      document.cookie = probe + "; Secure; SameSite=Lax; path=/";
+      notice.hidden = document.cookie.split("; ").indexOf(probe) !== -1;
+      document.cookie = probe + "; Secure; SameSite=Lax; path=/; max-age=0";
+    })();
+  </script>
 </body>
 </html>

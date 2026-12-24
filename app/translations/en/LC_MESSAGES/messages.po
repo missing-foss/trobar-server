@@ -871,9 +871,9 @@ msgid "Your Last.fm key was refused, so this server's key is used."
 msgstr ""
 
 msgid ""
-"Since December 1st, 2026, Last.fm only answers a key whose owner has a "
-"Last.fm Pro account. That holds for both keys here, and for each person's"
-" own."
+"Since December 1st, 2026, reading from Last.fm needs a key whose owner has"
+" a Last.fm Pro account: this one, or each person's own. The API account "
+"for sending plays, below, needs Pro only to create its key."
 msgstr ""
 
 msgid "No similar artists:"
@@ -1163,7 +1163,7 @@ msgid "set on the device's card"
 msgstr ""
 
 #, python-brace-format
-msgid "{gb} GB free on the card"
+msgid "{gb} GB free on the device"
 msgstr ""
 
 #, python-brace-format
@@ -1948,6 +1948,252 @@ msgid ""
 "files."
 msgstr ""
 
+#: js_i18n.py:260
+#, python-brace-format
+msgid "Trobar's connection to {from}"
+msgstr "Trobar's connection to {from}"
+
+#: js_i18n.py:261
+#, python-brace-format
+msgid "Nothing uses it once {to} is the library source."
+msgstr "Nothing uses it once {to} is the library source."
+
+#: js_i18n.py:262
+#, python-brace-format
+msgid ""
+"Your playlist mirror to {from} has its own connection. It goes on whichever "
+"you choose."
+msgstr ""
+"Your playlist mirror to {from} has its own connection. It goes on whichever "
+"you choose."
+
+#: js_i18n.py:264
+#, python-brace-format
+msgid ""
+"{n} member connected their own Plex account on their Profile: {names}. "
+"Trobar needs both to read their playlists if you come back to Plex."
+msgstr ""
+"{n} member connected their own Plex account on their Profile: {names}. "
+"Trobar needs both to read their playlists if you come back to Plex."
+
+#: js_i18n.py:265
+#, python-brace-format
+msgid ""
+"{n} members connected their own Plex account on their Profile: {names}. "
+"Trobar needs both to read their playlists if you come back to Plex."
+msgstr ""
+"{n} members connected their own Plex account on their Profile: {names}. "
+"Trobar needs both to read their playlists if you come back to Plex."
+
+#: js_i18n.py:267
+msgid ""
+"Trobar syncs Music Assistant's playlists whatever the library source is."
+msgstr ""
+"Trobar syncs Music Assistant's playlists whatever the library source is."
+
+#: js_i18n.py:268
+msgid "Your playlist mirror to Music Assistant uses this connection too."
+msgstr "Your playlist mirror to Music Assistant uses this connection too."
+
+#: js_i18n.py:269
+msgid "Remove it"
+msgstr "Remove it"
+
+#: js_i18n.py:270
+msgctxt "connection"
+msgid "Keep it"
+msgstr "Keep it"
+
+#: js_i18n.py:271
+#, python-brace-format
+msgid "If you come back to {from}, there is nothing to connect again."
+msgstr "If you come back to {from}, there is nothing to connect again."
+
+#: js_i18n.py:273
+#, python-brace-format
+msgid ""
+"If you come back to Plex, neither you nor {names} has to connect again."
+msgstr ""
+"If you come back to Plex, neither you nor {names} has to connect again."
+
+#: js_i18n.py:274
+#, python-brace-format
+msgid ""
+"If you come back to Plex, neither you nor {names} have to connect again."
+msgstr ""
+"If you come back to Plex, neither you nor {names} have to connect again."
+
+#: js_i18n.py:276
+msgid "Its playlists stay in Trobar and go on syncing."
+msgstr "Its playlists stay in Trobar and go on syncing."
+
+#: js_i18n.py:277
+msgid ""
+"Trobar forgets its key. Trobar stays listed in your Plex account until you "
+"remove it there, under Authorized Devices."
+msgstr ""
+"Trobar forgets its key. Trobar stays listed in your Plex account until you "
+"remove it there, under Authorized Devices."
+
+#: js_i18n.py:278
+msgid ""
+"Trobar forgets this key. Leave Trobar under Authorized Devices in your Plex "
+"account: the mirror needs it."
+msgstr ""
+"Trobar forgets this key. Leave Trobar under Authorized Devices in your Plex "
+"account: the mirror needs it."
+
+#: js_i18n.py:280
+#, python-brace-format
+msgid ""
+"Trobar forgets its key, and this member's: {names}. Trobar stays listed in "
+"each Plex account until its owner removes it there, under Authorized "
+"Devices."
+msgstr ""
+"Trobar forgets its key, and this member's: {names}. Trobar stays listed in "
+"each Plex account until its owner removes it there, under Authorized "
+"Devices."
+
+#: js_i18n.py:281
+#, python-brace-format
+msgid ""
+"Trobar forgets its key, and these members': {names}. Trobar stays listed in "
+"each Plex account until its owner removes it there, under Authorized "
+"Devices."
+msgstr ""
+"Trobar forgets its key, and these members': {names}. Trobar stays listed in "
+"each Plex account until its owner removes it there, under Authorized "
+"Devices."
+
+#: js_i18n.py:283
+msgid "Leave it in your own account: the mirror needs it."
+msgstr "Leave it in your own account: the mirror needs it."
+
+#: js_i18n.py:284
+msgid ""
+"Trobar forgets the token you pasted. The token itself goes on working in "
+"Plex."
+msgstr ""
+"Trobar forgets the token you pasted. The token itself goes on working in "
+"Plex."
+
+#: js_i18n.py:286
+#, python-brace-format
+msgid ""
+"Trobar forgets the token you pasted, and this member's key: {names}. Trobar "
+"stays listed in their Plex account until they remove it there, under "
+"Authorized Devices."
+msgstr ""
+"Trobar forgets the token you pasted, and this member's key: {names}. Trobar "
+"stays listed in their Plex account until they remove it there, under "
+"Authorized Devices."
+
+#: js_i18n.py:287
+#, python-brace-format
+msgid ""
+"Trobar forgets the token you pasted, and these members' keys: {names}. "
+"Trobar stays listed in their Plex accounts until they remove it there, "
+"under Authorized Devices."
+msgstr ""
+"Trobar forgets the token you pasted, and these members' keys: {names}. "
+"Trobar stays listed in their Plex accounts until they remove it there, "
+"under Authorized Devices."
+
+#: js_i18n.py:289
+msgid ""
+"Trobar signs out of Jellyfin, which takes it off Jellyfin's Devices too."
+msgstr ""
+"Trobar signs out of Jellyfin, which takes it off Jellyfin's Devices too."
+
+#: js_i18n.py:290
+msgid ""
+"Trobar forgets the API key. The key goes on working until you delete it in "
+"Jellyfin, under Dashboard › API Keys."
+msgstr ""
+"Trobar forgets the API key. The key goes on working until you delete it in "
+"Jellyfin, under Dashboard › API Keys."
+
+#: js_i18n.py:291
+msgid ""
+"Trobar forgets the API key. The key goes on working until you delete it in "
+"Emby, under Settings › API Keys."
+msgstr ""
+"Trobar forgets the API key. The key goes on working until you delete it in "
+"Emby, under Settings › API Keys."
+
+#: js_i18n.py:292
+msgid "If the mirror uses the same key, leave it there."
+msgstr "If the mirror uses the same key, leave it there."
+
+#: js_i18n.py:293
+msgid "Trobar forgets the address, the username and the password."
+msgstr "Trobar forgets the address, the username and the password."
+
+#: js_i18n.py:294
+msgid ""
+"Trobar forgets the address and the token. Its playlists stay in Trobar but "
+"are no longer updated. The token goes on working until you delete it in "
+"your Music Assistant profile."
+msgstr ""
+"Trobar forgets the address and the token. Its playlists stay in Trobar but "
+"are no longer updated. The token goes on working until you delete it in "
+"your Music Assistant profile."
+
+#: js_i18n.py:295
+msgid "Mirroring to it stops."
+msgstr "Mirroring to it stops."
+
+#: js_i18n.py:296
+msgid ""
+"Trobar forgets the Core's address and its pairing. Trobar stays listed in "
+"Roon until you remove it there, under Settings › Extensions."
+msgstr ""
+"Trobar forgets the Core's address and its pairing. Trobar stays listed in "
+"Roon until you remove it there, under Settings › Extensions."
+
+#: js_i18n.py:297
+#, python-brace-format
+msgid "Trobar forgot its connection to {from}."
+msgstr "Trobar forgot its connection to {from}."
+
+#: js_i18n.py:298
+msgid ""
+"Trobar forgot its key to Plex. To remove it from your Plex account too, use "
+"Authorized Devices in your Plex account settings."
+msgstr ""
+"Trobar forgot its key to Plex. To remove it from your Plex account too, use "
+"Authorized Devices in your Plex account settings."
+
+#: js_i18n.py:300
+#, python-brace-format
+msgid ""
+"It also forgot this member's Plex key: {names}. They can remove Trobar from "
+"their Plex account the same way, under Authorized Devices."
+msgstr ""
+"It also forgot this member's Plex key: {names}. They can remove Trobar from "
+"their Plex account the same way, under Authorized Devices."
+
+#: js_i18n.py:301
+#, python-brace-format
+msgid ""
+"It also forgot these members' Plex keys: {names}. They can remove Trobar "
+"from their Plex accounts the same way, under Authorized Devices."
+msgstr ""
+"It also forgot these members' Plex keys: {names}. They can remove Trobar "
+"from their Plex accounts the same way, under Authorized Devices."
+
+#: js_i18n.py:303
+msgid "Trobar signed out of Jellyfin."
+msgstr "Trobar signed out of Jellyfin."
+
+#: js_i18n.py:304
+msgid ""
+"Trobar forgot its key to Jellyfin, but couldn't sign out there. Remove "
+"Trobar in Jellyfin, under Dashboard › Devices."
+msgstr ""
+"Trobar forgot its key to Jellyfin, but couldn't sign out there. Remove "
+"Trobar in Jellyfin, under Dashboard › Devices."
+
 #: main.py:1471
 msgid ""
 "Approve Trobar in Roon (Settings, Extensions) so it can read your "
@@ -2093,12 +2339,8 @@ msgstr ""
 msgid "{n} of {total} set up"
 msgstr ""
 
-#: main.py:1498
-msgid "AcoustID matching on"
-msgstr ""
-
-#: main.py:1499
-msgid "AcoustID matching off"
+#: admin.py:1122
+msgid "AcoustID did not give a link. Try again in a moment."
 msgstr ""
 
 #: main.py:1501
@@ -4364,6 +4606,14 @@ msgstr ""
 msgid "Couldn't read the file"
 msgstr ""
 
+#: js_i18n.py:1462
+msgid "Couldn't read the folder"
+msgstr ""
+
+#: js_i18n.py:1465
+msgid "The music folder"
+msgstr ""
+
 #: js_i18n.py:1451
 msgid "Damaged partway: fingerprinted from the part that reads"
 msgstr ""
@@ -5980,10 +6230,6 @@ msgstr ""
 msgid "Playlist track matching"
 msgstr ""
 
-#: templates/index.html:3250
-msgid "AcoustID application key"
-msgstr "AcoustID application key"
-
 #: templates/index.html:3263
 msgid "AcoustID user key"
 msgstr "AcoustID user key"
@@ -5992,51 +6238,12 @@ msgstr "AcoustID user key"
 msgid "From your acoustid.org account"
 msgstr "From your acoustid.org account"
 
-#: templates/index.html:3266
-msgid ""
-"From 1 January 2027 AcoustID answers a lookup only when it also carries a"
-" user key. Sign in at acoustid.org and copy the key shown on your API key"
-" page. It is sent with every lookup, next to the application key, and is "
-"used for nothing else."
-msgstr ""
-"From 1 January 2027 AcoustID answers a lookup only when it also carries a"
-" user key. Sign in at acoustid.org and copy the key shown on your API key"
-" page. It is sent with every lookup, next to the application key, and is "
-"used for nothing else."
-
-#: templates/index.html:3270
-msgid ""
-"An application key is set but no user key. Lookups still work until 31 "
-"December 2026; from 1 January AcoustID refuses them, and tracks wait "
-"unchecked until a user key is added here."
-msgstr ""
-"An application key is set but no user key. Lookups still work until 31 "
-"December 2026; from 1 January AcoustID refuses them, and tracks wait "
-"unchecked until a user key is added here."
-
-#: main.py:982
-msgid "AcoustID needs a user key"
-msgstr "AcoustID needs a user key"
-
-#: templates/index.html:2705
-msgid "Optional — free key from acoustid.org"
-msgstr ""
-
 #: templates/index.html:2713
 msgid ""
 "Audio fingerprinting runs locally after a library scan and needs no key. "
 "It is what lets a device's files be re-identified after a server rebuild "
 "or a re-tag, so it only runs once you have enrolled a device. Nothing "
 "leaves your server."
-msgstr ""
-
-#: templates/index.html:2714
-msgid ""
-"An AcoustID key is optional and adds one thing: each fingerprint is also "
-"sent to acoustid.org, and musicbrainz.org is queried, to recover an ISRC "
-"for poorly-tagged tracks. Only this part talks to the internet. If you "
-"add a key for an existing library, a Full rescan (Library tab) lets "
-"already-ISRC-tagged tracks skip it."
 msgstr ""
 
 #: templates/index.html:2718
@@ -6136,7 +6343,7 @@ msgstr ""
 msgid "Listening history"
 msgstr ""
 
-#: templates/index.html:2974 templates/setup.html:252
+#: templates/index.html:2974
 msgid "Default Last.fm API key"
 msgstr ""
 
@@ -6582,6 +6789,15 @@ msgstr ""
 msgid "First launch — this account will have admin access."
 msgstr ""
 
+#: templates/login.html:40
+#, python-format
+msgid "Logging in needs https, and this page is open over http: your browser won't keep you logged in, and you'll land back here. Open Trobar at its https address. If this server is reached only over http, on your home network, set %(setting)s and restart it."
+msgstr ""
+
+#: templates/login.html:42
+msgid "How to do it"
+msgstr ""
+
 #: templates/login.html:38
 msgid "Sign in with SSO"
 msgstr ""
@@ -6667,14 +6883,69 @@ msgstr ""
 msgid "Listening history (optional)"
 msgstr ""
 
-#: templates/setup.html:250
+#: templates/setup.html:199
+msgid "Type Plex's address, then connect."
+msgstr "Type Plex's address, then connect."
+
+#: templates/setup.html:145
+msgid "Type Jellyfin's address, then connect."
+msgstr "Type Jellyfin's address, then connect."
+
+#: templates/setup.html:162
+#, python-format
+msgid "This connection stays as it is. To change it, use %(link)s."
+msgstr "This connection stays as it is. To change it, use %(link)s."
+
+#: templates/setup.html:163
+#, python-format
+msgid "To connect without pasting anything, use %(link)s."
+msgstr "To connect without pasting anything, use %(link)s."
+
+#: templates/setup.html:291
 msgid ""
-"Powers the Suggestions tab's top-played/recently-played sections, via "
-"Last.fm or ListenBrainz. Each user connects their own account in their "
-"profile; ListenBrainz needs no key at all. The only app-wide setting is "
-"an optional default Last.fm API key below — leave blank to skip, "
-"everything can be set later."
+"Suggestions, history playlists and auto-fit work from what each member has "
+"listened to. Trobar reads it from any of these. Each member adds their own "
+"in Profile › Scrobbler accounts, so there is nothing to connect here."
 msgstr ""
+"Suggestions, history playlists and auto-fit work from what each member has "
+"listened to. Trobar reads it from any of these. Each member adds their own "
+"in Profile › Scrobbler accounts, so there is nothing to connect here."
+
+#: templates/setup.html:294
+msgid "Needs a username. No key."
+msgstr "Needs a username. No key."
+
+#: templates/setup.html:295
+msgid ""
+"Needs a username, and an API key whose owner has Last.fm Pro: the member's "
+"own, or the one below."
+msgstr ""
+"Needs a username, and an API key whose owner has Last.fm Pro: the member's "
+"own, or the one below."
+
+#: templates/setup.html:296
+msgid "Self-hosted. Needs its address. No key to read it."
+msgstr "Self-hosted. Needs its address. No key to read it."
+
+#: templates/setup.html:297
+msgid ""
+"Self-hosted. Needs its address, and an API key if its login gate is on."
+msgstr ""
+"Self-hosted. Needs its address, and an API key if its login gate is on."
+
+#: templates/setup.html:306
+msgid "Default Last.fm API key (optional)"
+msgstr "Default Last.fm API key (optional)"
+
+#: auth.py:166
+#, python-brace-format
+msgid "✓ {provider} answers"
+msgstr "✓ {provider} answers"
+
+#: auth.py:167
+#, python-brace-format
+msgid "{provider} doesn't answer. Check that it is running, then test again."
+msgstr "{provider} doesn't answer. Check that it is running, then test again."
 
 
 #: main.py:7610
@@ -7733,6 +8004,29 @@ msgstr ""
 msgid "AcoustID refuses the key"
 msgstr ""
 
+#: js_i18n.py:639
+msgid "AcoustID refuses the application key"
+msgstr ""
+
+#: js_i18n.py:640
+msgid "AcoustID refuses the user key"
+msgstr ""
+
+#: js_i18n.py:641
+msgid "AcoustID asks for a user key"
+msgstr ""
+
+#: templates/index.html:3612
+msgid ""
+"AcoustID refuses this application key, so tracks stay unchecked. Replace "
+"it here."
+msgstr ""
+
+#: templates/index.html:3631
+msgid ""
+"AcoustID refuses this user key, so tracks stay unchecked. Replace it here."
+msgstr ""
+
 msgid "Tracks stay unchecked until the key is fixed."
 msgstr ""
 
@@ -7744,18 +8038,6 @@ msgstr ""
 
 #, python-brace-format
 msgid "{job}: no progress for {n} minutes"
-msgstr ""
-
-#, python-brace-format
-msgid "Saving was held up for {n} second"
-msgstr ""
-
-#, python-brace-format
-msgid "Saving was held up for {n} seconds"
-msgstr ""
-
-#, python-brace-format
-msgid "{holder} kept the database to itself: anything else saving then waited behind it."
 msgstr ""
 
 #: js_i18n.py:681
@@ -7773,6 +8055,77 @@ msgid ""
 "Spotify's terms allow copying only the playlists you made to another "
 "service. Mirrors of playlists you follow were switched off and their "
 "copies deleted."
+msgstr ""
+
+#, python-brace-format
+msgid "{n} of your playlists is visible to the other accounts"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} of your playlists are visible to the other accounts"
+msgstr ""
+
+msgid ""
+"Older versions of Trobar shared playlists by default. Check which ones "
+"you want to share."
+msgstr ""
+
+#, python-brace-format
+msgid "{n} of your playlists is shared"
+msgstr ""
+
+#, python-brace-format
+msgid "{n} of your playlists are shared"
+msgstr ""
+
+#, python-brace-format
+msgid "On a device of {names}"
+msgstr ""
+
+#, python-brace-format
+msgid "On devices of {names}"
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"{n} of them is on a device of {names}. If you make it private, it is "
+"removed from it at its next sync."
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"{n} of them are on a device of {names}. If you make them private, they "
+"are removed from it at its next sync."
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"{n} of them is on devices of {names}. If you make it private, it is "
+"removed from them at their next sync."
+msgstr ""
+
+#, python-brace-format
+msgid ""
+"{n} of them are on devices of {names}. If you make them private, they are"
+" removed from them at their next sync."
+msgstr ""
+
+msgid "Review…"
+msgstr ""
+
+msgid "Your shared playlists"
+msgstr ""
+
+msgid ""
+"Every account on this server can see these playlists and put them on its "
+"devices. Older versions of Trobar shared playlists by default, so some "
+"may be shared without you having chosen it."
+msgstr ""
+
+msgid "Keep them shared"
+msgstr ""
+
+msgid "Make all private"
 msgstr ""
 
 msgid "No way back in if sign-in fails"
@@ -8218,4 +8571,333 @@ msgstr ""
 
 #: templates/index.html:3173
 msgid "Couldn't load this device's storage. Trying again shortly."
+msgstr ""
+
+#: app_api.py
+msgid ""
+"Keys are only handed out once TROBAR_TRUSTED_PROXY names this server's "
+"reverse proxy. With it at \"*\", an encrypted connection can't be told from a "
+"forged one."
+msgstr ""
+
+#: app_api.py
+msgid "Keys are only handed out over an encrypted connection (https)."
+msgstr ""
+
+#: app_api.py
+msgid "Your profile doesn't let your phones send plays themselves."
+msgstr ""
+
+#: templates/index.html
+msgid "Trobar keeps none of your plays now, so only your phones send them, straight to ListenBrainz and Maloja. Last.fm gets nothing until you keep plays again."
+msgstr ""
+
+#: templates/index.html
+msgid "Let my phones send plays themselves"
+msgstr ""
+
+#: templates/index.html
+msgid "Your phones then send their plays straight to ListenBrainz and Maloja, also when they can't reach this server. For that, each phone gets a copy of your own keys for those two, over an encrypted connection only. Last.fm always goes through this server. Turning this off deletes the copies from each phone the next time it connects."
+msgstr ""
+
+#: templates/index.html
+msgid "Phones holding a copy"
+msgstr ""
+
+#: js_i18n.py
+msgid "Phones send it themselves; plays from other devices go through this server"
+msgstr ""
+
+#: js_i18n.py
+msgid "Only from your phones while plays aren't kept"
+msgstr ""
+
+#: js_i18n.py
+msgid "Only through this server: nothing goes while plays aren't kept"
+msgstr ""
+
+#: js_i18n.py
+msgid "Through this server: phones send only to an https address"
+msgstr ""
+
+#: js_i18n.py
+msgid "{name} · {services} · copied {when}"
+msgstr ""
+
+#: app/admin.py
+msgid "Add this server's Last.fm API key and shared secret first."
+msgstr ""
+
+#: templates/index.html
+msgid "Phones may send to Last.fm with this server's Last.fm app"
+msgstr ""
+
+#: templates/index.html
+msgid "Off by default. When on, a member who lets their phones send plays themselves also gets this API key and its shared secret on each of those phones, with their own Last.fm session, over an encrypted connection only, so their plays reach Last.fm without this server. Each hand-out is logged. Anyone who can read such a phone's storage could use the secret. Turning this off deletes the copies the next time each phone connects."
+msgstr ""
+
+#: templates/index.html
+msgid "Trobar keeps none of your plays now, so only your phones send them, straight to ListenBrainz, Maloja and Last.fm."
+msgstr ""
+
+#: templates/index.html
+msgid "Your phones then send their plays straight to ListenBrainz, Maloja and Last.fm, also when they can't reach this server. For that, each phone gets a copy of your own keys for those three, and of this server's Last.fm app key and secret (your administrator allows it), over an encrypted connection only. Turning this off deletes the copies from each phone the next time it connects."
+msgstr ""
+
+msgid "Lidarr isn't set up any more"
+msgstr ""
+
+msgid "Lidarr didn't answer, or answered with an error"
+msgstr ""
+
+msgid "Lidarr didn't accept it"
+msgstr ""
+
+msgid "Lidarr's answer was incomplete"
+msgstr ""
+
+msgid "Lidarr didn't accept the change"
+msgstr ""
+
+msgid "Made on a device"
+msgstr ""
+
+msgid "unknown artist"
+msgstr ""
+
+#, python-brace-format
+msgid "It's already on {name}, where it was made. No other device gets it yet."
+msgstr ""
+
+#, python-brace-format
+msgid "None since {since}."
+msgstr ""
+
+#, python-brace-format
+msgid "{kind}: {n} since {since}, the longest {longest} s"
+msgstr ""
+
+#, python-brace-format
+msgid "{kind}: the run of {when} couldn't be saved, after several tries. The next one starts again."
+msgstr ""
+
+msgid "Library scan"
+msgstr ""
+
+msgid "Playlist sync"
+msgstr ""
+
+msgid "Fingerprinting the library"
+msgstr ""
+
+msgid "Fingerprints to recognise device files"
+msgstr ""
+
+msgid "Fingerprints of a device's tracks"
+msgstr ""
+
+msgid "Recognising a device's files"
+msgstr ""
+
+msgid "Album lookup on MusicBrainz"
+msgstr ""
+
+msgid "Requests to Lidarr"
+msgstr ""
+
+msgid "Reading MusicBrainz track ids"
+msgstr ""
+
+msgid "Reading MusicBrainz artist ids"
+msgstr ""
+
+msgid "Reading disc counts"
+msgstr ""
+
+msgid "Sending plays to listening services"
+msgstr ""
+
+msgid "Deleting Spotify data after a disconnection"
+msgstr ""
+
+msgid "Changes made in Trobar or its apps"
+msgstr ""
+
+msgid "Other"
+msgstr ""
+
+msgid "Slow saves"
+msgstr ""
+
+msgid "Saves that kept the database busy for 10 seconds or more."
+msgstr ""
+
+msgid "Not saved. Try again."
+msgstr ""
+
+msgid "The server is busy. Try again in a moment."
+msgstr ""
+
+#, python-brace-format
+msgid "On device, not in library: {file}"
+msgstr ""
+
+#, python-brace-format
+msgid "{size} still to send"
+msgstr ""
+
+#: app/playlists.py
+msgid "Where this playlist comes from already says whose it is."
+msgstr ""
+
+#: app/playlists.py
+msgid "Say who the playlist belongs to: a member, or null for everyone."
+msgstr ""
+
+#: js_i18n.py
+msgid "Visible to every account. Click to give it to someone."
+msgstr ""
+
+#: js_i18n.py
+msgid "Set the owner…"
+msgstr ""
+
+#: js_i18n.py
+msgid "Who does “{title}” belong to?"
+msgstr ""
+
+#: js_i18n.py
+msgid "It comes from the household's {source} connection, which doesn't say whose it is."
+msgstr ""
+
+#: js_i18n.py
+msgid "It comes from the household's {source} connection. Its owner there, {owner}, isn't linked to an account here."
+msgstr ""
+
+#: js_i18n.py
+msgid "It comes from a playlist file in your music folder, which doesn't say whose it is."
+msgstr ""
+
+#: js_i18n.py
+msgid "Every account sees it."
+msgstr ""
+
+#: js_i18n.py
+msgid "Private to them until they share it. Admins still see it."
+msgstr ""
+
+#: js_i18n.py
+msgid "{n} device of {names} has it. It is removed from it at its next sync."
+msgstr ""
+
+#: js_i18n.py
+msgid "{n} devices of {names} have it. It is removed from them at their next sync."
+msgstr ""
+
+msgid "AcoustID asks you to connect"
+msgstr ""
+
+msgid "AcoustID connection ended"
+msgstr ""
+
+msgid "AcoustID ended the connection: it was disconnected at acoustid.org, or the key went unused for a year."
+msgstr ""
+
+msgid "AcoustID refuses lookups without a user key, so tracks stay unchecked. Connect AcoustID, or paste a user key below."
+msgstr ""
+
+msgid "AcoustID refuses the connected key, so tracks stay unchecked. Disconnect, then connect again."
+msgstr ""
+
+msgid "AcoustID: connected"
+msgstr ""
+
+msgid "AcoustID: no user key"
+msgstr ""
+
+msgid "AcoustID: not connected"
+msgstr ""
+
+msgid "AcoustID: on, with a pasted key"
+msgstr ""
+
+msgid "AcoustID: waiting for approval"
+msgstr ""
+
+msgid "Approve Trobar in the acoustid.org tab that opened. On another device, go to acoustid.org/link and type this code:"
+msgstr ""
+
+msgid "Connect AcoustID…"
+msgstr ""
+
+msgid "Connected on {date}, with Trobar's application key"
+msgstr ""
+
+msgid "Connected on {date}, with your own application key"
+msgstr ""
+
+msgid "Connecting AcoustID adds one thing: each fingerprint is also sent to acoustid.org, and musicbrainz.org is queried, to recover an ISRC for poorly-tagged tracks. Only this part talks to the internet, and it stays off until you connect."
+msgstr ""
+
+msgid "Disconnect forgets the key here. To remove Trobar from your account too, use Connected applications at acoustid.org."
+msgstr ""
+
+msgid "Each fingerprint is sent to acoustid.org, and musicbrainz.org is queried, to recover an ISRC for poorly-tagged tracks. Only this part talks to the internet."
+msgstr ""
+
+msgid "It was disconnected at acoustid.org, or the key went unused for a year. Connect again to keep AcoustID lookups going."
+msgstr ""
+
+msgid "Leave empty to use Trobar's"
+msgstr ""
+
+msgid "Lookups on, with the user key pasted below"
+msgstr ""
+
+msgid "Lookups on, with your own application key and no user key"
+msgstr ""
+
+msgid "Lookups still work until 31 December 2026; from 1 January AcoustID refuses them without a user key. Connect AcoustID, or paste a user key below."
+msgstr ""
+
+msgid "Not connected: lookups are off"
+msgstr ""
+
+msgid "Open acoustid.org again"
+msgstr ""
+
+msgid "Opens acoustid.org, where you sign in and approve Trobar. Your browser comes back here."
+msgstr ""
+
+msgid "Paste a key instead, or use your own application key"
+msgstr ""
+
+msgid "Since 1 January AcoustID answers only lookups that carry a connected account's key. Tracks stay unchecked until you connect."
+msgstr ""
+
+msgid "The code expires at {time} (in {n} minute). This page updates by itself once you approve."
+msgstr ""
+
+msgid "The code expires at {time} (in {n} minutes). This page updates by itself once you approve."
+msgstr ""
+
+msgid "The key shown on your API key page at acoustid.org. A pasted key works with any application, so it survives a change of application key below. Saving one replaces a connected key."
+msgstr ""
+
+msgid "Tracks stay unchecked until you connect again."
+msgstr ""
+
+msgid "Trobar ships its own application key, registered at acoustid.org for this open-source project. Use your own instead if you run Trobar commercially (AcoustID asks for a plan at acoustid.biz) or want your own limits. A connected account works only with the application key it was connected under: changing this key ends the connection, and you connect again."
+msgstr ""
+
+msgid "Until you approve, Trobar sends no lookup with this key."
+msgstr ""
+
+msgid "Waiting for your approval at acoustid.org"
+msgstr ""
+
+msgid "You declined at acoustid.org, so Trobar did not connect. Connect again whenever you want lookups."
+msgstr ""
+
+msgid "Your own application key (optional)"
 msgstr ""

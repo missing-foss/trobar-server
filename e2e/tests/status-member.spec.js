@@ -58,7 +58,7 @@ test("a member sees their own syncs and accounts, each worded", async ({ page })
   await expect(rows.nth(5)).toContainText("asks for a sign-in: add your API key");
 
   await rows.nth(5).getByRole("button", { name: "Open in Profile" }).click();
-  await expect(page.locator("section[x-show=\"tab==='profile'\"]")).toBeVisible();
+  await expect(page.locator("section[x-show^=\"tab==='profile'\"]")).toBeVisible();
 });
 
 test("a member with no device and no account gets a line for each", async ({ page }) => {

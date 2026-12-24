@@ -39,6 +39,7 @@ from web_common import (
     _is_admin,
     _mirror_coverage,
     _mirror_overwritten,
+    _owner_from_body,
     _playlist_title,
     _own_subscriptions,
     _playlist_devices,
@@ -130,6 +131,98 @@ def api_provider_playlists():
     #28 privacy untouched."""
     with db.connection() as conn:
         return jsonify(_visible_playlists(conn, get_current_user_id(conn)))
+
+
+@bp.route("/api/provider/playlists/shared")
+def api_playlists_shared():
+    """The caller's own shared playlists, for their review: each with the
+    owners of the devices it would leave if it turned private, which are those
+    that have it by another member's selection (an admin's stays)."""
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        rows = conn.execute(
+            "SELECT id, title FROM playlists WHERE owner_user_id = ? AND shared = 1 "
+            "ORDER BY title COLLATE NOCASE, id", (user_id,)).fetchall()
+        members: dict[str, list[str]] = {}
+        for r in conn.execute(
+            "SELECT DISTINCT s.target, du.username FROM selections s "
+            "JOIN playlists p ON s.target = CAST(p.id AS TEXT) "
+            "JOIN users u ON u.id = s.created_by_user_id "
+            "JOIN selection_devices sd ON sd.selection_id = s.id "
+            "JOIN devices d ON d.id = sd.device_id "
+            "JOIN users du ON du.id = d.owner_user_id "
+            "WHERE s.type = 'playlist' AND p.owner_user_id = ? AND p.shared = 1 "
+            "AND s.created_by_user_id != p.owner_user_id AND u.is_admin = 0 "
+            "ORDER BY du.username COLLATE NOCASE", (user_id,)):
+            members.setdefault(r["target"], []).append(r["username"])
+        return jsonify([{"id": r["id"], "title": r["title"], "on_devices_of": members.get(str(r["id"]), [])}
+                        for r in rows])
+
+
+@bp.route("/api/provider/playlists/shared/private", methods=["POST"])
+def api_playlists_make_private():
+    """Body {"ids"}: turns these private at once, as each one's own toggle
+    does. The page sends the ones it listed, so a playlist shared meanwhile
+    isn't swept up. Only the caller's own shared ones count, an admin's
+    request included; any other id is passed over."""
+    body = request.get_json(silent=True)
+    ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(ids, list) or not all(type(i) is int for i in ids):
+        abort(400)
+    with db.connection() as conn:
+        user_id = get_current_user_id(conn)
+        own = {r["id"] for r in conn.execute(
+            "SELECT id FROM playlists WHERE owner_user_id = ? AND shared = 1", (user_id,))}
+        chosen = sorted(own.intersection(ids))
+        conn.executemany("UPDATE playlists SET shared = 0, shared_unreviewed = 0 WHERE id = ?",
+                         [(i,) for i in chosen])
+        conn.commit()
+        for playlist_id in chosen:
+            playlist_sync.revoke_non_owner_selections(conn, playlist_id, user_id)
+    return jsonify({"made_private": len(chosen)})
+
+
+@bp.route("/api/provider/playlists/<int:playlist_id>/owner", methods=["GET", "PUT"])
+def api_playlist_owner(playlist_id: int):
+    """Whose a playlist is, where its source names no member as its owner.
+    Admin only. GET has the members to choose from, the owner the source
+    names if any (someone without an account here), and the devices that have
+    it by a non-admin's selection: it leaves them if it goes to someone else.
+    PUT {"owner_user_id"} gives it to a member, private to them until they
+    share it, or back to everyone (null). Kept through later syncs."""
+    with db.connection() as conn:
+        require_admin(conn)
+        row = conn.execute(
+            "SELECT p.owner_user_id, p.source_owner, p.source_private, g.user_id AS given FROM playlists p "
+            "LEFT JOIN playlist_given_owners g ON g.playlist_id = p.id AND g.source_named = 0 WHERE p.id = ?", (playlist_id,)).fetchone()
+        if row is None:
+            abort(404, description=_("Playlist not found"))
+        if row["source_private"] or row["owner_user_id"] not in (None, row["given"]):
+            abort(409, description=_("Where this playlist comes from already says whose it is."))
+        if request.method == "GET":
+            return jsonify({
+                "owner_user_id": row["owner_user_id"], "source_owner": row["source_owner"],
+                "users": [dict(r) for r in conn.execute(
+                    "SELECT id, username FROM users ORDER BY username COLLATE NOCASE")],
+                "devices": [dict(r) for r in conn.execute(
+                    "SELECT s.created_by_user_id AS selected_by, d.id AS device_id, du.username "
+                    "FROM selections s JOIN users u ON u.id = s.created_by_user_id "
+                    "JOIN selection_devices sd ON sd.selection_id = s.id JOIN devices d ON d.id = sd.device_id "
+                    "JOIN users du ON du.id = d.owner_user_id "
+                    "WHERE s.type = 'playlist' AND s.target = :pl AND u.is_admin = 0 "
+                    # An admin's selection stays, and keeps it on the device.
+                    "AND NOT EXISTS (SELECT 1 FROM selections a JOIN selection_devices ad ON ad.selection_id = a.id "
+                    " JOIN users au ON au.id = a.created_by_user_id "
+                    " WHERE a.type = 'playlist' AND a.target = :pl AND ad.device_id = d.id AND au.is_admin = 1) "
+                    "ORDER BY du.username COLLATE NOCASE, d.id", {"pl": str(playlist_id)})]})
+        body = request.get_json(silent=True)
+        # Everyone is an explicit null, never a missing field: read as
+        # Everyone, that would show a member's private playlist to all.
+        if not isinstance(body, dict) or "owner_user_id" not in body:
+            abort(400, description=_("Say who the playlist belongs to: a member, or null for everyone."))
+        owner = _owner_from_body(conn, body)
+        playlist_sync.set_given_owner(conn, playlist_id, owner)
+        return jsonify({"status": "ok", "owner_user_id": owner})
 
 
 @bp.route("/api/provider/playlists/<int:playlist_id>", methods=["PATCH"])

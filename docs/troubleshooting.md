@@ -102,6 +102,13 @@ Such a file isn't added to the library until it reads, and a track it
 already was stays as it was. Each scan tries it again; it leaves the list
 once a scan reads it or no longer finds it.
 
+A folder the scan can't open (permission denied on the folder, say) hides
+every file inside it, so the list names the folder instead, as *Couldn't
+read the folder*, with the system's reason; *The music folder* means the
+scan couldn't open the music folder itself. The tracks already in such a
+folder stay in the library. The folder leaves the list once a scan opens
+it or no longer finds it.
+
 ## Building your own APK
 
 The Android app is signed with the maintainer's key on Releases. If you
@@ -116,7 +123,24 @@ build your own, set `TROBAR_KEYSTORE`, `TROBAR_KEYSTORE_PASSWORD`,
     path for an app that's already installed. Back the keystore up somewhere
     you won't lose it, and don't put it in CI.
 
-## "Database is locked" (HTTP 500)
+## The server answers nobody for a few minutes, then recovers
+
+If the log says this, too many connections are open at once, and new ones wait
+until some of them close:
+
+```
+total open connections reached the connection limit, no longer accepting new connections (498 open, 0 with a request under way; most from 172.18.0.2: 490)
+```
+
+Trobar accepts about 500 connections, and closes one left unused for 5 minutes.
+"With a request under way" near 0 means the connections are idle: a program
+opened them and never closed them. The addresses say where they come from.
+Behind a reverse proxy, that is the proxy's address, and the proxy's own log
+says which client is behind it. The line is logged at most once a minute.
+
+If the program is one of Trobar's apps, open an issue with that line.
+
+## "Database is locked" (HTTP 503)
 
 Something kept the database's write lock for 30 seconds: anything else that
 needed to save waited behind it, then gave up.
@@ -130,9 +154,18 @@ long, and how many statements it ran:
 write lock held 12.4 s by job library_scan #418 (3 statement(s))
 ```
 
-A hold of 10 seconds or more also puts a notice under the administrators'
-bell, once a day per holder. When "database is locked" does happen, the log
-says who held the lock at that moment:
+Holds of 10 seconds or more are also counted on **Status → Health**, under
+**Slow saves**: how many, the longest, and what held it. The count covers up to
+7 days and starts again when the server restarts.
+
+When "database is locked" does happen, what follows depends on who was saving:
+
+- **Someone using the web page**: it says **Not saved. Try again.**
+- **An app**: it gets an error (HTTP 503).
+- **A background task**: it is tried again by itself, twice. If that isn't
+  enough, **Slow saves** says which run couldn't be saved.
+
+The log says who held the lock at that moment:
 
 ```
 database is locked in POST /api/basket; write lock held by job library_scan #418 for 30.1 s

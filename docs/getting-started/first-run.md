@@ -10,6 +10,8 @@ In `AUTH_MODE=local`, the first visit as the admin opens a short setup
 wizard. The very first login attempt creates the admin account — which is why
 you set `ADMIN_USERNAME` **before first launch**, so a stranger who reaches a
 fresh instance first can't claim it (see [Authentication Modes](authentication.md)).
+If the login page keeps coming back over plain http, see
+[Without https](installation.md#without-https).
 
 Under `oidc` and `forward` there is no wizard: the admin is whoever signs in as
 `ADMIN_USERNAME`, and the provider and listening-history settings are made in
@@ -33,12 +35,18 @@ active at a time.
 |---|---|---|
 | Filesystem | Library browsing + sync only, zero dependencies | Nothing — just the music folder |
 | Roon | Playlists, live pairing status | A Roon Core on the LAN |
-| Jellyfin | Playlists | Server URL + API key + username |
+| Jellyfin | Playlists | Server URL, then **Connect with Quick Connect…**, or an API key + username |
 | Emby | Playlists | Server URL + API key + username |
-| Plex | Playlists | Server URL + token |
+| Plex | Playlists | Server URL, then **Connect Plex…**, or a token |
 | Lyrion Music Server | Playlists | Server URL (+ user/password if secured) |
 | Subsonic | Playlists | Server URL + user + password (Navidrome, Gonic, Airsonic, …) |
 | Music Assistant | Playlists, artist images where it has them | Server URL + long-lived token |
+
+For Plex and Jellyfin, connecting works as it does in Administration: nothing
+to look up or paste. Trobar tests the connection by itself once you approve
+it. Pick another source, or go back, before the wizard is finished, and the
+connection made here is dropped. See [Plex](../providers/plex.md#connecting)
+and [Jellyfin](../providers/jellyfin.md#connecting).
 
 Each has its own page under [Providers](../providers/index.md), including the
 [Roon pairing dance](../providers/roon.md). You can switch provider later,
@@ -57,12 +65,20 @@ survive.
 
 ### 3. Listening history (optional)
 
-An optional app-wide default Last.fm API key, used as a fallback for any user
-who hasn't connected their own account. Leave it blank to skip — every user
-can still connect their own Last.fm or ListenBrainz account later from their
-profile (ListenBrainz needs no key at all), and this can be set later too.
-Since 1 December 2026, Last.fm answers a key only when its owner has a
-Last.fm Pro subscription. See
+Suggestions, history playlists and auto-fit work from what each member has
+listened to. There is nothing to connect here: each member adds their own
+service on **Profile → Scrobbler accounts**.
+
+| Service | What it needs |
+|---|---|
+| ListenBrainz | A username. No key |
+| Last.fm | A username, and an API key whose owner has Last.fm Pro |
+| Maloja | Self-hosted. Its address. No key to read it |
+| Koito | Self-hosted. Its address, and an API key if its login gate is on |
+
+The one field here is optional: a default Last.fm API key, used for any member
+who has none of their own. It can be set later too. Since 1 December 2026,
+reading from Last.fm needs a key whose owner has a Last.fm Pro subscription. See
 [which source does what](../using/suggestions.md#which-listening-history-source-does-what)
 and [Moving off Last.fm](../using/suggestions.md#moving-off-lastfm).
 
@@ -80,7 +96,9 @@ music folder, re-enter the library source's connection details, or set the
 default Last.fm key. It starts from the current settings and saves nothing
 until **Finish**; **Back to Administration** leaves at any step without
 changing anything. **Test connection** tests the details as typed, without
-saving them. Changing to a different library source isn't done here: use
+saving them. A Plex or Jellyfin connection is shown as it is and stays: to
+connect again or disconnect, use
+[Administration](../administration.md#provider-connection). Changing to a different library source isn't done here: use
 [Change library source](../administration.md#changing-the-library-source).
 Finishing starts a library scan, as the first run does.
 

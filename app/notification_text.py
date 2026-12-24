@@ -150,17 +150,27 @@ def _text(w: _Words, n: dict) -> tuple[str, str]:
         return (w.t("notifTargetDown", service=_TARGET_NAMES.get(str(p.get("service")), p.get("service"))),
                 w.t("notifTargetDownDetail"))
     if kind == "acoustid_key_refused":
-        return w.t("notifAcoustid"), w.t("notifAcoustidDetail")
+        if p.get("which") == "app":
+            title = "notifAcoustidApp"
+        elif p.get("code") == 21:
+            title = "notifAcoustidNoUser"
+        elif p.get("which") == "user":
+            title = "notifAcoustidUser"
+        else:
+            title = "notifAcoustid"
+        return w.t(title), w.t("notifAcoustidNoUserDetail" if title == "notifAcoustidNoUser" else "notifAcoustidDetail")
+    if kind == "acoustid_link_ended":
+        return w.t("notifAcoustidEnded"), w.t("notifAcoustidEndedDetail")
     if kind == "job_failed":
         return w.t("notifJobFailed"), (f"{p.get('job_type')}: {p['error']}" if p.get("error") else str(p.get("job_type")))
     if kind == "job_stuck":
         return w.t("notifJobStuck"), w.t("notifJobStuckDetail", job=p.get("job_type"), n=w.minutes_since(n.get("since")))
-    if kind == "write_lock_held":
-        return w.t("notifWriteLock", n=p.get("seconds")), w.t("notifWriteLockDetail", holder=p.get("holder"))
     if kind == "spotify_mirrors_stopped":
         return w.t("notifSpotifyMirrorsStopped", n=p.get("count")), w.t("notifSpotifyMirrorsStoppedDetail")
     if kind == "spotify_links_removed":
         return w.t("notifSpotifyLinksRemoved", n=p.get("count")), w.t("notifSpotifyLinksRemovedDetail")
+    if kind == "playlists_shared_by_default":
+        return w.t("notifSharedByDefault", n=p.get("count")), w.t("notifSharedByDefaultDetail")
     if kind == "no_break_glass":
         return w.t("notifBreakGlass"), w.t("notifBreakGlassDetail")
     return kind, ""

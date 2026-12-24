@@ -44,14 +44,17 @@ turns off the sync after a scan.
 A playlist's name in the list opens its page; **Back to playlists** returns.
 The page shows:
 
-- **Where it comes from:** its source, its owner when that isn't you, and,
+- **Where it comes from:** its source (the player's name for one made on a
+  player), its owner when that isn't you, and,
   for a playlist another service keeps (Tidal, Plex and the like), that it
   is read-only here because its content follows that service. Below, how
   many of its tracks are in the library.
 - **Its actions:** the same as its Actions menu in the list, with the same
   rules. **Edit** and **Download…** go back to the list and open there.
 - **Its tracks**, in order, with artist, album and length. A track that
-  isn't in the library is greyed and says **not in the library**.
+  isn't in the library is greyed and says **not in the library**. When a
+  playlist file gives no artist, Trobar shows the one the track's folders name
+  (Artist/Album/Track in the music folder), or **unknown artist**.
 - **Where it syncs:** each device it is selected for that you can see, with
   **on the device** or how many tracks are still to go. **Remove from this
   device** is on the devices where the selection is yours; Trobar asks
@@ -239,7 +242,8 @@ household's [Jellyfin](../providers/jellyfin.md#members-own-playlists),
 Profile. Everything else — the household's
 single configured provider account's own listing, and anything discovered
 from the filesystem — has no owner and is always visible to the whole
-household; there's no toggle to show for it.
+household; there's no toggle to show for it, unless an admin
+[says whose it is](#giving-a-playlist-to-a-member).
 
 For a playlist that *does* have an owner, sharing is **opt-in, not opt-out**:
 new ones default to **Private**, visible only to you and the admin. This is
@@ -253,6 +257,43 @@ not only by browsing to it. A playlist that already existed before this
 default changed keeps whatever sharing state it already had — this only
 applies going forward, and to an ownership change (e.g. a mapping reassigned
 to a different household member).
+
+### Giving a playlist to a member
+
+On a server with two accounts or more, an admin sees **No owner** on each
+playlist whose source doesn't name a member as its owner. Clicking it asks
+whose it is:
+
+- **a member**: the playlist becomes theirs at once, private until they share
+  it. It leaves the devices that only have it through another member's
+  selection, at their next sync; an admin's selections stay. The dialog names
+  those devices' owners first;
+- **Everyone**: every account sees it, as before.
+
+Later syncs keep the choice. **Set the owner…** in the playlist's Actions
+changes it, or gives the playlist back to everyone. If its source later names
+a member as the owner, that member comes first. A playlist that is private to
+someone else on Navidrome can't be given.
+
+A mirror copy follows the new owner at the next playlist sync.
+
+### Checking what you share
+
+Older versions of Trobar shared playlists by default, and nothing recorded
+which ones their owner had chosen to share. So once a server has two accounts
+or more, the bell tells each owner how many of their playlists from before
+this check the other accounts can still see. The notice opens **Your shared
+playlists**:
+
+- it lists every playlist you share, and names the members whose devices have
+  it;
+- each pill turns one playlist private, and **Make all private** turns all of
+  them. A playlist made private leaves other members' devices at their next
+  sync, except an admin's;
+- **Keep them shared**, or dismissing the notice, ends it for good.
+
+The same list opens from **Review…** on the Playlists page, as long as you
+share at least one playlist.
 
 !!! note "Private means private from your housemates, not from the admin"
     The admin can see and sync every playlist regardless of its sharing

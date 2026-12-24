@@ -121,6 +121,30 @@ class ForwardTests(unittest.TestCase):
         self.assertEqual(kwargs["json"]["payload"], [{"listened_at": self.when, "track_metadata": {
             "artist_name": "Air", "track_name": "La Femme", "release_name": "Moon Safari"}}])
 
+    def test_a_play_a_phone_already_sent_there_is_skipped_for_that_service_only(self):
+        self.lb()
+        device_plays.record(self.conn, None, self.user, [
+            {"track_id": self.track, "played_at": self.when, "sent": ["listenbrainz"]},
+            {"track_id": self.track, "played_at": self.when + 1, "sent": ["maloja"]},
+            {"track_id": self.track, "played_at": self.when + 2, "sent": ["listenbrainz", "maloja"]},
+            {"track_id": self.track, "played_at": self.when + 3}])
+        with mock.patch("play_forward.requests.post", return_value=reply()) as post:
+            self.run_job()
+        self.assertEqual(self.sent_lb(post), [self.when + 1, self.when + 3])
+        self.assertIsNone(self.status()["error"])
+
+    def test_a_batch_of_only_marked_plays_sends_nothing_and_later_plays_still_go(self):
+        self.lb()
+        device_plays.record(self.conn, None, self.user, [
+            {"track_id": self.track, "played_at": self.when + i, "sent": ["listenbrainz"]} for i in range(3)])
+        with mock.patch("play_forward.requests.post", return_value=reply()) as post:
+            self.run_job()
+        post.assert_not_called()
+        self.play(offset=10)
+        with mock.patch("play_forward.requests.post", return_value=reply()) as post:
+            self.run_job()
+        self.assertEqual(self.sent_lb(post), [self.when + 10])
+
     def test_only_this_persons_plays_go(self):
         other = sync_state._new_id(self.conn.execute("INSERT INTO users (username) VALUES ('b')"))
         device_plays.set_enabled(self.conn, other, True)
@@ -468,6 +492,21 @@ class ForwardTests(unittest.TestCase):
 
     def accepted(self, ignored=0):
         return self.lfm_reply({"scrobbles": {"@attr": {"accepted": 1, "ignored": ignored}}})
+
+    def test_a_play_a_phone_already_sent_to_lastfm_is_skipped_for_lastfm_only(self):
+        self.lfm()
+        self.lb()
+        device_plays.record(self.conn, None, self.user, [
+            {"track_id": self.track, "played_at": self.when, "sent": ["lastfm"]},
+            {"track_id": self.track, "played_at": self.when + 1}])
+        with mock.patch("play_forward.requests.post", return_value=self.accepted()) as post:
+            pf.run_job({"user_id": self.user}, lambda *a, **k: None)
+        lfm_stamps = [v for call in post.call_args_list if "data" in call.kwargs
+                      for k, v in call.kwargs["data"].items() if k.startswith("timestamp[")]
+        lb_stamps = [li["listened_at"] for call in post.call_args_list if "json" in call.kwargs
+                     for li in call.kwargs["json"]["payload"]]
+        self.assertEqual(lfm_stamps, [self.when + 1])
+        self.assertEqual(lb_stamps, [self.when, self.when + 1])
 
     def test_lastfm_request_is_signed_and_carries_the_play(self):
         self.lfm()

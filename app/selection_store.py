@@ -83,8 +83,9 @@ def removal_count(conn: sqlite3.Connection, user_id: int, sel_type: str, target:
                   device_id: int) -> int:
     """How many tracks this user's `sel_type`/`target` selection holds on the
     device that nothing else selected for it still needs: what unticking it
-    there deletes from the device at its next sync. 0 when the user has no
-    such selection."""
+    there deletes from the device at its next sync. A file that is the
+    person's own (own_file) isn't counted: the device asks before deleting
+    it. 0 when the user has no such selection."""
     return len(removal_track_ids(conn, user_id, sel_type, target, device_id))
 
 
@@ -106,8 +107,8 @@ def removal_track_ids(conn: sqlite3.Connection, user_id: int, sel_type: str, tar
         others |= _resolve_selection_track_ids(conn, other["type"], other["target"], other["id"],
                                                include_deleted=True)
     on_device = {r["track_id"] for r in conn.execute(
-        "SELECT track_id FROM device_track_state WHERE device_id = ? AND status IN ('downloaded', 'gone')",
-        (device_id,))}
+        "SELECT track_id FROM device_track_state WHERE device_id = ? AND status IN ('downloaded', 'gone') "
+        "AND own_file = 0", (device_id,))}
     return (mine - others) & on_device
 
 
@@ -313,12 +314,26 @@ def recompute_device_state(conn: sqlite3.Connection, device_id: int, *,
         # status already 'pending', 'downloaded', or 'excluded' and still
         # required: untouched, never re-queued.
 
-    # A track whose file on the device is the person's own (matched by its
-    # tags, own_file) is never one the device is told to delete, nor asked
-    # whether to: when Trobar would remove it, or call it gone, the server
-    # forgets it instead, and the file stays a device extra.
-    own = {r[0] for r in conn.execute(
-        "SELECT track_id FROM device_track_state WHERE device_id = ? AND own_file = 1", (device_id,))}
+    # A track whose file on the device is the person's own (own_file) is
+    # never one the device is told to delete. When a selection covered it and
+    # none does any more, it stays 'downloaded' and own_coverage goes to 2:
+    # the device asks (`unselected` in get_changes). When no selection ever
+    # covered it, or its file left the library, the server forgets it
+    # instead, and the file stays a device extra.
+    own = {r[0]: r[1] for r in conn.execute(
+        "SELECT track_id, own_coverage FROM device_track_state WHERE device_id = ? AND own_file = 1",
+        (device_id,))}
+
+    def set_coverage(track_id: int, coverage: int) -> None:
+        if own[track_id] != coverage:
+            conn.execute(
+                "UPDATE device_track_state SET own_coverage=?, updated_at=datetime('now') "
+                "WHERE device_id=? AND track_id=?", (coverage, device_id, track_id))
+            own[track_id] = coverage
+
+    for track_id in own:
+        if track_id in required:
+            set_coverage(track_id, 1)
 
     def forget(track_id: int) -> None:
         conn.execute("DELETE FROM device_track_state WHERE device_id=? AND track_id=?", (device_id, track_id))
@@ -367,12 +382,33 @@ def recompute_device_state(conn: sqlite3.Connection, device_id: int, *,
     row = conn.execute(
         "SELECT source_of_truth FROM devices WHERE id = ?", (device_id,)
     ).fetchone()
-    if row is None or row["source_of_truth"] != "device":
+    if row is not None and row["source_of_truth"] == "device":
+        # Nothing is removed from this device, so nothing is asked either.
+        # Still 1, not 0: a selection did cover it, and the question comes
+        # back if the device stops keeping its content.
+        for track_id, coverage in own.items():
+            if coverage == 2:
+                set_coverage(track_id, 1)
+    else:
+        # Those still on the device, as far as the server knows, and in the
+        # library. One queued for a new version (a format change) still has
+        # the person's file, under the name the row keeps.
+        askable = {r[0] for r in conn.execute(
+            "SELECT s.track_id FROM device_track_state s JOIN tracks t ON t.id = s.track_id "
+            "WHERE s.device_id = ? AND s.own_file = 1 AND s.own_coverage > 0 AND t.deleted_at IS NULL "
+            "AND (s.status = 'downloaded' OR (s.status = 'pending' AND s.delivered_path IS NOT NULL))",
+            (device_id,))}
         for track_id, status in list(existing.items()):
             if status == "gone" and track_id in selected:
                 continue  # still selected, its file left: the device decides
             if track_id in own and track_id not in required:
-                forget(track_id)
+                if track_id in askable:
+                    set_coverage(track_id, 2)
+                    if status == "pending":
+                        conn.execute("UPDATE device_track_state SET status='downloaded' "
+                                     "WHERE device_id=? AND track_id=?", (device_id, track_id))
+                else:
+                    forget(track_id)
                 continue
             if track_id not in required and status != "removed":
                 conn.execute(
@@ -402,8 +438,8 @@ def prune_preview_count(conn: sqlite3.Connection, device_id: int) -> int:
     removes from it at its next sync, since recompute_device_state then marks
     them 'removed'. Only 'downloaded' counts: a pending or excluded track
     isn't on the device, so marking it removed deletes nothing there. Nor
-    does a file that is the person's own (own_file): it is forgotten, not
-    removed. Reads
+    does a file that is the person's own (own_file): the device asks about
+    it, or it is forgotten, and it is never removed unasked. Reads
     the same required set recompute_device_state prunes against, and writes
     nothing."""
     selected = required_track_ids_for_device(conn, device_id, include_deleted=True)

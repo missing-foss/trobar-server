@@ -21,7 +21,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 _TEMPLATES = Path(__file__).parent / "templates"
-_PAGES = ("index.html", "login.html", "setup.html")
+_PAGES = ("index.html", "login.html", "setup.html", "_connect.html")
 _NAMED_BY = ("aria-label", ":aria-label", "aria-labelledby", ":aria-labelledby")
 _CLICK_ONLY_ON_CONTROLS = ("div", "span", "li", "td", "tr", "img", "p")
 # Handlers on a container that react to clicks elsewhere, not on it.

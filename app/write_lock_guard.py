@@ -11,10 +11,14 @@ first:
 
 - a write transaction held LOG_SECONDS or more is logged as a warning, with
   its holder, how long it held the lock and how many statements it ran;
-- one held NOTICE_SECONDS or more also gives admins a bell notice, once per
-  holder per NOTICE_WINDOW_SECONDS (notices());
+- one held SLOW_SECONDS or more is also counted for the summary on the
+  admins' Health page, per kind of holder (slow_saves());
 - a "database is locked" failure is logged with whoever holds the lock at
   that moment (log_if_locked()).
+
+Nobody is notified of any of these: a wait is over by the time it is read,
+and a save that failed says so where it was asked for (main.py), or is tried
+again by the job runner (jobs.py).
 
 The holder is a label: the job runner sets the job's type and id, a request
 hook sets the method and route rule (never the URL, which can carry ids and
@@ -36,7 +40,8 @@ then counted short by the time of that one statement and of whatever ran
 between the two: short rather than blamed for someone else's.
 
 Single process (see main.py's waitress call): what this keeps is in memory,
-so the notices start again empty after a restart.
+so the summary starts again empty after a restart, and says since when it
+counts.
 """
 
 import contextvars
@@ -55,11 +60,15 @@ _log = logging.getLogger(__name__)
 
 # A write transaction held this long is logged.
 LOG_SECONDS = 2.0
-# One held this long also gives admins a notice: a third of db.get_conn()'s
+# One held this long also counts as a slow save: a third of db.get_conn()'s
 # 30 s timeout, so a writer behind it is visibly late before any fails.
-NOTICE_SECONDS = 10.0
-# At most one notice per holder in this long.
-NOTICE_WINDOW_SECONDS = 24 * 3600
+SLOW_SECONDS = 10.0
+# How far back the summary of slow saves goes.
+SUMMARY_SECONDS = 7 * 24 * 3600
+
+# The kinds of holder that are not a job: any request, and unlabelled code.
+KIND_REQUEST = "request"
+KIND_OTHER = "other"
 
 UNLABELLED = "unlabelled"
 
@@ -76,8 +85,10 @@ _PLUMBING = frozenset({__name__, "db", "sqlite3", "contextlib"})
 _state_lock = threading.Lock()
 # Transactions holding the write lock now: id(connection) -> (holder, thread id, clock start).
 _holding: dict[int, tuple[str, int, float]] = {}
-# holder -> {"since": wall-clock start of its notice window, "seconds": longest hold in it}
-_notices: dict[str, dict] = {}
+_started = time.time()
+# (kind, whole hour) -> [holds, longest in seconds, wall-clock time of the last],
+# so what is kept stays small however many there are.
+_slow: dict[tuple[str, int], list] = {}
 
 
 def set_holder(label: str | None) -> contextvars.Token:
@@ -191,34 +202,58 @@ class GuardedConnection(sqlite3.Connection):
 
 
 def record(holder: str, seconds: float, statements: int) -> None:
-    """One write transaction's hold: log it and keep a notice if it was long."""
+    """One write transaction's hold: log it if it was long, count it if longer."""
     if seconds < LOG_SECONDS:
         return
     _log.warning("write lock held %.1f s by %s (%d statement(s))", seconds, holder, statements)
-    if seconds < NOTICE_SECONDS:
+    if seconds < SLOW_SECONDS:
         return
     now = time.time()
     with _state_lock:
-        entry = _notices.get(holder)
-        if entry is None or now - entry["since"] >= NOTICE_WINDOW_SECONDS:
-            _notices[holder] = {"since": now, "seconds": seconds}
-        else:
-            entry["seconds"] = max(entry["seconds"], seconds)
+        entry = _slow.setdefault((_kind(holder), int(now // 3600)), [0, 0.0, now])
+        entry[0] += 1
+        entry[1] = max(entry[1], seconds)
+        entry[2] = now
+        _forget_old(now)
 
 
-def notices() -> list[dict]:
-    """The holders that held the lock NOTICE_SECONDS or more within their
-    notice window: [{"holder", "since" (UTC, as SQLite's datetime() writes
-    it), "seconds" (the longest hold, whole seconds)}], oldest first."""
+def _kind(holder: str) -> str:
+    """What a holder's label counts under: a job's type without its number,
+    so every run of it counts together."""
+    if holder.startswith("job "):
+        return holder.split()[1]
+    return KIND_OTHER if holder.startswith(UNLABELLED) else KIND_REQUEST
+
+
+def _forget_old(now: float) -> None:
+    """Drop what is past the summary's reach. Called with _state_lock held."""
+    for key in [k for k in _slow if (k[1] + 1) * 3600 <= now - SUMMARY_SECONDS]:
+        del _slow[key]
+
+
+def _utc(at: float) -> str:
+    """As SQLite's datetime() writes it."""
+    return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def slow_saves() -> dict:
+    """The holds of SLOW_SECONDS or more, for the Health page: {"since" (when
+    counting began: SUMMARY_SECONDS ago, or the server's start if later),
+    "kinds": [{"kind", "count", "longest" (whole seconds), "last_at"}]}, the
+    most frequent kind first. Times are UTC."""
     now = time.time()
+    kinds: dict[str, list] = {}
     with _state_lock:
-        for holder in [h for h, e in _notices.items() if now - e["since"] >= NOTICE_WINDOW_SECONDS]:
-            del _notices[holder]
-        entries = sorted(_notices.items(), key=lambda item: item[1]["since"])
-    return [{"holder": holder,
-             "since": datetime.fromtimestamp(e["since"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-             "seconds": int(e["seconds"])}
-            for holder, e in entries]
+        _forget_old(now)
+        for (kind, _hour), (count, longest, last) in _slow.items():
+            entry = kinds.setdefault(kind, [0, 0.0, 0.0])
+            entry[0] += count
+            entry[1] = max(entry[1], longest)
+            entry[2] = max(entry[2], last)
+        since = max(_started, now - SUMMARY_SECONDS)
+    return {"since": _utc(since),
+            "kinds": [{"kind": kind, "count": count, "longest": int(longest), "last_at": _utc(last)}
+                      for kind, (count, longest, last) in sorted(kinds.items(), key=lambda k: (-k[1][0], k[0]))]}
 
 
 def holding_now() -> list[tuple[str, float]]:
@@ -231,9 +266,15 @@ def holding_now() -> list[tuple[str, float]]:
         return [(holder, now - start) for holder, thread, start in _holding.values() if thread != me]
 
 
+def is_locked(exc: BaseException) -> bool:
+    """Whether exc is SQLite's "database is locked": the save waited
+    db.get_conn()'s 30 s for the write lock and gave up."""
+    return isinstance(exc, sqlite3.OperationalError) and "database is locked" in str(exc)
+
+
 def log_if_locked(exc: BaseException, where: str) -> None:
     """If exc is SQLite's "database is locked", log it with who holds the lock."""
-    if not (isinstance(exc, sqlite3.OperationalError) and "database is locked" in str(exc)):
+    if not is_locked(exc):
         return
     holders = holding_now()
     held_by = ", ".join(f"{holder} for {seconds:.1f} s" for holder, seconds in holders) \
@@ -242,7 +283,7 @@ def log_if_locked(exc: BaseException, where: str) -> None:
 
 
 def reset() -> None:
-    """Forget every notice and open hold (tests)."""
+    """Forget every slow save and open hold (tests)."""
     with _state_lock:
-        _notices.clear()
+        _slow.clear()
         _holding.clear()

@@ -23,6 +23,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 import credential_store
 import db
+import js_i18n
 import lastfm
 import play_forward
 import scanner
@@ -149,6 +150,7 @@ def _spotify_oauth_client(conn):
 
 def _build_setup_js_i18n() -> dict:
     return {
+        **js_i18n.connect(),
         "genericFailure": _("Failed ({error})"),
         "providerState": {
             "paired": _("Connected"),
@@ -161,6 +163,8 @@ def _build_setup_js_i18n() -> dict:
         "testConnectionLabel": _("Test connection"),
         "finishingLabel": _("Finishing…"),
         "finishSetupLabel": _("Finish setup"),
+        "linkAnswers": _("✓ {provider} answers"),
+        "linkNoAnswer": _("{provider} doesn't answer. Check that it is running, then test again."),
     }
 
 

@@ -129,8 +129,9 @@ def api_integrations_devices():
         out = _device_list(conn, user_id)
         for d in out:
             # The device icon is a web/app picture, the Play choice and the
-            # player profile sync settings, the detected profile and the gone
-            # count web notes; none is part of this published shape
+            # player profile sync settings, the detected profile, the gone
+            # count, whether it syncs now and its one unknown file web notes;
+            # none is part of this published shape
             # (integration-api.md), so they are left out and the contract is
             # unchanged.
             d.pop("icon", None)
@@ -138,6 +139,8 @@ def api_integrations_devices():
             d.pop("player_profile", None)
             d.pop("detected_profile", None)
             d.pop("gone_count", None)
+            d.pop("syncing", None)
+            d.pop("unknown_track_path", None)
         return jsonify(out)
 
 

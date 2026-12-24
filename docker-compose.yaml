@@ -48,6 +48,9 @@ services:
       EXTRA_PLAYLIST_ROOT: ${PLAYLIST_VOLUME:+/playlists}
       AUTH_MODE: ${AUTH_MODE:-local}
       ADMIN_USERNAME: ${ADMIN_USERNAME:?set ADMIN_USERNAME in .env}
+      # Security-relevant — leave it at 1 unless the server is reached only
+      # over http on your home network: docs/getting-started/installation.md.
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-1}
       # Security-relevant — see .env.example and docs Operations > Networking.
       TROBAR_TRUSTED_PROXY: ${TROBAR_TRUSTED_PROXY:-*}
       # Only for AUTH_MODE=oidc — see README "Auth modes".
