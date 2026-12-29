@@ -47,8 +47,6 @@ _KEY_SEP = "␟"
 # picture, an APEv2 "Cover Art (Front)" item, is copied out by ffmpeg as is.
 _FFMPEG_COVER_SUFFIXES = {".wv", ".ape", ".mpc", ".mp+"}
 _FFMPEG_COVER_TIMEOUT = 30
-_IMAGE_MAGIC = ((b"\xff\xd8\xff", "image/jpeg"), (b"\x89PNG\r\n\x1a\n", "image/png"),
-                (b"GIF8", "image/gif"))
 
 
 def _ffmpeg_cover(path: Path) -> tuple[bytes, str] | None:
@@ -63,12 +61,7 @@ def _ffmpeg_cover(path: Path) -> tuple[bytes, str] | None:
         return None
     if proc.returncode != 0 or not proc.stdout:
         return None
-    for magic, mime in _IMAGE_MAGIC:
-        if proc.stdout.startswith(magic):
-            return proc.stdout, mime
-    if proc.stdout[:4] == b"RIFF" and proc.stdout[8:12] == b"WEBP":
-        return proc.stdout, "image/webp"
-    return proc.stdout, "image/jpeg"
+    return proc.stdout, artist_images.picture_type(proc.stdout, None) or "image/jpeg"
 
 
 def extract_cover(path: Path) -> tuple[bytes, str] | None:
@@ -80,7 +73,8 @@ def extract_cover(path: Path) -> tuple[bytes, str] | None:
         return None
     if cover is None or not cover.data:
         return None
-    return cover.data, cover.mime_type or "image/jpeg"
+    mime = artist_images.picture_type(cover.data, cover.mime_type)
+    return None if mime is None else (cover.data, mime)
 
 
 # The names an album's picture goes by beside its files, in the order they are
@@ -132,6 +126,16 @@ def _cache_base(artist: str, album: str) -> Path:
     return CACHE_DIR / digest
 
 
+def _cached(img_path: Path, type_path: Path) -> tuple[bytes, str] | None:
+    """A cached picture and its type, or None when it isn't there. The type is
+    checked again: the cache may be from a version that kept any."""
+    if not (img_path.exists() and type_path.exists()):
+        return None
+    data = img_path.read_bytes()
+    mime = artist_images.picture_type(data, type_path.read_text(encoding="utf-8"))
+    return None if mime is None else (data, mime)
+
+
 def get_cover(artist: str, album: str, source_path: Path) -> tuple[bytes, str] | None:
     """Disk-cached album cover. Serves from cache when present (no NFS read);
     otherwise extracts from `source_path` (a track in the album), else takes a
@@ -144,8 +148,9 @@ def get_cover(artist: str, album: str, source_path: Path) -> tuple[bytes, str] |
     type_path = base.with_suffix(".type")
     none_path = base.with_suffix(".none")
 
-    if img_path.exists() and type_path.exists():
-        return img_path.read_bytes(), type_path.read_text(encoding="utf-8")
+    cached = _cached(img_path, type_path)
+    if cached is not None:
+        return cached
     if none_path.exists():
         return None
 
@@ -171,8 +176,9 @@ def get_small_cover(artist: str, album: str, source_path: Path) -> tuple[bytes, 
     it, so a hit reads neither the source nor the full cover."""
     base = _cache_base(artist, album)
     small_img, small_type = base.with_suffix(".simg"), base.with_suffix(".stype")
-    if small_img.exists() and small_type.exists():
-        return small_img.read_bytes(), small_type.read_text(encoding="utf-8")
+    cached = _cached(small_img, small_type)
+    if cached is not None:
+        return cached
     cover = get_cover(artist, album, source_path)
     if cover is None:
         return None

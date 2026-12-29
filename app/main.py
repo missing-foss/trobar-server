@@ -111,6 +111,7 @@ from web_common import (
     APP_API_VERSION,
     write_oidc_state_cookie,
     DASHBOARD_WIDGET_CATALOG,
+    DirectListener,
     VALID_SELECTION_TYPES,
     _ALBUM_ARTIST,
     _DEVICE_PLAYLIST_ENTRIES_MAX,
@@ -142,6 +143,7 @@ from web_common import (
     _delete_subscription,
     _device_dashboard_widgets,
     _device_list,
+    _forward_auth_username,
     _device_rows_for_user,
     _device_usage,
     _end_other_sessions,
@@ -508,6 +510,7 @@ app = Flask(__name__)
 # keyed on a value the client could rotate every request, for a bucket that
 # never accumulated a single failure.
 app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1, x_for=1)  # type: ignore[method-assign]
+app.wsgi_app = DirectListener(app.wsgi_app)  # type: ignore[method-assign]
 # Doesn't help the audio files themselves (FLAC is already losslessly
 # compressed — gzipping it again saves ~nothing) but /api/device/changes
 # can return a large JSON body listing thousands of pending tracks on a
@@ -737,12 +740,12 @@ def _require_session_when_app_authenticates():
     """Bites when the app itself is responsible for authentication — AUTH_MODE
     local or oidc, and on the emergency port regardless of mode — in all these
     cases nothing upstream of Flask has verified who's asking, so a session is
-    mandatory. `forward` mode via a ForwardAuth proxy is unchanged (the proxy
-    already gated the request before Flask saw it). The device API and #446's
+    mandatory. In `forward` mode the proxy signs users in, and what is
+    mandatory is that the request came through it (_forward_auth_username),
+    or a session from before; get_current_user_id checks the same again where
+    a route needs the user. The device API and #446's
     read-only integration API each authenticate by their own Bearer token
     regardless of any of this, never by session."""
-    if not _app_authenticates():
-        return None
     # #446: the /api/integrations/ prefix is exempted wholesale, not this
     # one route by name -- a future route added under it is login-exempt by
     # default, so forgetting to call _authenticated_integration_token() there
@@ -767,6 +770,9 @@ def _require_session_when_app_authenticates():
     with db.connection() as conn:
         if _session_user_id(conn) is not None:
             return None
+    if not _app_authenticates():
+        _forward_auth_username()
+        return None
     if request.path.startswith("/api/"):
         abort(401, description=_("Login required"))
     return redirect(url_for("auth.login"))
@@ -1339,9 +1345,8 @@ if __name__ == "__main__":
         # kept safe. Runs in a background thread; the main thread still
         # blocks on the normal port below, same as before this existed.
         import threading
-        from werkzeug.serving import make_server
-        emergency_server = make_server("0.0.0.0", settings.EMERGENCY_PORT, app, threaded=True)
-        threading.Thread(target=emergency_server.serve_forever, daemon=True).start()
+        emergency_server = web_server.create_direct(app, settings.EMERGENCY_PORT)
+        threading.Thread(target=emergency_server.run, daemon=True).start()
         # A listener that bypasses the proxy gate is something the operator
         # must see, whatever LOG_LEVEL says (see _STARTUP_LOG).
         _STARTUP_LOG.warning(

@@ -9216,7 +9216,7 @@ class LogoutTests(_RouteTestBase):
 
     def test_no_log_out_in_forward_mode(self):
         with mock.patch.object(settings, "AUTH_MODE", "forward"):
-            html = self.client.get("/").get_data(as_text=True)
+            html = self.client.get("/", headers={"X-authentik-username": "alice"}).get_data(as_text=True)
         self.assertIn("avatarMenuOpen", html, "the menu itself still renders")
         self.assertNotIn(self._FORM, html)
 
@@ -9227,6 +9227,43 @@ class LogoutTests(_RouteTestBase):
             self.assertIn(self._FORM, self.client.get("/", environ_overrides=port).get_data(as_text=True))
             resp = self.client.post("/logout", environ_overrides=port)
         self.assertEqual(resp.headers["Location"], "/login")
+
+
+class EmergencyPortTests(_RouteTestBase):
+    """No proxy stands in front of the emergency port: what a request there
+    says about a proxy is never read."""
+    _PORT = {"SERVER_PORT": "25001"}
+
+    def setUp(self):
+        super().setUp()
+        for patcher in (mock.patch.object(settings, "AUTH_MODE", "forward"),
+                        mock.patch.object(settings, "FORWARD_AUTH_SECRET", ""),
+                        mock.patch.object(settings, "EMERGENCY_PORT", 25001)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        web_common._rl_failures.clear()
+        self.addCleanup(web_common._rl_failures.clear)
+
+    def test_only_a_session_signs_in_whatever_the_headers(self):
+        for headers in ({}, {"X-Forwarded-Host": "x:1"}, {"X-Forwarded-Host": "x:1", "X-Forwarded-Port": "5000"}):
+            with self.subTest(headers=headers):
+                resp = self.client.get("/api/profile", headers={"X-authentik-username": "bob", **headers},
+                                       environ_overrides=self._PORT)
+                self.assertEqual(resp.status_code, 401)
+
+    def test_failed_sign_ins_count_by_the_connection(self):
+        codes = [self.client.post("/login", data={"username": "bob", "password": "nope"},
+                                  headers={"X-Forwarded-For": f"203.0.113.{i}"},
+                                  environ_overrides={**self._PORT, "REMOTE_ADDR": "192.0.2.7"}).status_code
+                 for i in range(11)]
+        self.assertNotIn(429, codes[:10])
+        self.assertEqual(codes[10], 429)
+
+    def test_the_normal_port_is_not_taken_for_it(self):
+        # A proxy may pass on the port the browser asked for.
+        resp = self.client.get("/api/profile", headers={"X-authentik-username": "bob", "X-Forwarded-Host": "x:25001"},
+                               environ_overrides={"SERVER_PORT": "5000"})
+        self.assertEqual(resp.status_code, 200)
 
 
 class ForwardAuthNoHeaderTests(_RouteTestBase):
@@ -9255,6 +9292,40 @@ class ForwardAuthNoHeaderTests(_RouteTestBase):
     def test_the_header_still_signs_in(self):
         resp = self.client.get("/api/profile", headers={"X-authentik-username": "bob"})
         self.assertEqual((resp.status_code, resp.get_json()["username"]), (200, "bob"))
+
+    # Routes that never ask who the user is, and one that does.
+    _ANY_USER = (("GET", "/"), ("GET", "/api/about"), ("GET", "/api/library/artists"), ("GET", "/api/library/stats"),
+                 ("GET", "/api/library/cover"), ("GET", "/api/library/scan/status"),
+                 ("POST", "/api/library/scan"), ("POST", "/api/provider/playlists/sync"), ("GET", "/api/profile"))
+
+    def _statuses(self, headers=None):
+        with mock.patch.object(scanner, "start_scan", return_value={"started": True}), \
+                mock.patch.object(playlists, "_start_playlist_sync", return_value=("", 202)):
+            return {path: self.client.open(path, method=method, headers=headers).status_code
+                    for method, path in self._ANY_USER}
+
+    def test_every_route_is_refused_without_the_header(self):
+        with self.assertLogs("main", level="WARNING"):
+            self.assertEqual(set(self._statuses().values()), {401})
+        self.assertNotIn(401, self._statuses({"X-authentik-username": "bob"}).values())
+
+    def test_every_route_is_refused_without_the_configured_secret(self):
+        with mock.patch.object(settings, "FORWARD_AUTH_SECRET", "s3cret"):
+            for given in ({}, {"X-Forward-Auth-Secret": "s3cre"}, {"X-Forward-Auth-Secret": "s3cr\xe9t"}):
+                with self.subTest(given=given):
+                    self.assertEqual(set(self._statuses({"X-authentik-username": "bob", **given}).values()), {401})
+            self.assertNotIn(401, self._statuses({"X-authentik-username": "bob",
+                                                  "X-Forward-Auth-Secret": "s3cret"}).values())
+
+    def test_a_session_needs_no_header(self):
+        _login(self.client, self.owner)
+        self.assertNotIn(401, self._statuses().values())
+
+    def test_what_needs_no_sign_in_still_answers(self):
+        with mock.patch.object(settings, "FORWARD_AUTH_SECRET", "s3cret"):
+            for path in ("/login", "/healthz", "/static/css/tailwind.css"):
+                with self.subTest(path=path), self.client.get(path) as resp:
+                    self.assertEqual(resp.status_code, 200)
 
     def test_a_dev_server_signs_in_as_dev_user(self):
         with mock.patch.object(settings, "DEV_SERVER", True), \

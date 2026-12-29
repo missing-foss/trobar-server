@@ -17,14 +17,17 @@ import web_server
 
 
 class WebServerTest(unittest.TestCase):
-    def _start(self, app=None, **overrides):
+    def _start(self, app=None, make=None, **overrides):
+        def behind_a_proxy(app, **options):
+            return web_server.create(app, "127.0.0.1", port=0, **options)
+
         def quick(_environ, start_response):
             start_response("200 OK", [("Content-Length", "2")])
             return [b"ok"]
 
         logger = logging.getLogger("waitress")
         before = list(logger.filters)
-        server = web_server.create(app or quick, "127.0.0.1", host="127.0.0.1", port=0, **overrides)
+        server = (make or behind_a_proxy)(app or quick, host="127.0.0.1", **overrides)
         thread = threading.Thread(target=server.run, daemon=True)
         thread.start()
 
@@ -69,6 +72,21 @@ class WebServerTest(unittest.TestCase):
         self.assertTrue(server.adj.asyncore_use_poll)
         self.assertEqual(server.adj.threads, 8)
         self.assertEqual(server.adj.ident, "trobar")
+
+    def test_the_direct_server_drops_forwarded_headers(self):
+        def echo(environ, start_response):
+            seen = ",".join(sorted(k for k in environ if k.startswith("HTTP_X_"))).encode()
+            start_response("200 OK", [("Content-Length", str(len(seen)))])
+            return [seen]
+
+        server = self._start(echo, make=lambda app, **options: web_server.create_direct(app, 0, **options))
+        sock = self._connect(server)
+        sock.sendall(b"GET / HTTP/1.0\r\nHost: x\r\nX-Forwarded-For: 192.0.2.1\r\n"
+                     b"X-Forwarded-Host: y:1\r\nX-Other: 1\r\n\r\n")
+        answer = b""
+        while chunk := sock.recv(4096):
+            answer += chunk
+        self.assertTrue(answer.endswith(b"\r\n\r\nHTTP_X_OTHER"), answer)
 
     def test_more_idle_connections_than_waitress_allows_by_default(self):
         server = self._start()

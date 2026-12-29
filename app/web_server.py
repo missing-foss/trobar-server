@@ -73,6 +73,18 @@ class _LimitReport(logging.Filter):
         return f"{len(channels)} open, {busy} with a request under way; most from {top}"
 
 
+def create_direct(app: Any, port: int, **overrides: Any) -> Any:
+    """The server for a port no proxy stands in front of, ready for run().
+    It trusts no proxy, so waitress drops any forwarded header itself. It
+    keeps waitress's own connection limit: it is there for one sign-in."""
+    options: dict[str, Any] = {
+        "host": "0.0.0.0", "port": port, "threads": 4, "ident": "trobar",
+        "channel_timeout": CHANNEL_TIMEOUT_SECONDS, "asyncore_use_poll": True,
+        **overrides,
+    }
+    return create_server(app, **options)
+
+
 def create(app: Any, trusted_proxy: str, **overrides: Any) -> Any:
     """The server, ready for run(). `overrides` are waitress settings, for
     tests."""

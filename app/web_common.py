@@ -12,6 +12,7 @@ it back. See CONTRIBUTING.md.
 """
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -393,8 +394,29 @@ def _is_emergency_request() -> bool:
     # request that a client controls. Traefik always connects to Flask's one
     # normal port regardless of what external hostname/port the original
     # client used, so this is a reliable way to tell "came in via the
-    # un-proxied emergency port" from "came in via Traefik."
-    return settings.EMERGENCY_PORT != 0 and request.environ.get("SERVER_PORT") == str(settings.EMERGENCY_PORT)
+    # un-proxied emergency port" from "came in via Traefik." ProxyFix can
+    # rewrite SERVER_PORT, so it is read as it was before that.
+    original = request.environ.get("werkzeug.proxy_fix.orig", request.environ)
+    return _is_emergency_port(original.get("SERVER_PORT"))
+
+
+def _is_emergency_port(server_port: str | None) -> bool:
+    return settings.EMERGENCY_PORT != 0 and server_port == str(settings.EMERGENCY_PORT)
+
+
+class DirectListener:
+    """WSGI layer around ProxyFix: no proxy stands in front of the emergency
+    port, so a request there has its X-Forwarded-* headers dropped before
+    anything reads them."""
+
+    def __init__(self, wsgi_app):
+        self._wsgi_app = wsgi_app
+
+    def __call__(self, environ, start_response):
+        if _is_emergency_port(environ.get("SERVER_PORT")):
+            for name in [n for n in environ if n.startswith("HTTP_X_FORWARDED_") or n == "HTTP_FORWARDED"]:
+                del environ[name]
+        return self._wsgi_app(environ, start_response)
 
 
 def _app_authenticates() -> bool:
@@ -443,6 +465,28 @@ def _session_user_id(conn) -> int | None:
     return user_id
 
 
+def _forward_auth_username() -> str:
+    """The user the proxy names, in forward mode. Aborts 401 for a request
+    that did not come through the proxy: the shared secret is missing or
+    wrong (when one is configured), or there is no identity header."""
+    secret = settings.FORWARD_AUTH_SECRET
+    given = request.headers.get("X-Forward-Auth-Secret", "")
+    if secret and not hmac.compare_digest(given.encode("utf-8", "surrogateescape"),
+                                          secret.encode("utf-8", "surrogateescape")):
+        abort(401, description=_("Login required"))
+    username = request.headers.get("X-authentik-username")
+    if not username:
+        # No identity header: a misconfigured proxy, or a request that reached
+        # the app's port directly. Signing it in as anyone would hand out an
+        # account; only a local development server does that, on purpose.
+        if not settings.DEV_SERVER:
+            current_app.logger.warning("forward auth: request to %s without the X-authentik-username "
+                                       "header refused", request.path)
+            abort(401, description=_("Login required"))
+        username = os.environ.get("DEV_USER", "dev")
+    return username
+
+
 def get_current_user_id(conn) -> int:
     # A local session (set by /login's local-password path, or the OIDC
     # callback) always wins. In local/oidc mode it's the *only* accepted
@@ -465,18 +509,7 @@ def get_current_user_id(conn) -> int:
     # secret is configured, the proxy must also have injected it — a request
     # lacking it reached us without going through the trusted proxy (e.g. a
     # directly-exposed port) and must not be honoured. See SECURITY.md.
-    if settings.FORWARD_AUTH_SECRET and request.headers.get("X-Forward-Auth-Secret") != settings.FORWARD_AUTH_SECRET:
-        abort(401, description=_("Login required"))
-    username = request.headers.get("X-authentik-username")
-    if not username:
-        # No identity header: a misconfigured proxy, or a request that reached
-        # the app's port directly. Signing it in as anyone would hand out an
-        # account; only a local development server does that, on purpose.
-        if not settings.DEV_SERVER:
-            current_app.logger.warning("forward auth: request to %s without the X-authentik-username "
-                               "header refused", request.path)
-            abort(401, description=_("Login required"))
-        username = os.environ.get("DEV_USER", "dev")
+    username = _forward_auth_username()
     email = request.headers.get("X-authentik-email", "")
     return _provision_user(conn, username, email)
 

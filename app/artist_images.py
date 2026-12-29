@@ -42,6 +42,37 @@ _log = logging.getLogger(__name__)
 CACHE_DIR = db.DATA_DIR / "artist_images"
 MISS_TTL_S = 24 * 60 * 60
 
+# The picture formats Trobar serves, by their first bytes.
+_IMAGE_MAGIC = ((b"\xff\xd8\xff", "image/jpeg"), (b"\x89PNG\r\n\x1a\n", "image/png"),
+                (b"GIF8", "image/gif"), (b"BM", "image/bmp"))
+_SERVED_TYPES = {"image/jpeg", "image/png", "image/gif", "image/bmp", "image/webp", "image/avif"}
+
+
+def picture_type(data: bytes, declared: str | None) -> str | None:
+    """The type to serve a cover or an artist picture as: what its first
+    bytes say it is, else the declared type when it is one Trobar serves.
+    None for anything else, which callers treat as no picture. What a file
+    or another server calls its picture is never passed on unchecked."""
+    for magic, mime in _IMAGE_MAGIC:
+        if data.startswith(magic):
+            return mime
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[4:12] in (b"ftypavif", b"ftypavis"):
+        return "image/avif"
+    named = (declared or "image/jpeg").split(";")[0].strip().lower()
+    named = "image/jpeg" if named == "image/jpg" else named
+    return named if named in _SERVED_TYPES else None
+
+
+def _served(found: tuple[bytes, str] | None) -> tuple[bytes, str] | None:
+    """A source's answer with its checked type; None when it isn't a picture
+    Trobar serves, so that the next source is asked."""
+    if found is None:
+        return None
+    mime = picture_type(*found)
+    return None if mime is None else (found[0], mime)
+
 
 def _cache_path(artist: str) -> Path:
     digest = hashlib.sha256(artist.encode("utf-8")).hexdigest()
@@ -61,7 +92,9 @@ def get_artist_image(artist: str, provider,
     cache_path = _cache_path(artist)
     meta_path = cache_path.with_suffix(".type")
     if cache_path.exists() and meta_path.exists():
-        return cache_path.read_bytes(), meta_path.read_text(encoding="utf-8")
+        cached = _served((cache_path.read_bytes(), meta_path.read_text(encoding="utf-8")))
+        if cached is not None:
+            return cached
     miss_path = cache_path.with_suffix(".none")
     try:
         if time.time() - miss_path.stat().st_mtime < MISS_TTL_S:
@@ -75,13 +108,13 @@ def get_artist_image(artist: str, provider,
         found = audiodb_client.get_artist_image(artist, audiodb_api_key)
         if found is not None:
             data, content_type, image_url = found
-            fetched = (data, content_type)
+            fetched = _served((data, content_type))
             source = {"source": "theaudiodb", "url": image_url}
     if fetched is None:
-        fetched = provider.get_artist_image(artist)
+        fetched = _served(provider.get_artist_image(artist))
         source = {"source": getattr(provider, "__name__", "provider")}
     if fetched is None and provider is not filesystem_client:
-        fetched = filesystem_client.get_artist_image(artist)
+        fetched = _served(filesystem_client.get_artist_image(artist))
         source = {"source": "filesystem"}
     if fetched is None:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)

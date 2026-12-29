@@ -21,9 +21,13 @@ async function trackFetches(page) {
   await page.addInitScript(() => {
     const pending = new Map();
     let next = 0;
+    let finished = 0;
+    const done = (id) => { pending.delete(id); finished++; };
     const realFetch = window.fetch.bind(window);
     // @ts-ignore -- test hooks, read by settled() below
     window.__e2eInflight = () => pending.size;
+    // @ts-ignore
+    window.__e2eFinished = () => finished;
     // @ts-ignore
     window.__e2ePending = () => [...pending.values()];
     window.fetch = async (...args) => {
@@ -34,14 +38,41 @@ async function trackFetches(page) {
       try {
         response = await realFetch(...args);
       } catch (e) {
-        pending.delete(id);
+        done(id);
         throw e;
       }
       // Counted until the body is read too: the app reads it next.
-      response.clone().arrayBuffer().catch(() => {}).finally(() => { pending.delete(id); });
+      response.clone().arrayBuffer().catch(() => {}).finally(() => done(id));
       return response;
     };
   });
+}
+
+const STALL_MS = 10_000;
+
+/**
+ * Waits until no fetch is in flight. A page that asks for a lot on a slow
+ * runner is given the time it needs, up to the test's own timeout: only when
+ * no request has finished for STALL_MS does it fail.
+ * @param {import("@playwright/test").Page} page
+ */
+async function idle(page) {
+  for (;;) {
+    // @ts-ignore -- set by trackFetches()
+    const before = await page.evaluate(() => (window.__e2eFinished ? window.__e2eFinished() : -1));
+    try {
+      await page.waitForFunction((n) =>
+        // @ts-ignore
+        typeof window.__e2eInflight === "function" && (window.__e2eInflight() === 0 || window.__e2eFinished() !== n),
+        before, { timeout: STALL_MS });
+    } catch (e) {
+      // @ts-ignore
+      const pending = await page.evaluate(() => (window.__e2ePending ? window.__e2ePending() : "no tracker"));
+      throw new Error(`no request finished for ${STALL_MS / 1000} s, still in flight: ${JSON.stringify(pending)}`);
+    }
+    // @ts-ignore
+    if (await page.evaluate(() => window.__e2eInflight() === 0)) return;
+  }
 }
 
 /**
@@ -53,21 +84,19 @@ async function trackFetches(page) {
  */
 async function settled(page) {
   for (let round = 0; round < 5; round++) {
-    try {
-      // @ts-ignore -- set by trackFetches()
-      await page.waitForFunction(() => typeof window.__e2eInflight === "function" && window.__e2eInflight() === 0,
-        null, { timeout: 10_000 });
-    } catch (e) {
-      // @ts-ignore
-      const pending = await page.evaluate(() => (window.__e2ePending ? window.__e2ePending() : "no tracker"));
-      throw new Error(`requests still in flight after 10 s: ${JSON.stringify(pending)}`);
-    }
+    await idle(page);
     // @ts-ignore -- the app's own lazy-script registry (index.html, loadScript)
     const scripts = await page.evaluate(() => Object.keys(window._lazyScripts || {}).length);
+    // A message, not a timer: a test may have stopped the page's clock, and
+    // then no timer ever fires.
     await page.evaluate(() =>
       // @ts-ignore
       Promise.allSettled(Object.values(window._lazyScripts || {}))
-        .then(() => new Promise((resolve) => setTimeout(resolve, 0))));
+        .then(() => new Promise((resolve) => {
+          const { port1, port2 } = new MessageChannel();
+          port1.onmessage = () => { port1.close(); resolve(undefined); };
+          port2.postMessage(null);
+        })));
     const stable = await page.evaluate((n) =>
       // @ts-ignore
       window.__e2eInflight() === 0 && Object.keys(window._lazyScripts || {}).length === n, scripts);

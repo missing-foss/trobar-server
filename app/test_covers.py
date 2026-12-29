@@ -137,13 +137,15 @@ class ExtractCoverTests(_TempDirTestCase):
         self.assertEqual(data, _PNG)
         self.assertEqual(content_type, "image/png")
 
-    def test_honours_the_declared_mime_type_rather_than_sniffing_content(self):
-        # The picture really is a PNG; the frame claims JPEG. Whatever the
-        # frame says is what gets served as the Content-Type, so this pins
-        # that the declared value wins.
+    def test_the_content_decides_the_type_not_what_the_frame_declares(self):
+        # The picture really is a PNG; the frame claims JPEG.
         path = _make_mp3(self.tmp / "claims-jpeg.mp3",
                          _apic_frame(mime="image/jpeg"))
-        self.assertEqual(_cover(covers.extract_cover(path))[1], "image/jpeg")
+        self.assertEqual(_cover(covers.extract_cover(path))[1], "image/png")
+
+    def test_an_embedded_item_that_is_no_picture_is_no_cover(self):
+        path = _make_mp3(self.tmp / "other.mp3", _apic_frame(data=b"plain words", mime="text/plain"))
+        self.assertIsNone(covers.extract_cover(path))
 
     def test_returns_none_when_the_file_has_no_embedded_art(self):
         path = _make_mp3(self.tmp / "no-art.mp3",
@@ -162,9 +164,9 @@ class ExtractCoverTests(_TempDirTestCase):
     def test_defaults_to_jpeg_when_the_picture_declares_no_mime_type(self):
         # An empty mime string in the frame makes tinytag report mime_type
         # as None, which is what the `or "image/jpeg"` fallback exists for.
-        path = _make_mp3(self.tmp / "no-mime.mp3", _apic_frame(mime=""))
+        path = _make_mp3(self.tmp / "no-mime.mp3", _apic_frame(data=b"unknown", mime=""))
         data, content_type = _cover(covers.extract_cover(path))
-        self.assertEqual(data, _PNG)
+        self.assertEqual(data, b"unknown")
         self.assertEqual(content_type, "image/jpeg")
 
     def test_returns_none_when_the_file_is_missing(self):
@@ -237,7 +239,7 @@ class GetCoverCacheTests(_TempDirTestCase):
         # cache entries. Without it both would hash "abc" and the second album
         # would serve the first one's art.
         first = _make_mp3(self.tmp / "first.mp3", _apic_frame())
-        second = _make_mp3(self.tmp / "second.mp3", _apic_frame(mime="image/jpeg"))
+        second = _make_mp3(self.tmp / "second.mp3", _apic_frame(data=b"\xff\xd8\xffjpeg"))
         self.assertEqual(_cover(covers.get_cover("a", "bc", first))[1], "image/png")
         self.assertEqual(_cover(covers.get_cover("ab", "c", second))[1], "image/jpeg")
 
@@ -267,6 +269,21 @@ class FolderCoverTests(_TempDirTestCase):
         # Cached like embedded art: served again with the folder picture gone.
         (track.parent / "folder.jpg").unlink()
         self.assertEqual(_cover(covers.get_cover("Artist", "Album", track))[0], b"FOLDERJPG")
+
+    def test_the_folder_picture_serves_when_what_is_embedded_is_no_picture(self):
+        folder = self.root / "Artist" / "Album"
+        folder.mkdir(parents=True)
+        track = _make_mp3(folder / "01.mp3", _apic_frame(data=b"plain words", mime="text/plain"))
+        (folder / "cover.jpg").write_bytes(b"COVERJPG")
+        self.assertEqual(_cover(covers.get_cover("Artist", "Album", track)), (b"COVERJPG", "image/jpeg"))
+
+    def test_a_cached_entry_that_is_no_picture_is_read_again(self):
+        track = _make_mp3(self._album("Artist", "Album"), _apic_frame())
+        covers.get_small_cover("Artist", "Album", track)
+        for p in covers.CACHE_DIR.iterdir():
+            (p.write_text("text/plain") if p.suffix in (".type", ".stype") else p.write_bytes(b"plain words"))
+        self.assertEqual(_cover(covers.get_small_cover("Artist", "Album", track)), (_PNG, "image/png"))
+        self.assertEqual(_cover(covers.get_cover("Artist", "Album", track)), (_PNG, "image/png"))
 
     def test_an_embedded_picture_wins_over_the_folder(self):
         folder = self.root / "Artist" / "Album"

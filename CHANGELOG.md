@@ -19,6 +19,18 @@ history is in the git log.
 
 ## [Unreleased]
 
+## [2.20.1]
+
+### Fixed
+
+- **With forward auth, every page and address now checks the proxy's headers**,
+  the shared secret included, as the documentation says.
+- **The emergency port no longer reads a proxy's headers**, as there is no proxy
+  in front of it, and runs on the same web server as the normal port.
+- **Covers and artist pictures are checked before they are shown.** Trobar now
+  shows JPEG, PNG, WebP, GIF, BMP and AVIF pictures. For anything else it uses
+  the picture in the album's folder, or none.
+
 ## [2.20.0]
 
 ### Added

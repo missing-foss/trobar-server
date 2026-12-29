@@ -221,7 +221,46 @@ class MissCacheTests(_ArtistImagesTestCase):
         provider.assert_called_once_with("Nobody")
 
 
+class PictureTypeTests(unittest.TestCase):
+
+    def test_the_first_bytes_decide(self):
+        for data, mime in ((b"\xff\xd8\xff\xe0", "image/jpeg"), (_png(), "image/png"), (b"GIF89a", "image/gif"),
+                           (b"RIFF\x00\x00\x00\x00WEBPVP8 ", "image/webp"), (b"BM\x00\x00", "image/bmp"),
+                           (b"\x00\x00\x00\x1cftypavif", "image/avif")):
+            with self.subTest(mime=mime):
+                self.assertEqual(artist_images.picture_type(data, "text/plain"), mime)
+
+    def test_an_unknown_picture_keeps_a_declared_type_that_is_served(self):
+        for declared, mime in (("image/png", "image/png"), ("image/jpg", "image/jpeg"),
+                               ("IMAGE/WEBP; q=1", "image/webp"), (None, "image/jpeg"), ("", "image/jpeg")):
+            with self.subTest(declared=declared):
+                self.assertEqual(artist_images.picture_type(b"unknown", declared), mime)
+
+    def test_any_other_declared_type_is_no_picture(self):
+        for declared in ("text/plain", "application/octet-stream", "image/other", "image/", "-->"):
+            with self.subTest(declared=declared):
+                self.assertIsNone(artist_images.picture_type(b"unknown", declared))
+
+
 class CacheTests(_ArtistImagesTestCase):
+
+    def test_an_answer_that_is_no_picture_asks_the_next_source(self):
+        provider = _fake_provider(result=(b"plain words", "text/plain"))
+        with mock.patch.object(artist_images.audiodb_client, "get_artist_image",
+                               return_value=(b"plain words", "text/plain", "u")), \
+             mock.patch.object(artist_images.filesystem_client, "get_artist_image",
+                               return_value=(b"fs-bytes", "image/jpeg")):
+            result = artist_images.get_artist_image("Portishead", provider, "KEY")
+        self.assertEqual(result, (b"fs-bytes", "image/jpeg"))
+
+    def test_a_cached_entry_that_is_no_picture_is_fetched_again(self):
+        provider = _fake_provider(result=(b"provider-bytes", "image/png"))
+        artist_images.get_artist_image("Portishead", provider, None)
+        artist_images._cache_path("Portishead").with_suffix(".type").write_text("text/plain", encoding="utf-8")
+        self.assertEqual(artist_images.get_artist_image("Portishead", provider, None),
+                         (b"provider-bytes", "image/png"))
+        self.assertEqual(artist_images.get_artist_image("Portishead", _fake_provider(result=None), None),
+                         (b"provider-bytes", "image/png"))
 
     def test_caches_the_image_its_content_type_and_a_source_sidecar(self):
         provider = _fake_provider(name="plex_client",
