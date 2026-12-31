@@ -21,10 +21,8 @@ uses, only runs on those.
 
 Own a different Music-capable watch? Open a
 [**Request watch model support**](https://github.com/missing-foss/trobar-garmin/issues/new?template=watch_model_request.yml)
-issue — see the trobar-garmin README's
-["Requesting another watch model"](https://github.com/missing-foss/trobar-garmin#requesting-another-watch-model)
-section for what's needed (a tester willing to sideload a build and
-confirm it works is what actually gets a model supported, not just added).
+issue. What gets a model supported is someone who has that watch, installs a
+test build on it, and confirms that pairing, syncing and playing all work.
 
 ## Install
 
@@ -137,6 +135,13 @@ screens Spotify/Deezer use:
    auto-resume playback on its own, without going through the source list
    at all.
 
+### No album covers
+
+The fēnix 5 Plus shows no album covers for Trobar's music. Its player takes a
+cover only as an image that Garmin's servers prepared, and they can't reach a
+Trobar server on your network. It also ignores the covers inside the music
+files. Both were tested on the watch.
+
 ## Replacing this watch
 
 The watch can't hold enough storage to recover a server database loss on its
@@ -171,6 +176,24 @@ if a step doesn't match what you see (device firmware varies).
     `libmtp` "could not send object info" error on some setups. **gMTP**
     (a dedicated MTP client) is the reliable way to copy the `.prg` file
     over on Linux.
+
+### Check a download
+
+The Store checks what it installs, so this is only for a file from GitHub. It's
+optional: it tells you that the file you have is the one that was released.
+
+Download `SHA256SUMS` from the same release into the same folder, then run:
+
+```
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+It checks the files that are there, and each must print `OK`. If one doesn't,
+don't use it.
+
+Every release is signed with the same key. Its fingerprint, the SHA-256 of the
+public key, is in the
+[trobar-garmin README](https://github.com/missing-foss/trobar-garmin#without-the-store).
 
 ### Pair a copied app
 
