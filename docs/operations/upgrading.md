@@ -144,8 +144,8 @@ independently and tagged separately (`vX.Y.Z`, `vX.Y.Z`,
 [Release Cycle & Versioning](../project/releases.md). The sync API is
 backward-compatible within a major line, so a slightly older client keeps
 working against a newer server; update clients at your own pace. The Garmin
-app has no in-watch auto-update (no Connect IQ Store listing yet) — updating
-means sideloading a newer `.prg` the same way as the initial install.
+app updates from the Connect IQ Store; one copied over USB needs the newer
+`.prg` [copied the same way](../clients/garmin.md#without-the-store).
 
 ## Fingerprints need a scan (2.4.x)
 

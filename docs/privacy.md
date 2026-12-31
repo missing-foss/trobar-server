@@ -36,16 +36,21 @@ through them is covered by Garmin's own privacy policy.
 | Pairing | the pairing code, the watch model as its name, and the type "watch" |
 | Each sync | the device's access token, to ask what has changed |
 | Each track downloaded | the access token, to fetch the file |
-| After each track | the track's id and whether it was downloaded or removed |
+| After each track | the track's id, whether it was downloaded or removed, and its size |
+| Next sync after you finish songs | each song's track id and when you finished it |
+| End of a sync | that the sync is complete |
 
-It sends nothing about what you play: no play history, no listening times.
+**The songs you finish** are sent whether or not you keep them. Your server
+stores them only if you turned on **Keep plays from my devices** in your
+Profile; otherwise it drops them. A song you skip isn't sent.
 
 **What it keeps on the watch:** the server address and pairing code (as app
 settings); the access token, device id and device name; the result of the
 last pairing attempt; the list of downloaded tracks and their play order;
-and the time and result of the last sync. Unpairing deletes the token,
-device id and name, but leaves the music, the track list, the play order and
-the last sync's details. The music itself goes into the watch's own media
+the time and result of the last sync; and up to 200 finished songs, until the
+next sync sends them. Unpairing deletes the token, device id and name, the last
+sync's details and the finished songs, but leaves the music, the track list and
+the play order. The music itself goes into the watch's own media
 storage.
 
 **Permissions:** network access, and storing media on the watch.

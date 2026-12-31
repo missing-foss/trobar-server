@@ -97,7 +97,7 @@ Everything else — the full environment-variable reference, the auth modes (loc
 
 - **Android** ([trobar-android](https://github.com/missing-foss/trobar-android)) — QR pairing, background sync, network-type restrictions.
 - **Desktop** ([trobar-desktop](https://github.com/missing-foss/trobar-desktop), Flutter — Linux/macOS/Windows) — syncs any mass-storage target (DAP SD cards, USB drives, a folder on the computer).
-- **Garmin** ([trobar-garmin](https://github.com/missing-foss/trobar-garmin), Connect IQ / Monkey C) — plays through the watch's own native Music player, sideload-only for now.
+- **Garmin** ([trobar-garmin](https://github.com/missing-foss/trobar-garmin), Connect IQ / Monkey C) — plays through the watch's own native Music player. On the [Connect IQ Store](https://apps.garmin.com/apps/2fd2b5a1-4320-47c0-9ab6-178426ebb966), for the fēnix 5 Plus.
 - **iPhone:** no Trobar app; [iPhones in the household](https://missing-foss.org/trobar-server/clients/iphone/) shows how one follows the same playlists offline.
 
 Pairing and usage walkthroughs are in the [Clients guide](https://missing-foss.org/trobar-server/clients/).

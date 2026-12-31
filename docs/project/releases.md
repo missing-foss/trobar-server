@@ -14,7 +14,7 @@ independently** with its own tag namespace:
 | Server | [trobar-server](https://github.com/missing-foss/trobar-server) | `vX.Y.Z` | Docker image `ghcr.io/missing-foss/trobar-server` (linux/amd64 and linux/arm64), tagged `X.Y.Z`, `X.Y` and `latest`, signed, with a build provenance attestation; or build it from source |
 | Android app | [trobar-android](https://github.com/missing-foss/trobar-android) | `vX.Y.Z` | Signed APK on the GitHub Release |
 | Desktop app | [trobar-desktop](https://github.com/missing-foss/trobar-desktop) | `vX.Y.Z` | Linux / macOS / Windows builds on the GitHub Release |
-| Garmin watch app | [trobar-garmin](https://github.com/missing-foss/trobar-garmin) | `vX.Y.Z` | `.prg` on the GitHub Release (sideload-only — no Connect IQ Store listing yet) |
+| Garmin watch app | [trobar-garmin](https://github.com/missing-foss/trobar-garmin) | `vX.Y.Z` | On the [Connect IQ Store](https://apps.garmin.com/apps/2fd2b5a1-4320-47c0-9ab6-178426ebb966); also a `.prg` on the GitHub Release |
 | Home Assistant integration | [trobar-ha](https://github.com/missing-foss/trobar-ha) | `vX.Y.Z` | Source only — install via [HACS custom repository](../reference/home-assistant.md#installation) (no signed/compiled artifact) |
 
 Versions follow semantic-versioning intent: a **major** bump signals
@@ -50,10 +50,10 @@ pace — see [Upgrading](../operations/upgrading.md).
   verify the certificate as described in the app's README.
 - **Desktop** — download the platform build from Releases. Windows/macOS builds
   are currently unsigned.
-- **Garmin** — sideload the `.prg` from Releases by copying it onto the watch
-  over USB (see the [Garmin client docs](../clients/garmin.md) for the exact
-  steps). No Connect IQ Store listing yet, so there's no in-watch
-  auto-update path.
+- **Garmin** — install it from the [Connect IQ Store](https://apps.garmin.com/apps/2fd2b5a1-4320-47c0-9ab6-178426ebb966), which also
+  brings the updates. The `.prg` from Releases can be copied over USB instead,
+  but it's harder to pair: see the
+  [Garmin client docs](../clients/garmin.md#without-the-store).
 - **Home Assistant integration** — add as a HACS custom repository (not yet
   in the HACS default store) — see
   [Home Assistant Integration](../reference/home-assistant.md#installation)
